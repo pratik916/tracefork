@@ -40,10 +40,11 @@ contract as the in-process transport).
 *while forwarding* it (``httpx2``'s ``stream=True`` + ``aiter_bytes()``, wired
 into a ``StreamingResponse``) rather than buffering the whole body before the
 client sees the first byte, so a real streaming exchange is captured
-correctly without adding latency. The tape itself only ever stores body
-bytes (like every other tape in this codebase — see ``transport.py``'s replay
-side hardcoding ``content-type: application/json``), so replay recovers the
-SSE-vs-JSON distinction with a framing heuristic (``_sniff_content_type``:
+correctly without adding latency. This proxy appends only body bytes to the tape (unlike
+``transport.py``, it never passes ``response_status``/``response_content_type``
+to ``Tape.append_exchange``, so those fall back to the 200 /
+``application/json`` defaults), so replay recovers the SSE-vs-JSON distinction
+with a framing heuristic (``_sniff_content_type``:
 bytes starting with ``event:``/``data:`` serve as ``text/event-stream``, else
 ``application/json``) rather than a persisted header.
 """

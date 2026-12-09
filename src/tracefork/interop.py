@@ -21,8 +21,10 @@ way: given spans/a dataset exported by ANY system that speaks these
 attributes (not just tracefork's own export), reconstruct a `Tape`'s *step
 structure* — one exchange per LLM span, in recorded order, with a synthesized
 request (model id only) and a synthesized response (rebuilt via the provider
-adapter's `build_text_response`, carrying the completion text + token counts
-the span reported).
+adapter's `build_text_response`, carrying token counts the span reported and,
+only when the span/example carries OpenInference's `output.value`, the
+completion text — plain `gen_ai.*` spans carry none, so their response text
+is empty).
 
 IMPORTANT — an ingested tape supports blame-by-re-execution, NOT $0
 bit-exact replay:
@@ -143,7 +145,7 @@ ATTR_BLAME_RESPONSIBLE = "tracefork.blame.responsible"
 # Arize Phoenix and compatible tooling) — approximated here as attribute
 # *names* attached to a dataset-example shape, not validated against the
 # `openinference-semantic-conventions` package's exact schema (which is not a
-# tracefork dependency, optional or otherwise); see the module docstring.
+# tracefork dependency, optional or otherwise).
 OI_SPAN_KIND = "openinference.span.kind"
 OI_MODEL_NAME = "llm.model_name"
 OI_PROVIDER = "llm.provider"
@@ -162,7 +164,7 @@ def normalized_to_genai_attributes(
 ) -> dict[str, Any]:
     """Map a provider-neutral `NormalizedResponse` to a `gen_ai.*` attribute dict.
 
-    This is the adopted-naming seam item 1 of this module asks for: every
+    This is the adopted-naming seam for this module: every
     consumer that wants `gen_ai.*`-shaped data goes through here rather than
     reading one provider's JSON directly. `operation_name` defaults to
     `"chat"` (an LLM inference call, the only kind this function has ever
@@ -576,8 +578,11 @@ def build_openinference_dataset(
     blame: BlameReport | None = None,
 ) -> dict[str, Any]:
     """Build an OpenInference-shaped dataset (`examples[]` with `llm.*`
-    attributes) from `tape`'s exchanges — see the module docstring for exactly
-    what "OpenInference-shaped" does and doesn't claim about schema fidelity.
+    attributes) from `tape`'s exchanges. "OpenInference-shaped" means the
+    attribute NAMES follow the public conventions; they are not validated
+    against the `openinference-semantic-conventions` schema (see the comment
+    above the `OI_*` constants and the `openinference_semconv_note` field this
+    returns).
     """
     blame_by_step = {r.step_index: r for r in (blame.results if blame else [])}
     examples: list[dict[str, Any]] = []

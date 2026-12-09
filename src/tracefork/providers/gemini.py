@@ -251,7 +251,8 @@ class GeminiAdapter:
 
 register_adapter(GeminiAdapter())
 # Model lives in the request URL path (see module docstring), not the body,
-# so detect_model above is best-effort/usually None.
+# so body-only detect_model is usually None (detect_model resolves it from
+# the optional request_url argument when one is passed).
 register_capabilities(
     ProviderCapabilities(name="gemini", model_detectable=False, converse_response=False)
 )

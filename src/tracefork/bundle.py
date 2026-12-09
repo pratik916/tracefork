@@ -2,10 +2,18 @@
 
 A bundle is literally a second, smaller ``store.db``: same DDL, same
 ``Tape.to_bytes()`` envelope, zero new serialization format. This mirrors
-``git bundle``'s model — a self-contained, versioned, transitive-closure
-export that downstream tooling can open directly with no new reader code
-path — a scoped-down valid ``store.db`` IS the bundle, rather than a bespoke
-archive format.
+``git bundle``'s model — a self-contained export that downstream tooling can
+open directly with no new reader code path — a scoped-down valid ``store.db``
+IS the bundle, rather than a bespoke archive format (it is NOT a transitive
+closure: see the direct-branches-only note below).
+
+Scope of "lossless": the tape BLOBs are copied exactly, but a branch row is
+copied/imported with only its base columns (``branch_id``/``parent_run_id``/
+``divergence_step``/``delta_tape_bytes``/``mutation_desc``/``created_at``).
+The newer branch metadata (``branch_digest``, ``parent_tape_digest``,
+``divergence_exchange_digest``, ``intervened_steps_json``,
+``confinement_tier``) is NOT carried into a bundle and is not passed to
+``save_branch`` on import, so imported branches get those columns' defaults.
 
 ``export_bundle`` copies a run's ``tapes``/``branches`` BLOB columns
 byte-for-byte (via :meth:`TapeStore.raw_tape_row`/``raw_branch_rows`` /
@@ -20,9 +28,8 @@ collision on import (an existing ``run_id``/``branch_id`` with genuinely
 different content) is caught as a :class:`~tracefork.store.TapeConflictError`
 instead of silently clobbering the prior data; reusing the exact same
 ``run_id``/``branch_id`` with byte-identical content is an idempotent no-op.
-``save_branch``'s ``branch_id=`` parameter (added alongside this module) lets
-import preserve a branch's id across stores, matching the run_id it
-diverged from.
+``save_branch``'s ``branch_id=`` parameter lets import preserve a branch's id across
+stores, matching the run_id it diverged from.
 
 Only the run's DIRECT branches are exported — the branch DAG's next
 generation (a branch promoted to its own tape via

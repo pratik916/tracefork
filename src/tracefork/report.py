@@ -1,7 +1,9 @@
 """Report generator: produces a self-contained HTML file from a Tape.
 
 In static mode, the entire tape data is serialized as JSON and injected
-into the HTML template as `window.__TRACEFORK_DATA__ = {...}`.
+into the HTML template as `window.__TRACEFORK_DATA__ = {...}` (or, at or
+above `DEFAULT_COMPRESSION_STEP_THRESHOLD` exchanges, as a gzip+base64
+string in `window.__TRACEFORK_DATA_GZIP_B64__`).
 """
 
 from __future__ import annotations
@@ -156,7 +158,8 @@ def _tape_to_data(
             # JSON object from the SSE framing (or fall back to an opaque marker).
             resp_json = adapter.parse_sse(resp_bytes) or {"_raw": "sse"}
 
-        # Determine role from response
+        # Role: "assistant" for a message-type response, else overridden below
+        # by the role of the request's last message when it has one
         role = "unknown"
         if isinstance(resp_json, dict):
             if resp_json.get("type") == "message":
@@ -168,7 +171,8 @@ def _tape_to_data(
             if msgs:
                 role = msgs[-1].get("role", role)
 
-        # Preview: first 80 chars of last user message or response text
+        # Preview: first 80 chars of the response's first text block, or a
+        # `-> tool(input)` summary of its first tool_use block
         preview = ""
         try:
             if isinstance(resp_json, dict) and resp_json.get("content"):

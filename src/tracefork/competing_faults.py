@@ -1,7 +1,7 @@
 """Long-tape competing-fault fixture: several causally-DISTINCT, SIMULTANEOUSLY
 plausible faults on one longer tape, used to MEASURE (not merely assert) whether
 `blame.py`'s coalition/temporal-Shapley engine (`BlameEngine.shapley_rank`)
-discriminates among competing causes -- the thing `faults.py`'s short
+discriminates among competing causes -- the thing `validate.py`'s short
 positive-vs-inert control fixture explicitly does NOT prove (see its module
 docstring and README -> Validation scope).
 
@@ -14,7 +14,7 @@ experiments without cross-scenario masking:
                           a downstream step that merely re-expresses step0's
                           fault: independently "sufficient" (ties step0 under
                           naive single-step flip-rate, exactly like
-                          `faults.py`'s fixture) but NOT "necessary" once
+                          `validate.py`'s fixture) but NOT "necessary" once
                           step0's fault is already in the coalition -- must
                           NOT be blamed as the root. This re-demonstrates
                           `tests/test_blame.py::test_temporal_shapley_discriminates_root_from_echo`
@@ -85,7 +85,7 @@ with the two halves dispatched via a genuine `asyncio.gather` -- neither's
 request depends on the other's not-yet-returned reply -- so `tape.async_batches`
 carries a REAL, recorded (never hand-constructed) concurrency-batch entry for
 the pair. Forwarding that into `shapley_rank(..., async_batches=tape.
-async_batches)` makes it sample BOTH join orders of the pair (see `blame.py`'s
+async_batches)` makes it average over BOTH join orders of the pair (see `blame.py`'s
 `_batch_blocks`/`_sampled_order`), so BOTH halves now read `necessity=True` --
 closing the blind spot a purely-sequential tape structurally cannot close.
 `concurrent_competing_fault_agent` is the SYNC replay of the exact same

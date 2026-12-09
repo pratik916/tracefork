@@ -22,7 +22,7 @@ API's distinct envelope (``output.message``/``stopReason``/
 ``usage.inputTokens``). Converse *building* is intentionally NOT
 implemented — fault re-serialization always targets the InvokeModel
 (Anthropic Messages) shape, which is a legitimate Bedrock wire form on its
-own; see the bead's scope note in ``bedrock_transport.py``.
+own.
 
 SCOPE — streaming: ``InvokeModelWithResponseStream``/``ConverseStream`` use
 AWS's binary ``application/vnd.amazon.eventstream`` framing (see
@@ -235,9 +235,9 @@ def _parse_converse(data: dict[str, Any]) -> NormalizedResponse:
 
 
 register_adapter(BedrockAdapter())
-# model_detectable=False: the body never carries a model field (it's a URL
-# path segment); detect_model resolves it from an optional request_url
-# instead of the body `_CAPABILITIES` describes. parse_response uniquely
+# model_detectable=False: the request body never carries a model field (it's
+# a URL path segment); detect_model resolves it from the optional request_url
+# argument instead, so body-only detection is not possible. parse_response uniquely
 # recognizes a second envelope (Converse) in addition to its native
 # InvokeModel/Anthropic-Messages shape.
 register_capabilities(

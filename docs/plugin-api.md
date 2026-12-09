@@ -25,7 +25,9 @@ module docstring.
 
 Each group has the same shape at its call site:
 
-* a module-level `Registry[...]` instance (e.g. `matcher.MATCHER_REGISTRY`);
+* a module-level `Registry[...]` instance (public as `matcher.MATCHER_REGISTRY`,
+  `blame.ORACLE_REGISTRY`, `tape.SERIALIZER_REGISTRY`; the provider and framework-adapter
+  registries are private `_REGISTRY` in their `base.py`, reached only through the functions below);
 * `register_<thing>(name, obj)` — register directly, no entry points involved;
 * `get_<thing>(name)` — look up by name, raising a `KeyError` that lists what
   IS registered (`Registry.get_or_raise`);
@@ -33,6 +35,13 @@ Each group has the same shape at its call site:
 * `load_<thing>_entry_points(*, allow=None, allow_all=False)` — the opt-in
   entry-point loader, thinly wrapping `Registry.load_entry_points` (see
   **Security model** below).
+
+The function names follow `<thing>` = `matcher` / `oracle` / `serializer`, except that providers
+use `register_adapter`/`get_adapter`/`registered_providers`/`load_provider_entry_points`
+(`tracefork.providers`) and framework adapters use `register_framework_adapter`/
+`get_framework_adapter`/`registered_framework_adapters`/`load_adapter_entry_points`
+(`tracefork.adapters`). Those two `register_*` functions take the object first (`register_adapter(adapter, *, name=None)`;
+the name defaults to `adapter.name`), unlike `register_<thing>(name, obj)`.
 
 Two groups store slightly different things: `ORACLE_REGISTRY` stores
 *classes* (`Oracle` implementations generally need constructor arguments —
@@ -97,8 +106,8 @@ Merely installing a dependency must never be enough, by itself, to inject
 code into tracefork's record/replay/fork/blame path — that would let any
 transitive dependency silently take over a security-relevant seam. Every
 built-in implementation (the Anthropic provider adapter, `IdentityMatcher`,
-`StringMatchOracle`, the binary tape codec, the LangChain/OpenAI-Agents/
-CrewAI/AutoGen/ADK framework adapters) is registered directly by its owning
+`StringMatchOracle`, the binary tape codec, the Anthropic/OpenAI/Gemini/Bedrock provider
+adapters, the LangChain/OpenAI-Agents/CrewAI/AutoGen/ADK/Pydantic-AI/Shepherd framework adapters) is registered directly by its owning
 module at import time, never through this entry-point path, so default
 behavior never depends on `importlib.metadata` at all.
 

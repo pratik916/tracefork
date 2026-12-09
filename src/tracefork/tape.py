@@ -438,7 +438,7 @@ def _decode_v1_json(body: bytes) -> _Fields:
 
 
 def _read_blob_container(body: bytes) -> tuple[Any, dict[str, bytes]]:
-    """Parse the shared v2/v3 binary container into (header, blobs-by-hash)."""
+    """Parse the shared v2-v7 binary container into (header, blobs-by-hash)."""
     (header_len,) = struct.unpack_from(">I", body, 0)
     off = 4
     header = json.loads(body[off : off + header_len])

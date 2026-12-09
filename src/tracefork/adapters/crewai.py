@@ -23,8 +23,8 @@ Honesty note: CrewAI's event payloads (``TaskStartedEvent``,
 ``AgentExecutionStartedEvent``, ...) do not carry an explicit
 run_id/parent_run_id pair the way LangChain's callbacks do, so
 ``make_event_listener``'s real-event id/parent extraction is best-effort (falls
-back to python ``id()`` identity keyed off the event's ``task``/``agent``
-sub-object when present, and leaves steps unparented — a flat structure, not a
+back to the ``.id`` of the event's ``task``/``agent`` sub-object when present
+(else python ``id()`` of the event), and leaves steps unparented — a flat structure, not a
 verified tree). The framework-neutral core (``TraceforkCrewEventCore``) and its
 ``on_step`` dict dispatch are fully offline-tested against explicit
 ``id``/``parent_id`` events — the DAG-building logic itself is proven; only the
@@ -134,7 +134,7 @@ class TraceforkCrewEventCore:
         return step
 
 
-# Event-type name -> (Step kind, is this a start or end event).
+# Start-event type name -> Step kind; end events are listed in _END_EVENTS.
 _START_KINDS = {
     "crew_kickoff_started": "crew",
     "agent_execution_started": "agent",

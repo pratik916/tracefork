@@ -9,8 +9,10 @@ Fully offline and $0. Each run:
      fault-aware tail and flips the outcome;
   4. score a hit when blame ranks the fault step #1 (top-1 precision).
 
-A negative control runs blame with a no-op perturbation and asserts the
-flip-rate stays near zero — otherwise a high "precision" would be meaningless.
+A negative control runs blame with a no-op perturbation and records the
+maximum flip-rate seen (``negative_control_max_flip``); it is reported, not
+asserted here — callers must check it stays near zero, otherwise a high
+"precision" would be meaningless.
 
 The synthetic agent is the same callable during recording and every fork, so
 the fork prefix replays bit-for-bit (the determinism contract blame relies on).
