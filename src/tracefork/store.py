@@ -3,11 +3,16 @@ persistent causal graph.
 
 Schema:
   tapes   (run_id TEXT PK, agent_name TEXT, tape_bytes BLOB, created_at TEXT)
-  branches(branch_id TEXT PK, parent_run_id TEXT, divergence_step INT,
+  branches(branch_id TEXT PK, parent_run_id TEXT FK, divergence_step INT,
            delta_tape_bytes BLOB, mutation_desc TEXT, created_at TEXT,
-           branch_digest TEXT)
+           branch_digest TEXT, parent_tape_digest TEXT,
+           divergence_exchange_digest TEXT, intervened_steps_json TEXT,
+           confinement_tier TEXT)
   tapes_archived   (tapes + archived_at TEXT) — `prune()`'s soft-archive target
-  branches_archived(branches + archived_at TEXT, no FK — see `prune()`)
+  branches_archived(only the base branches columns through created_at, plus
+           archived_at TEXT; the branch_digest/parent_tape_digest/... metadata
+           columns are NOT carried over — no FK, see `prune()`)
+  sessions / spawn_edges — see the orchestration-lineage paragraph below
   causal_edges(edge_id TEXT PK, run_id TEXT, step_index INT, method TEXT,
                flip_rate REAL, ci_lo/ci_hi REAL, ci_method TEXT,
                p_value/q_value REAL, responsible INT, necessity/sufficiency INT,
@@ -15,9 +20,9 @@ Schema:
 
 `prune()` is a soft-archive-only retention pass (git gc / borg prune's
 mark-and-sweep-with-soft-archive discipline): a pruned row moves from a live
-table to its ``_archived`` twin and stays queryable there forever. There is
-no hard-delete anywhere in this module — reclaiming that space is a
-deliberately separate, out-of-scope, higher-risk step.
+table to its ``_archived`` twin and stays queryable there forever. Nothing in
+this module ever deletes an archived row; ``vacuum()`` only compacts the free
+pages left by the live-table deletes ``prune()`` performs.
 
 ``branch_digest`` is ``fork.py``'s content-addressed ``Branch.branch_digest``
 (Merkle-DAG identity: parent tape digest + delta tape digest + intervened
@@ -525,8 +530,8 @@ class TapeStore:
 
         Install-or-verify-same-content, the same model git uses for its object
         store: reusing a ``run_id`` whose stored content hashes identically
-        (via ``Tape.digest()``, never raw bytes — see module docstring on
-        ``TAPE_FORMAT_VERSION``) is an idempotent no-op that returns the same
+        (via ``Tape.digest()``, never raw bytes — the digest is stable across
+        tape format versions, see ``tape.py``) is an idempotent no-op that returns the same
         ``run_id``. Reusing a ``run_id`` with genuinely different content raises
         :class:`TapeConflictError` instead of silently clobbering the prior
         tape, unless ``overwrite=True`` is passed to replace it explicitly.
@@ -617,8 +622,8 @@ class TapeStore:
         generating a fresh uuid — e.g. ``bundle.py``'s ``import_bundle``,
         which must preserve a branch's id across stores. When passed, the same
         install-or-verify-same-content CAS guard as :meth:`save_tape` applies:
-        reusing a ``branch_id`` whose stored ``delta_tape`` content is
-        byte-identical (via ``Tape.digest()``) is an idempotent no-op;
+        reusing a ``branch_id`` whose stored ``delta_tape`` has an identical
+        ``Tape.digest()`` is an idempotent no-op;
         genuinely different content raises :class:`TapeConflictError`. Every
         existing caller omits ``branch_id`` and keeps today's behavior exactly
         (a fresh uuid, no collision possible, no SELECT before the INSERT).
@@ -1167,8 +1172,9 @@ class TapeStore:
         opt-in per call, never "everything" by accident.
 
         For each qualifying tape, inside one ``BEGIN IMMEDIATE`` transaction,
-        its branches are copied into ``branches_archived`` and deleted from
-        the live ``branches`` table FIRST, then the tape row is copied into
+        its branches (base columns only — the digest/confinement metadata
+        columns are not copied) are copied into ``branches_archived`` and
+        deleted from the live ``branches`` table FIRST, then the tape row is copied into
         ``tapes_archived`` and deleted from the live ``tapes`` table — the
         order ``branches`` live-table's ``FOREIGN KEY(parent_run_id)
         REFERENCES tapes(run_id)`` requires under ``foreign_keys=ON``.
@@ -1176,7 +1182,7 @@ class TapeStore:
         stay queryable in ``tapes_archived``/``branches_archived``
         indefinitely (reclaiming that space is a distinct, higher-risk,
         deliberately out-of-scope step — see the module docstring's git
-        gc / borg prune comparison).
+        gc / borg prune comparison; :meth:`vacuum` only compacts free pages).
 
         ``dry_run=True`` computes the exact candidate set and returns it
         without opening a write transaction — zero mutation, safe to call

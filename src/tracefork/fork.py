@@ -180,7 +180,8 @@ def compute_branch_digest(
 def compute_confinement_tier(boundary_guard: bool, confinement: ConfinementSpec | None) -> str:
     """The confinement tier for a fork whose re-executed agent ran under the
     given `boundary_guard`/`confinement` kwargs (see `fork()`/
-    `fork_coalition()`/`rebase()`).
+    `fork_coalition()`; `rebase()` takes no `confinement` and so always
+    passes `None` here).
 
     `confinement` (a declared writable-roots/allowed-hosts allowlist) is the
     strongest tier this bead recognizes and wins regardless of

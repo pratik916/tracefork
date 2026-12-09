@@ -13,8 +13,9 @@ other seam in tracefork inherits from ``transport.py``.
 
 Nothing in this module imports any third-party framework; it is pure, offline,
 and fully testable with synthetic callback events and a fake LLM client. The
-concrete LangChain/LangGraph adapter (``adapters/langchain.py``) guards its
-framework imports and registers itself here.
+concrete adapters (``adapters/langchain.py``, ``openai_agents.py``,
+``crewai.py``, ``autogen.py``, ``adk.py``, ``pydantic_ai.py``,
+``shepherd.py``) guard their framework imports and register themselves here.
 """
 
 from __future__ import annotations

@@ -28,17 +28,17 @@ acknowledge reports and follow up as soon as possible.
 For context when assessing impact, here's how tracefork is actually built:
 
 - **Tapes are a versioned zstd + content-addressed binary envelope with a JSON header — never
-  pickle.** `Tape.to_bytes()` (`src/tracefork/tape.py:157-163`) serializes to a magic marker, a
+  pickle.** `Tape.to_bytes()` (`src/tracefork/tape.py`) serializes to a magic marker, a
   `uint16` format version, a plain-JSON header (agent name, draws, exchange hash pairs,
   blob-hash order), then each unique request/response blob zstd-compressed and
-  content-addressed by sha256 (`_encode_v6`, `src/tracefork/tape.py:291-329`). There is no
+  content-addressed by sha256 (`_encode_v7`, `src/tracefork/tape.py`). There is no
   base64 in the current format (earlier releases
   used a JSON + base64 encoding; `from_bytes` still reads it for backward compatibility, but
   nothing produced today writes it). Because none of this is pickle or any other
   code-executing deserializer, loading a tape you didn't create — including through
   `Tape.load()`'s SQLite path — cannot execute arbitrary code.
 - **`tracefork serve` binds `127.0.0.1`, same-origin, no CORS.** The live web UI
-  (`src/tracefork/server.py`, `src/tracefork/cli.py:1187`) is a local-only FastAPI app; it is
+  (`src/tracefork/server.py`, `serve` in `src/tracefork/cli.py`) is a local-only FastAPI app; it is
   not intended to be exposed on a network interface or behind a reverse proxy without
   additional hardening.
 - **The checkpoint-tail endpoint is confined to an explicit allowlist.** `GET
@@ -46,13 +46,13 @@ For context when assessing impact, here's how tracefork is actually built:
   opening it writes to it (`PRAGMA journal_mode=WAL` plus `CREATE TABLE IF NOT EXISTS`), so an
   unauthenticated, CSRF-reachable `GET` must never be able to point that at an arbitrary
   third-party file. The default allowlist is empty, which 403s every request
-  (`resolve_confined_checkpoint_path`, `src/tracefork/checkpoint.py:96-111`); an operator opts
+  (`resolve_confined_checkpoint_path`, `src/tracefork/checkpoint.py`); an operator opts
   in per directory via `serve --allow-checkpoint-dir` (`init_checkpoint_dirs`,
-  `src/tracefork/server.py:75-77`), and both the requested path and every allowed directory are
+  `src/tracefork/server.py`), and both the requested path and every allowed directory are
   resolved through `os.path.realpath` before comparison so a symlink can't be used to escape
   confinement.
 - **The HTML report escapes `</script>`.** `report.py`'s `_safe_json`
-  (`src/tracefork/report.py:171-173`) escapes the tape JSON it injects into the single-file
+  (`src/tracefork/report.py`) escapes the tape JSON it injects into the single-file
   report (`web/report.html`) so a tape containing that sequence in recorded content can't
   terminate the inline `<script>` block early. `web/report.html` separately HTML-escapes
   recorded values (its `escape()`/`escapeAttr()` helpers) before inserting them into the DOM at
@@ -79,7 +79,7 @@ runs unless a `Redactor` is built and passed to `Recorder`/`AsyncRecorder`
 
 Auth headers (`Authorization`, `x-api-key`, etc.) are **not** stored on the default
 identity-matcher path: `IdentityMatcher.stored_request` persists `request.content` — the
-request body only, not `request.headers` (`src/tracefork/matcher.py:87-88`). A recorded tape
+request body only, not `request.headers` (`src/tracefork/matcher.py`). A recorded tape
 therefore does not contain your API key by default. This is a property of the default matcher,
 not a redaction feature — a custom `RequestMatcher` that chose to persist headers could change
 it.
@@ -97,7 +97,7 @@ Opening a tape, a bundle, or an HTML report someone else generated means trustin
 the extent described here:
 
 - **No code execution.** Tapes and bundles are never pickle (see Security Posture above);
-  `import_bundle` (`src/tracefork/bundle.py:88`) writes through the same CAS-guarded
+  `import_bundle` (`src/tracefork/bundle.py`) writes through the same CAS-guarded
   `save_tape`/`save_branch` path a normal recording uses, never a raw `INSERT`, so a colliding
   `run_id`/`branch_id` with genuinely different content raises `TapeConflictError` instead of
   silently clobbering your data. `ingest_otel_trace`/`ingest_openinference_dataset`

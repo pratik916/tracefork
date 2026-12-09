@@ -280,8 +280,10 @@ def proportion_ci(
 
     ``method`` selects the backend; ``confidence`` (or an explicit critical
     ``z``) sets the level. All backends handle the 0-flip / all-flip boundary
-    counts where blame trials cluster: Wilson/Agresti-Coull shrink toward 1/2,
-    while Jeffreys/Clopper-Pearson pin the touched end to 0 or 1 exactly.
+    counts where blame trials cluster: Wilson, Jeffreys and Clopper-Pearson pin
+    the touched end to 0 or 1 exactly (the opposite end stays strictly inside
+    (0, 1)); Agresti-Coull only clips its bounds to [0, 1], so its touched end
+    can land slightly off 0 or 1.
     """
     if n <= 0:
         return (0.0, 1.0)
@@ -656,8 +658,9 @@ class BudgetGovernor:
         size ``b`` is walked ``b!`` times instead of once, inflating JUST that
         batch's own positions' billed cost by ``b!``. `_block_cost_factor`
         returns the largest such factor across every batch (``1`` if
-        `async_batches` is falsy); multiplying the WHOLE existing
-        ``(1 + coalition_samples)`` estimate by it is a safe, if loose, upper
+        `async_batches` is falsy); the code multiplies the whole
+        ``coalition_samples`` term (the Shapley-walk passes, not the single
+        sufficiency pass) by it — a safe, if loose, upper
         bound on the true per-position-varying total — every individual
         position's own inflation is at most this maximum, so the true total
         (a sum of individually-inflated terms) is never larger than this
@@ -794,7 +797,7 @@ def _batch_blocks(n: int, async_batches: list[list[int]] | None) -> list[list[in
     matching tape order.
 
     Raises ``ValueError`` if a batch index is out of range, a batch has fewer
-    than two distinct members, or two batches share a step — `async_batches`
+    than two members or repeats a member, or two batches share a step — `async_batches`
     is meant to be `Tape.async_batches` (whose entries `transport.py` already
     only ever logs as non-overlapping, >=2-member, fully-concurrent spans),
     but this is a public parameter, so a caller-supplied list is validated
@@ -841,8 +844,8 @@ def _block_cost_factor(async_batches: list[list[int]] | None) -> int:
     internal ordering, see `_block_orderings`) instead of once, so its own
     positions' billed cost is inflated by exactly ``b!``. Returns the LARGEST
     such factor across every batch (or ``1`` if `async_batches` is falsy) —
-    a single conservative multiplier applied to the WHOLE pre-existing
-    per-repeat cost estimate is a safe (if loose) upper bound on the true,
+    a single conservative multiplier applied to the whole ``coalition_samples``
+    (Shapley-walk) term of the estimate is a safe (if loose) upper bound on the true,
     per-position-varying total, since every individual position's own
     inflation is at most this maximum (see `BudgetGovernor.estimate`).
     """
@@ -905,7 +908,9 @@ class BlameEngine:
         only. ``ci_method``/``confidence``/``ci_z`` pick the proportion-CI
         backend and level. The FDR-controlled responsible set is chosen by a
         one-sided binomial test of each step's flip-rate against
-        ``null_flip_rate`` at false-discovery-rate ``fdr_q``.
+        ``null_flip_rate`` at false-discovery-rate ``fdr_q``, over only the
+        steps that are *trustworthy* (``valid_trials / k >= min_valid_fraction``,
+        default 0.5, and at least one valid trial).
 
         `boundary_guard` (default `False`, byte-identical to before when left
         off) is forwarded to every `ForkEngine.fork()` trial call — confining
@@ -1255,16 +1260,20 @@ class BlameEngine:
         the sequential one.)
 
         Necessity ("would reverting step i's perturbation restore the parent
-        outcome?") is read off the SAME walk: it's exactly the marginal jump
+        outcome?"; flagged when `phi_i >= necessity_threshold`, default 0.5)
+        is read off the SAME walk: it's exactly the marginal jump
         `phi_i`, since dropping the coalition from `{0..i}` back to `{0..i-1}`
         *is* reverting step i specifically (steps `0..i-1` are held fixed either
         way). Sufficiency ("does injecting only step i into an otherwise-clean
         run flip it?") reuses `rank()`'s existing, independently-tested
         single-step trial — computed once, shared across every step, rather than
-        re-derived.
+        re-derived (flagged when its flip-rate is `>= sufficiency_threshold`,
+        default 0.5).
 
         Cost is `(1 + m_samples)` times a single `rank()` pass (one pass for
-        sufficiency, `m_samples` for the coalition walk); `BudgetGovernor.estimate(
+        sufficiency, `m_samples` for the coalition walk; the walk term is
+        further multiplied by the largest `b!` over `async_batches` as a loose
+        upper bound); `BudgetGovernor.estimate(
         ..., coalition_samples=m_samples)` prices the whole run before any spend,
         and this raises the same `BudgetExceededError` `rank()` does if it's over
         `budget_usd`.

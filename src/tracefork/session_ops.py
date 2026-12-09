@@ -107,8 +107,8 @@ def ensure_run_in_session(db: TapeStore, session_id: str, run_id: str) -> list[s
     returns SESSION_ID's reachable run_ids (`TapeStore.session_tapes`'s BFS
     order) when RUN_ID is among them.
 
-    Raises `ValueError` if RUN_ID is a stored tape but not reachable within
-    this session -- rejected BEFORE any fork/blame attempt, never a partial
+    Raises `ValueError` if RUN_ID is not among this session's reachable
+    run_ids -- rejected BEFORE any fork/blame attempt, never a partial
     one. Propagates `KeyError` (raised by `session_tapes` -> `get_session`)
     unchanged for an unknown session_id, the same "not found" failure mode
     every other session verb already uses.

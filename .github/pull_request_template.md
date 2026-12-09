@@ -4,7 +4,7 @@
 
 ## Checklist
 
-- [ ] `uv run pytest -q` is green (65 offline tests, $0, no key)
+- [ ] `uv run pytest -q` is green (full offline suite, $0, no key)
 - [ ] `uv run ruff check .` is green
 - [ ] `uv run ruff format --check .` is green
 - [ ] `uv run mypy src/tracefork` is green

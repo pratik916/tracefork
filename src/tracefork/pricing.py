@@ -131,10 +131,10 @@ def get_rates(model: str | None, provider: str | None = None) -> tuple[float, fl
 # 5-minute-TTL write, since a recorded tape doesn't currently distinguish
 # which TTL produced a given ``cache_creation_input_tokens`` count -- this is
 # a documented, conservative (under-estimating, never over-estimating) gap
-# for the rarer 1-hour-TTL case, not a silently-assumed one. (Claude Fable
-# 5.1/Mythos 5.1's cheaper 0.025x cache-read rate is a documented
-# model-specific exception; those model ids aren't in this snapshot's
-# provider set yet, so it isn't modeled here.)
+# for the rarer 1-hour-TTL case, not a silently-assumed one. (Any
+# model-specific cache-rate exception, e.g. a cheaper cache-read rate for
+# the Fable/Mythos models, is NOT modeled: those model ids are in this
+# snapshot but are priced with the same uniform multipliers.)
 CACHE_READ_MULTIPLIER = 0.1
 CACHE_WRITE_MULTIPLIER_5M = 1.25
 
@@ -152,10 +152,10 @@ def get_cache_rates(model: str | None, provider: str | None = None) -> tuple[flo
 def parse_cache_tokens(resp: bytes) -> tuple[int, int]:
     """Best-effort ``(cache_read_input_tokens, cache_creation_input_tokens)``
     parsed directly from a raw Anthropic-wire-format response body's
-    ``usage`` object. Returns ``(0, 0)`` on any parse failure, or when either
-    field is absent -- a tape recorded before prompt caching was in play, a
-    non-Anthropic response body, or a streaming/opaque marker (the same
-    tolerance ``blame._avg_tokens``'s own fallback already has for
+    ``usage`` object. Returns ``(0, 0)`` on any parse failure, and counts an
+    absent field as ``0`` (each field independently) -- a tape recorded before
+    prompt caching was in play, a non-Anthropic response body, or a
+    streaming/opaque marker (the same tolerance ``blame._avg_tokens``'s own fallback already has for
     ``input_tokens``/``output_tokens``).
 
     Lives here rather than on ``providers.base.NormalizedResponse`` /

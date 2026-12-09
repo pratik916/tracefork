@@ -211,8 +211,10 @@ def read_new_exchanges(path: str, since_seq: int = 0) -> list[tuple[int, bytes, 
     The incremental-read counterpart to ``CheckpointWriter.append_exchange``:
     a live-tail consumer polling this file only wants what's NEW since its
     last poll, not the whole prefix ``recover_checkpoint`` reconstructs.
-    Read-only — never touches ``checkpoint_meta`` or the writer's tables.
-    Same missing-file guard as ``recover_checkpoint``.
+    Read-only as far as data goes — never modifies any row in
+    ``checkpoint_meta`` or ``checkpoint_exchanges`` (it does run the idempotent
+    ``CREATE TABLE IF NOT EXISTS`` schema script, see the path-confinement note
+    above). Same missing-file guard as ``recover_checkpoint``.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"no checkpoint file at {path!r}")

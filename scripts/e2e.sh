@@ -5,7 +5,8 @@
 # / competing-fault-benchmark proofs and a packaging smoke test, as ONE script
 # — so a single PASS banner is the whole "does tracefork work, end to end?"
 # answer. Offline and $0 throughout (see CLAUDE.md's Commands section): no
-# ANTHROPIC_API_KEY, no network, anywhere in this script.
+# ANTHROPIC_API_KEY and no API calls anywhere in this script (uv sync, uv build
+# and twine still fetch packages).
 #
 #   bash scripts/e2e.sh
 set -euo pipefail

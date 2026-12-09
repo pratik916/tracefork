@@ -9,7 +9,7 @@ absolute URL (`http://` or `https://`) or an in-page anchor (`#section`).
 
 Usage: `uv run python scripts/check_readme_links.py` (wired into
 `scripts/e2e.sh`). Exits 1 and prints every offending target if any relative
-link/image is found; exits 0 silently otherwise.
+link/image is found; exits 0 (printing a one-line OK message) otherwise.
 """
 
 from __future__ import annotations

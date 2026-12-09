@@ -33,7 +33,7 @@ response this module returns only needs ``.status_code``/``.headers``/
 convert_to_response_dict`` and ``botocore/awsrequest.py::AWSResponse`` — no
 ``isinstance`` check anywhere in that path). So ``import tracefork`` and the
 whole offline test suite never need boto3/botocore installed — not even a
-guarded lazy import — and the tests below register these hooks on a
+guarded lazy import — and the tests register these hooks on a
 hand-rolled fake event emitter (``synthetic.FakeEventEmitter``) that mirrors
 botocore's ``HierarchicalEmitter.register``/``.emit()`` contract exactly (a
 list of ``(handler, response)`` pairs, the same shape
@@ -57,7 +57,9 @@ own direct dependency (see ``pyproject.toml`` — not merely transitive via
 **Replay contract** mirrors ``TraceforkTransport``'s exactly (positional walk
 through ``tape.exchanges``, ``DivergenceError`` on an unrecorded request or a
 fingerprint mismatch, ``fully_consumed()``) — just retargeted at the botocore
-layer instead of httpx2.
+layer instead of httpx2. One difference: this seam records only the request
+URL and response body (no status/content-type), so every replayed response is
+served as HTTP 200 ``application/json``.
 
 **SCOPE — streaming is NOT proven end-to-end through botocore.** This
 transport CAN record/replay any bytes botocore hands it, including a raw

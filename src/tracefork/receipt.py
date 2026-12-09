@@ -4,8 +4,9 @@ badge derived from it.
 
 `build_trust_receipt()` is pure composition over already-computed evidence —
 it never runs blame, never touches the network, and never re-derives numbers
-`replay.py`/`validate.py`/`bench.py` don't already produce (offline/$0: the
-one thing it re-runs is a fresh `ReplayVerifier.verify()`, itself $0). Its
+`replay.py`/`validate.py`/`bench.py` don't already produce (offline/$0: it
+runs nothing itself — a `VerificationResult` from `ReplayVerifier.verify()`
+is supplied by the caller, who may have just run it). Its
 shape mirrors an in-toto Statement (subject-by-digest + predicate): unsigned
 today, upgradeable later to a DSSE-signed envelope without a rewrite. Missing
 evidence is always an EXPLICIT ``{"available": False}`` marker, never a

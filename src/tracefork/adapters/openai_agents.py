@@ -10,7 +10,8 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   not document the *attribute* name it stores it under, and that internal shape
   is not a frozen public API — so ``bind`` searches a short list of common
   candidate attribute names (``_client``, ``client``, ``openai_client``,
-  ``_openai_client``) rather than hard-coding one, exactly the defensive style
+  ``_openai_client``; plus ``_sync_client``/``sync_client`` for a sync client)
+  rather than hard-coding one, exactly the defensive style
   ``LangChainAdapter._inject_openai`` already uses for ``ChatOpenAI``.
   ``bind_default_client`` is the other, fully-documented injection path: the
   SDK's own top-level ``agents.set_default_openai_client(client)`` redirects
@@ -34,8 +35,8 @@ test suite run with it NOT installed. The framework-neutral core
 (``TraceforkTracingCore``) and ``bind``'s attribute-search injection are fully
 offline-testable with a synthetic client double (mirroring
 ``tests/test_adapters_langchain.py``'s ``_FakeChatOpenAI``) and synthetic
-dict-shaped tracing events; the thin real ``TracingProcessor``/
-``InterventionHandler``-style subclasses are only reachable — and only
+dict-shaped tracing events; the thin real ``TracingProcessor``
+subclass is only reachable — and only
 validated — with the real SDK present (import-guarded, ``pytest.importorskip``
 in the test suite). Honesty over coverage: this is a synthetic-interface
 validation of the binding logic, not a live-framework integration test.

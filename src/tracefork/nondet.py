@@ -6,7 +6,7 @@ and logs them; `ReplayNondet` serves them back in order; `DriftingNondet` is
 the negative control (fresh real values → forced divergence).
 
 Five draw kinds are virtualized: clock (`now_iso`), id (`new_uuid_hex`),
-random (`random_float`), env (`get_env`), and file (`read_file`) — each
+random (`random_float`), env (`get_env`), and `read_file` — each
 recorded/replayed the same way. Like `now_iso`, `random_float` is
 additive/opt-in: an agent must be handed the active `NondetSource` explicitly
 (see `tracefork_spike.agent` for the pattern) and call it instead of
@@ -145,7 +145,8 @@ class RecordingNondet:
         redact_fn: Callable[[bytes], bytes] | None = None,
     ) -> None:
         # Capture the real datetime.now, uuid.uuid4, and random.random at init
-        # time, before Recorder.__enter__ patches datetime.datetime with a subclass.
+        # time, before Recorder.__enter__ patches uuid.uuid4 (datetime and
+        # random are not patched by Recorder; capturing them is harmless).
         self._real_now = datetime.datetime.now
         self._real_uuid4 = uuid.uuid4
         self._real_random = random.random

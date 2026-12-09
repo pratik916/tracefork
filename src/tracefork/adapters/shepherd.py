@@ -23,9 +23,9 @@ Two seams, reusing tracefork's *existing* byte capture — never a second one:
   ``openai_client``, ``_openai_client``) rather than hard-coding one.
   **Scope, stated honestly, not silently narrowed:** only that OpenAI-path
   client is bound. Shepherd's Claude and OpenCode providers are NOT bound by
-  this adapter — that is annotation-only / out of scope for this bead, and
+  this adapter — that is annotation-only / out of scope here, and
   ``bind``'s ``notes`` field says so explicitly rather than implying
-  full-provider parity with the other four adapters.
+  full-provider parity with the other adapters.
 * **``on_step``** maps one Shepherd-shaped provider event (a plain dict) to a
   neutral ``Step``, using the same defensive attribute-or-mapping extraction
   (``_get``) ``adapters/openai_agents.py``'s ``TraceforkTracingCore`` uses.

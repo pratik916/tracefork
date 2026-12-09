@@ -105,8 +105,11 @@ uv run tracefork --help
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
 | `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |
 
-Also available: `coalition-fork`, `tournament`, `diff`, `receipt`, `coverage`, `prune`,
-`bundle-export`/`import`, `export`/`ingest` (OTel / OpenInference), `proxy`, and `session`.
+Also available: `coalition-fork`, `tournament`, `diff`, `converge`, `conflicts`, `settlement-diff`,
+`receipt`, `release-receipt`, `coverage`, `prune`, `bundle-export`/`bundle-import`,
+`export`/`ingest` (OTel / OpenInference), `proxy`, `corpus-blame`, `locate`, `query`, `branch`
+(`ancestors`/`descendants`/`siblings`), and `session` (`create`, `spawn`, `show`, `board`, `cost`,
+`divergence`, `record`, `replay`, `fork`, `blame`, `cross-blame`, `chaos`, `serve`).
 Run `--help` on any command for details.
 
 > Replay, verify, fork, and the offline demos need no key. `blame` on a *real* run re-runs
@@ -132,13 +135,13 @@ guarded — `import tracefork` and the full test suite run with none of them ins
 Every example elsewhere in this README runs tracefork's own bundled demos. Here's the shape
 for pointing it at yours — every name below (`Recorder`, `Tape`, `ReplayVerifier`) imports
 straight from the top-level `tracefork` package, no deep module paths. This one runs with no
-key and no network too (the `httpx.MockTransport` stands in for the real `anthropic` client's
+key and no network too (the `httpx2.MockTransport` stands in for the real `anthropic` client's
 transport so the snippet is copy-paste runnable); point `Recorder` at your real
 `anthropic.Anthropic()` client to record a real run. The runnable twin is
 [`examples/record_your_agent.py`](https://github.com/pratik916/tracefork/blob/main/examples/record_your_agent.py).
 
 ```python
-import anthropic, httpx
+import anthropic, httpx2
 from tracefork import Recorder, ReplayVerifier, Tape
 
 def run_agent(client: anthropic.Anthropic) -> str:
@@ -148,8 +151,8 @@ def run_agent(client: anthropic.Anthropic) -> str:
     return reply.content[0].text
 
 # Swap this for a real `anthropic.Anthropic()` client to record a real run.
-fake_client = anthropic.Anthropic(api_key="sk-demo", http_client=httpx.Client(
-    transport=httpx.MockTransport(lambda r: httpx.Response(200, json={
+fake_client = anthropic.Anthropic(api_key="sk-demo", http_client=httpx2.Client(
+    transport=httpx2.MockTransport(lambda r: httpx2.Response(200, json={
         "id": "msg_demo", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6",
         "content": [{"type": "text", "text": "Hi! How can I help?"}], "stop_reason": "end_turn",
         "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 6},
@@ -247,7 +250,7 @@ HTML-escaped JSON; `web/report.html` decodes it client-side with the standard
 guarantee, byte-for-byte identical rendered UI either way (`generate_report`'s
 `compression_step_threshold` parameter can move the line in either direction).
 
-Measured on this repo's own scripted test fixtures (`tracefork.tests.fakes`, a deterministic
+Measured on this repo's own scripted test fixtures (`tests/fakes.py`, a deterministic
 fake Anthropic transport — not a live model), a realistic-length multi-turn conversation:
 
 | Exchanges | Tape size (SQLite) | Report, uncompressed | Report, compressed (default) | Ratio |
@@ -306,7 +309,7 @@ span names are chosen to match.
 Each is opt-in and documented in its module docstring (and, where noted, a dedicated doc):
 
 - **Framework adapters** — LangChain/LangGraph (incl. tape-backed LangGraph time-travel),
-  OpenAI Agents SDK, CrewAI, AutoGen, Google ADK. Each keeps the byte seam at the httpx
+  OpenAI Agents SDK, CrewAI, AutoGen, Google ADK, Pydantic AI. Each keeps the byte seam at the httpx
   transport and uses the framework layer only for step structure.
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
   canonicalization and a standalone event-stream codec).
@@ -328,15 +331,20 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 ## Layout
 
 ```
-src/tracefork/        transport, tape, nondet, recorder, matcher, redact, fork, store,
+src/tracefork/        transport, tape, nondet, recorder, replay, matcher, redact, fork, store,
                       blame, faults, validate, competing_faults, bench, report, server,
                       certificate, coverage, checkpoint, bundle, fsck, diff, receipt,
-                      tournament, interop, observability, proxy, bedrock_transport,
-                      eventstream, cli, adapters/, providers/
+                      release_receipt, ci_calibration, tournament, interop, observability,
+                      proxy, bedrock_transport, eventstream, boundary_guard, plugins,
+                      session_* (ops, replay, cost, chaos), cross_tape_blame, locate, query,
+                      cli, adapters/, providers/ (and more -- see the directory)
 src/tracefork_spike/  the original bit-exact record/replay spike
 web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, and a
-                      tabbed Blame/Forks/Cost analysis rail (both rails collapsible)
-examples/             runnable demo that produces the report above
+                      tabbed Blame/Forks/Cost analysis rail (both rails collapsible);
+                      web/runs.html and web/session_report.html are the runs index / session report
+examples/             demo_report.py (produces the report above), record_your_agent.py,
+                      plugin_example/
+docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
 tests/                1641 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
@@ -370,9 +378,10 @@ causes resolved, the one documented `[LIMITATION]` from Validation scope above),
 Monte Carlo CI-coverage calibration sweep (`ci_calibration.py`) against `blame.py`'s real
 Wilson/Jeffreys/Clopper-Pearson/Agresti-Coull backends. Published honestly rather than
 green-washed: 126/144 calibration cells clear their tolerance band, and the 18 that don't are
-every one of them in the small-trial-count (`n=5/10/20`), near-0-or-1-`true_p` regime where
-Wilson/Jeffreys/Agresti-Coull are documented to run slightly under nominal coverage — a known
-property of those unmodified statistical backends, not a regression — so the receipt's own
+every one of them at small trial counts (`n=5/10/20/50`) — mostly the near-0-or-1-`true_p` regime
+(plus `true_p` 0.1/0.3/0.7/0.9 at `n=5/10`) — where Wilson/Jeffreys/Agresti-Coull are documented to
+run slightly under nominal coverage — a known property of those unmodified statistical
+backends, not a regression — so the receipt's own
 `calibration.all_within_tolerance` is `false` and `release-receipt`'s exit code is 1. Unsigned
 (no `TRACEFORK_RELEASE_SIGNING_KEY` was set for this run) — an honest absent marker rather than
 a fabricated signature.

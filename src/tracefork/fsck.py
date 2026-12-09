@@ -10,8 +10,8 @@ without ever mutating the store (unlike ``TapeStore.prune()``).
 Walks every tape and branch via ``TapeStore``'s existing PUBLIC surface
 (``list_runs``/``load_tape``/``list_branches``/``load_branch``), exercising
 the exact same ``Tape.from_bytes`` (JSON + zstd, never pickle) decode path a
-real consumer would hit, plus two small ``TapeStore``-only read helpers this
-bead adds (``all_branch_parents``/``stored_digest`` — see ``store.py``) for
+real consumer would hit, plus two small ``TapeStore``-only read helpers
+(``all_branch_parents``/``stored_digest`` — see ``store.py``) for
 the orphaned-parent check and the opportunistic digest recompute.
 """
 
@@ -52,7 +52,9 @@ def store_fsck(store: TapeStore) -> StoreFsckResult:
     Every tape must decode via ``load_tape`` (a decode error is reported as
     corruption in the returned row, never raised — one bad row must not
     abort the scan of the rest of the store); every branch under a
-    still-live parent must decode via ``load_branch``; and every branch's
+    still-live parent must decode via ``load_branch`` (any exception it
+    raises, including ``ForkPointDriftError``, is reported as a failed row
+    with reason ``decode error: ...``); and every branch's
     ``parent_run_id`` must resolve to a live tape — an "orphaned parent"
     failure (the git-fsck dangling-object case) reported even when
     ``load_branch`` alone would still succeed, e.g. after a parent tape row
