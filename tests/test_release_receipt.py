@@ -11,9 +11,11 @@ network call), and junit/coverage inputs are hand-written fixture files.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from tracefork import ci_calibration
@@ -245,6 +247,63 @@ def test_verify_release_receipt_signature_false_when_unsigned():
     receipt = build_release_receipt(version="v1.0.0")
     unsigned = sign_release_receipt(receipt, signing_key=None)
     assert verify_release_receipt_signature(unsigned, signing_key=b"any-key") is False
+
+
+def _signed_receipt():
+    receipt = build_release_receipt(version="v1", test_summary={"tests": 10, "failures": 5})
+    return sign_release_receipt(receipt, signing_key=b"key")
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda r: r["test"].update(failures=0),
+        lambda r: r.update(version="v999"),
+        lambda r: r.update(extra="added"),
+        lambda r: r.pop("coverage"),
+    ],
+    ids=["edited-field", "edited-version", "added-key", "removed-key"],
+)
+def test_verify_release_receipt_signature_false_when_body_edited(tamper):
+    signed = _signed_receipt()
+    tamper(signed)
+    assert verify_release_receipt_signature(signed, signing_key=b"key") is False
+
+
+def test_verify_release_receipt_signature_survives_json_roundtrip():
+    loaded = json.loads(json.dumps(_signed_receipt(), indent=2))
+    assert verify_release_receipt_signature(loaded, signing_key=b"key") is True
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "not-a-dict",
+        {"available": True, "algorithm": "HMAC-SHA256", "value": "é" * 64},
+        {"available": True, "algorithm": "HMAC-SHA256", "value": 7},
+        {"available": True, "algorithm": "HMAC-SHA256"},
+        {"available": True, "algorithm": "none", "value": "00"},
+    ],
+)
+def test_verify_release_receipt_signature_false_on_malformed_signature(signature):
+    signed = {**_signed_receipt(), "signature": signature}
+    assert verify_release_receipt_signature(signed, signing_key=b"key") is False
+
+
+@pytest.mark.parametrize("digest", [None, "é" * 64])
+def test_verify_release_receipt_signature_false_on_malformed_digest(digest):
+    signed = {**_signed_receipt(), "receipt_digest": digest}
+    assert verify_release_receipt_signature(signed, signing_key=b"key") is False
+
+
+def test_committed_release_receipt_digest_matches_its_body_and_is_unsigned():
+    path = Path(__file__).resolve().parents[1] / "docs" / "release_receipts" / "1.0.0.json"
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    body = {k: v for k, v in receipt.items() if k not in ("receipt_digest", "signature")}
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+    assert receipt["receipt_digest"] == digest
+    assert receipt["signature"] == {"available": False}
+    assert verify_release_receipt_signature(receipt, signing_key=b"any") is False
 
 
 # ── CLI: `tracefork release-receipt` ─────────────────────────────────────

@@ -38,8 +38,8 @@ independently-verifiable proof; a real PKI/secrets-provisioning signing
 tier is out of scope here (avoids that scope-blow while staying
 offline/$0, stdlib `hmac` + `hashlib` only). Same "typed ceiling, never
 overclaim" discipline as `certificate.py`'s `ReplayCertificate`.
-`verify_release_receipt_signature()` checks a signature back against a
-candidate key.
+`verify_release_receipt_signature()` recomputes the digest from the body and
+checks the signature against a candidate key, so an edited receipt fails.
 """
 
 from __future__ import annotations
@@ -75,6 +75,13 @@ SCHEMA_VERSION = "tracefork/release-receipt/v1"
 #: for why this is an honest symmetric attestation, not an asymmetric
 #: signature.
 _SIGNATURE_ALGORITHM = "HMAC-SHA256"
+
+
+def _body_digest(receipt: dict[str, Any]) -> str:
+    """The content address of a receipt's body: every field except
+    ``receipt_digest`` and ``signature``."""
+    body = {k: v for k, v in receipt.items() if k not in ("receipt_digest", "signature")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _absent() -> dict[str, Any]:
@@ -239,8 +246,7 @@ def build_release_receipt(
         "calibration": calibration_dict,
         "generated_at": generated_at or _dt.datetime.now(_dt.UTC).isoformat(),
     }
-    receipt_digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
-    return {**body, "receipt_digest": receipt_digest}
+    return {**body, "receipt_digest": _body_digest(body)}
 
 
 def sign_release_receipt(receipt: dict[str, Any], *, signing_key: bytes | None) -> dict[str, Any]:
@@ -274,15 +280,27 @@ def sign_release_receipt(receipt: dict[str, Any], *, signing_key: bytes | None) 
 def verify_release_receipt_signature(receipt: dict[str, Any], *, signing_key: bytes) -> bool:
     """Check `receipt["signature"]` against `signing_key`.
 
-    Returns `False` when the signature is absent, when `receipt_digest` was
-    mutated after signing (the recomputed HMAC no longer matches), or when
-    `signing_key` doesn't match the key the receipt was actually signed
-    with. Uses `hmac.compare_digest` for a constant-time comparison.
+    The digest is recomputed from the body, compared with the stored
+    `receipt_digest`, and then HMAC-checked, so an edit to any field after
+    signing fails. Returns `False` (never raises) when the signature is absent
+    or malformed, when the body or digest was changed, or when `signing_key`
+    is not the key the receipt was signed with. Both comparisons are
+    constant-time (`hmac.compare_digest`).
     """
     signature = receipt.get("signature")
-    if not signature or not signature.get("available"):
+    if not isinstance(signature, dict) or not signature.get("available"):
         return False
-    expected = hmac.new(
-        signing_key, receipt["receipt_digest"].encode("utf-8"), hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(expected, signature.get("value", ""))
+    stored = receipt.get("receipt_digest")
+    value = signature.get("value")
+    if (
+        signature.get("algorithm") != _SIGNATURE_ALGORITHM
+        or not isinstance(stored, str)
+        or not isinstance(value, str)
+    ):
+        return False
+    digest = _body_digest(receipt).encode("utf-8")
+    # Compared as bytes: `compare_digest` raises on a non-ASCII `str`.
+    if not hmac.compare_digest(digest, stored.encode("utf-8", "replace")):
+        return False
+    expected = hmac.new(signing_key, digest, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode("utf-8"), value.encode("utf-8", "replace"))
