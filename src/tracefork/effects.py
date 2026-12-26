@@ -193,6 +193,12 @@ def _int(value: Any, default: int = 0) -> int:
     return value if type(value) is int else default
 
 
+# How each provider says the output ended at a token limit.
+_CUT_OFF = frozenset(
+    {"max_tokens", "model_context_window_exceeded", "length", "incomplete", "MAX_TOKENS"}
+)
+
+
 @dataclass
 class _Call:
     """One tool call being assembled from a response."""
@@ -217,8 +223,16 @@ class _Response:
         self.calls: dict[Any, _Call] = {}
         self.problems: list[str] = []
         self.stopped = False  # a stream-wide end marker was seen
+        self.cut_off = False  # the output ended at the token limit
         self.choices: dict[int, bool] = {}  # OpenAI choice -> finished
         self.candidates: dict[int, bool] = {}  # Gemini candidate -> finished
+
+    def _note_cut_off(self, event: dict[str, Any]) -> None:
+        holders = [event, _dict(event.get("delta")), _dict(event.get("response"))]
+        ends = [h.get(k) for h in holders for k in ("stop_reason", "stopReason", "status")]
+        for key, end in (("choices", "finish_reason"), ("candidates", "finishReason")):
+            ends += [_dict(item).get(end) for item in _list(event.get(key))]
+        self.cut_off |= any(isinstance(end, str) and end in _CUT_OFF for end in ends)
 
     @property
     def finished(self) -> bool:
@@ -238,6 +252,7 @@ class _Response:
     def event(self, event: Any) -> None:
         if not isinstance(event, dict):
             return
+        self._note_cut_off(event)
         kind = event.get("type")
         kind = kind if isinstance(kind, str) else ""
         if kind == "error":
@@ -396,6 +411,9 @@ def _read_response(body: bytes) -> tuple[list[tuple[str, dict[str, Any], str]], 
     elif not finished:
         response.problems.append("the stream has no finish marker")
 
+    if response.cut_off and response.calls:
+        response.problems.append("the output was cut off by the token limit")
+
     calls: list[tuple[str, dict[str, Any], str]] = []
     for call in response.calls.values():
         text = "".join(call.fragments)
@@ -403,6 +421,8 @@ def _read_response(body: bytes) -> tuple[list[tuple[str, dict[str, Any], str]], 
         if not text and not closed:
             continue  # its arguments may not have arrived yet
         arguments = _arguments(text or call.arguments)
+        if response.cut_off and not arguments:
+            continue  # the limit may have come before its arguments
         if not isinstance(call.name, str) or not call.name:
             response.problems.append("a tool call has no name")
         elif arguments is None:

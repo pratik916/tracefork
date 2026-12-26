@@ -160,25 +160,50 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True)
 
 
-def _same_call(op: SettlementOp, use: ToolUse) -> bool:
-    """Whether a frame records the call `use` requested: equal name and equal
-    arguments, or a `NativeToolSeam` frame (`{"args", "kwargs"}`) whose values
-    are the requested ones. A renamed tool (e.g. an `mcp__server__` prefix)
-    does not match, so it is listed in both places."""
+_EXACT, _IN_ORDER, _ANY_ORDER = 0, 1, 2
+
+
+def _match_rank(op: SettlementOp, use: ToolUse) -> int | None:
+    """How well a frame records the call `use` requested, lower is better:
+    equal arguments, or a `NativeToolSeam` frame (`{"args", "kwargs"}`) holding
+    the requested values, positional ones in the request's key order or not.
+    `None` is no match: a renamed tool (e.g. an `mcp__server__` prefix) is
+    therefore listed in both places."""
     if op.tool_name != use.tool_name:
-        return False
+        return None
     if _canonical(op.arguments) == _canonical(use.arguments):
-        return True
+        return _EXACT
     args, kwargs = op.arguments.get("args"), op.arguments.get("kwargs")
     if set(op.arguments) != {"args", "kwargs"}:
-        return False
+        return None
     if not isinstance(args, list) or not isinstance(kwargs, dict):
-        return False
+        return None
     rest = dict(use.arguments)
     for key, value in kwargs.items():
         if key not in rest or _canonical(rest.pop(key)) != _canonical(value):
-            return False
-    return sorted(map(_canonical, rest.values())) == sorted(map(_canonical, args))
+            return None
+    wanted, given = list(map(_canonical, rest.values())), list(map(_canonical, args))
+    if wanted == given:
+        return _IN_ORDER
+    return _ANY_ORDER if sorted(wanted) == sorted(given) else None
+
+
+def _without_recorded(ops: tuple[SettlementOp, ...], uses: tuple[ToolUse, ...]) -> list[ToolUse]:
+    """`uses` minus the ones a frame records; one frame accounts for at most one
+    request, best matches first. A frame that fits several different requests
+    equally loosely accounts for none, so nothing is dropped on a guess."""
+    pending, unmatched = list(uses), list(ops)
+    for rank in (_EXACT, _IN_ORDER, _ANY_ORDER):
+        still_unmatched = []
+        for op in unmatched:
+            fits = [i for i, use in enumerate(pending) if _match_rank(op, use) == rank]
+            distinct = {_canonical(pending[i].arguments) for i in fits}
+            if not fits or (rank == _ANY_ORDER and len(distinct) > 1):
+                still_unmatched.append(op)
+            else:
+                del pending[fits[0]]
+        unmatched = still_unmatched
+    return pending
 
 
 def branch_settlement_diff(
@@ -230,13 +255,6 @@ def branch_settlement_diff(
     )
 
     uses, unreadable = recorded_tool_uses(delta_tape)
-    pending = list(uses)
-    for op in ops:  # one frame accounts for at most one request
-        for i, use in enumerate(pending):
-            if _same_call(op, use):
-                del pending[i]
-                break
-
     return SettlementDiff(
         parent_tape_digest=parent_tape.digest(),
         branch_digest=resolved_branch_digest,
@@ -244,7 +262,7 @@ def branch_settlement_diff(
         ops=ops,
         requested_calls=tuple(
             RequestedCall(u.tool_name, u.arguments, u.tool_use_id, d_step + u.exchange_index)
-            for u in pending
+            for u in _without_recorded(ops, uses)
         ),
         unreadable_responses=tuple(
             UnreadableResponse(d_step + u.exchange_index, u.reason) for u in unreadable

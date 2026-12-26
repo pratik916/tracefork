@@ -353,3 +353,32 @@ def test_streamed_call_is_exported_and_unreadable_stream_is_listed():
     assert [(c.tool_name, c.arguments) for c in diff.requested_calls] == [("write_file", _ARGS)]
     (unreadable,) = to_settlement_json(diff)["predicate"]["unreadable_responses"]
     assert unreadable["exchange_step"] == 2 and unreadable["reason"]
+
+
+def _swapped(*positional) -> tuple[list, list]:
+    requests = [{"src": "a", "dst": "b"}, {"src": "b", "dst": "a"}]
+    delta = Tape(exchanges=[(b"{}", make_tool_use_response("cp", r)) for r in requests])
+    for i, args in enumerate(positional):
+        frame = make_tool_call_frame(i, "cp", args)
+        delta.append_tool_exchange(frame, make_result_frame(i, {}))
+    diff = branch_settlement_diff(Tape(), delta, divergence_step=0)
+    return [c.arguments for c in diff.requested_calls], requests
+
+
+def test_a_positional_frame_absorbs_the_request_with_its_argument_order():
+    left, (first, _second) = _swapped({"args": ["b", "a"], "kwargs": {}})
+    assert left == [first]
+
+
+def test_an_exact_frame_is_matched_before_a_positional_one():
+    left, _ = _swapped({"args": ["a", "b"], "kwargs": {}}, {"src": "b", "dst": "a"})
+    assert left == []
+
+
+def test_an_ambiguous_positional_frame_absorbs_nothing():
+    requests = [{"x": 1, "y": 2, "z": 3}, {"x": 2, "y": 1, "z": 3}]
+    delta = Tape(exchanges=[(b"{}", make_tool_use_response("f", r)) for r in requests])
+    frame = make_tool_call_frame(0, "f", {"args": [3, 1, 2], "kwargs": {}})
+    delta.append_tool_exchange(frame, make_result_frame(0, {}))
+    diff = branch_settlement_diff(Tape(), delta, divergence_step=0)
+    assert [c.arguments for c in diff.requested_calls] == requests

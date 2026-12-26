@@ -5,6 +5,7 @@ Scope (see checkpoint.py's module docstring): exchanges only, not draws/nondet
 """
 
 import asyncio
+import contextlib
 import os
 import sqlite3
 
@@ -524,7 +525,18 @@ def test_checkpoint_file_without_the_arrival_column_still_opens(tmp_path):
     con.close()
     assert recover_checkpoint(path)[0].arrival_order == [None]
 
+    # Marked finished but holding no saved tape: its rows are unrecovered.
+    con = sqlite3.connect(path)
+    con.execute("INSERT INTO checkpoint_meta VALUES ('was_finalized', '1')")
+    con.commit()
+    with pytest.raises(CheckpointInUseError):
+        CheckpointWriter(path)
+    con.execute("DELETE FROM checkpoint_meta")
+    con.commit()
+    con.close()
+
     # A finished file of that age can be reused: the writer adds the column.
+    Tape(exchanges=[(b"a", b"b")]).save(path)
     con = sqlite3.connect(path)
     con.execute("INSERT INTO checkpoint_meta VALUES ('was_finalized', '1')")
     con.commit()
@@ -534,3 +546,54 @@ def test_checkpoint_file_without_the_arrival_column_still_opens(tmp_path):
     tape, _ = recover_checkpoint(path)
     assert tape.exchanges == [(b"c", b"d")]
     assert tape.arrival_order == [None]
+
+
+def test_an_old_finalized_file_with_a_later_crashed_run_is_refused(tmp_path):
+    """Files from before the `writer` key could mix a finished run with rows of a
+    crashed one, which nothing has recovered."""
+    path = str(tmp_path / "old.sqlite")
+    writer = CheckpointWriter(path)
+    writer.append_exchange(b"req", b"resp")
+    tape = Tape(exchanges=[(b"req", b"resp")])
+    writer.finalize(tape)
+    con = sqlite3.connect(path)
+    con.execute("DELETE FROM checkpoint_meta WHERE key = 'writer'")
+    con.commit()
+    CheckpointWriter(path).finalize(Tape())  # nothing extra: reusable
+
+    writer = CheckpointWriter(path)
+    writer.append_exchange(b"req", b"resp")
+    writer.finalize(tape)
+    con.execute("DELETE FROM checkpoint_meta WHERE key = 'writer'")
+    con.execute(
+        "INSERT INTO checkpoint_exchanges (req, resp) SELECT req, resp FROM checkpoint_exchanges"
+    )
+    con.commit()
+    con.close()
+    with pytest.raises(CheckpointInUseError):
+        CheckpointWriter(path)
+
+
+@pytest.mark.parametrize("cls", [Recorder, AsyncRecorder])
+def test_a_refused_checkpoint_closes_the_recording_span(tmp_path, monkeypatch, cls):
+    path = str(tmp_path / "used.sqlite")
+    CheckpointWriter(path).append_exchange(b"req", b"resp")
+    open_spans = []
+
+    @contextlib.contextmanager
+    def span(name, **_kwargs):
+        open_spans.append(name)
+        try:
+            yield
+        finally:
+            open_spans.remove(name)
+
+    monkeypatch.setattr("tracefork.recorder.traced_span", span)
+    sdk = anthropic.Anthropic if cls is Recorder else anthropic.AsyncAnthropic
+    recorder = cls(sdk(api_key="sk-fake"), checkpoint_path=path)
+    with pytest.raises(CheckpointInUseError):
+        if cls is Recorder:
+            recorder.__enter__()
+        else:
+            asyncio.run(recorder.__aenter__())
+    assert open_spans == []

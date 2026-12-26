@@ -455,3 +455,52 @@ def test_objects_without_on_skip_is_unchanged_and_reports_skips_with_it():
     assert list(pricing._objects(body)) == [{"a": 1}]
     assert list(pricing._objects(body, on_skip=skipped.append)) == [{"a": 1}]
     assert len(skipped) == 1
+
+
+def _cut_off_responses():
+    call = {"id": "c", "type": "function", "function": {"name": "rm", "arguments": ""}}
+    use = {"type": "tool_use", "id": "t", "name": "rm", "input": {}}
+    stream = anthropic_events(("rm", ""), stop=False)
+    stream += [{"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}]
+    item = {"type": "function_call", "name": "rm", "call_id": "c", "arguments": ""}
+    responses = {"status": "incomplete", "output": [item]}
+    part = {"functionCall": {"name": "rm", "args": {}}}
+    return {
+        "anthropic": json.dumps({"stop_reason": "max_tokens", "content": [use]}).encode(),
+        "anthropic-sse": sse(*stream, {"type": "message_stop"}),
+        "chat": json.dumps(
+            {"choices": [{"finish_reason": "length", "message": {"tool_calls": [call]}}]}
+        ).encode(),
+        "responses": json.dumps(responses).encode(),
+        "responses-sse": sse({"type": "response.incomplete", "response": responses}),
+        "gemini": json.dumps(
+            {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [part]}}]}
+        ).encode(),
+        "converse": json.dumps(
+            {
+                "stopReason": "max_tokens",
+                "output": {
+                    "message": {
+                        "content": [{"toolUse": {"toolUseId": "t", "name": "rm", "input": {}}}]
+                    }
+                },
+            }
+        ).encode(),
+    }
+
+
+@pytest.mark.parametrize("wire", sorted(_cut_off_responses()))
+def test_a_call_cut_off_by_the_token_limit_is_unreadable_not_complete(wire):
+    uses, unreadable = recorded_tool_uses(Tape(exchanges=[(b"{}", _cut_off_responses()[wire])]))
+    assert uses == ()
+    assert "token limit" in unreadable[0].reason
+
+
+def test_a_complete_call_before_the_token_limit_is_kept_but_marked():
+    block = {"type": "tool_use", "id": "t", "name": "rm", "input": {"path": "/x"}}
+    body = json.dumps({"stop_reason": "max_tokens", "content": [block]}).encode()
+    uses, unreadable = recorded_tool_uses(Tape(exchanges=[(b"{}", body)]))
+    assert [u.arguments for u in uses] == [{"path": "/x"}]
+    assert unreadable
+    text = json.dumps({"stop_reason": "max_tokens", "content": [{"type": "text", "text": "a"}]})
+    assert recorded_tool_uses(Tape(exchanges=[(b"{}", text.encode())])) == ((), ())

@@ -203,6 +203,22 @@ class CheckpointWriter:
             con.execute("BEGIN IMMEDIATE")
             meta = dict(con.execute("SELECT key, value FROM checkpoint_meta").fetchall())
             (held,) = con.execute("SELECT COUNT(*) FROM checkpoint_exchanges").fetchone()
+            extra = 0
+            if meta.get("was_finalized") == "1" and "writer" not in meta:
+                # Before `writer` existed, a crashed run could add its rows to an
+                # already finalized file, and recovery never returned them.
+                has_tape = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+                ).fetchone()
+                count = "SELECT COUNT(*) FROM events WHERE kind = 'exchange'"
+                saved = con.execute(count).fetchone()[0] if has_tape else 0
+                extra = held - saved
+            if extra > 0:
+                raise CheckpointInUseError(
+                    f"checkpoint {path!r} holds {extra} exchange(s) from a later recording that "
+                    "did not finish, after the finished one; copy the file somewhere safe and "
+                    "use another path"
+                )
             if held and meta.get("was_finalized") != "1":
                 raise CheckpointInUseError(
                     f"checkpoint {path!r} holds {held} exchange(s) from a recording that did not "

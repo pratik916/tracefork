@@ -399,7 +399,7 @@ def _open_store_or_exit(path: Path, *, create: bool = False) -> TapeStore:
     unless `create` is set."""
     from tracefork.store import TapeStore
 
-    if path.exists():
+    if os.path.exists(path):  # unlike Path.exists on 3.12, never raises
         _require_store_or_exit(path)
     elif not create:
         _err(f"No store found at {path}")
@@ -413,7 +413,8 @@ def _open_store_or_exit(path: Path, *, create: bool = False) -> TapeStore:
 
 def _load_tape_or_exit(path: Path) -> Tape:
     """Load a single `.tape.sqlite` file, or print one line and exit 1 for a
-    missing, unreadable, truncated or tampered file (see `_storage_error`)."""
+    missing, unreadable, truncated or tampered file (see
+    `_exit_on_storage_error`)."""
     from tracefork.tape import Tape
 
     try:
@@ -1703,7 +1704,7 @@ def serve(
         _err(f"invalid {source}: {exc}")
         raise typer.Exit(1) from exc
 
-    if store.exists():  # a checkpoint-only live tail needs no store
+    if os.path.exists(store):  # a checkpoint-only live tail needs no store
         _require_store_or_exit(store)
     try:
         init_store(str(store))
@@ -2324,7 +2325,7 @@ def bundle_import(
     from tracefork.bundle import import_bundle
     from tracefork.store import ForkPointDriftError, TapeConflictError
 
-    if not bundle_path.exists():
+    if not os.path.exists(bundle_path):
         _err(f"No bundle found at {bundle_path}")
         raise typer.Exit(1)
 

@@ -333,3 +333,17 @@ def test_dispatch_lets_programming_errors_escape(tmp_path, monkeypatch, error):
             dispatch(store, "diff run-a a1")
     finally:
         store.close()
+
+
+def test_a_damaged_tape_is_one_error_and_the_repl_survives_it(tmp_path, capsys):
+    store = TapeStore(str(tmp_path / "store.db"))
+    store.save_tape(Tape(exchanges=[(b"{}", b"{}")]), run_id="good")
+    store.save_tape(Tape(exchanges=[(b"{}", b'{"a":1}')]), run_id="bad")
+    store._con.execute("UPDATE tapes SET tape_bytes = substr(tape_bytes, 1, 40) WHERE run_id='bad'")
+    store._con.commit()
+    for line in ("state bad 0", "diff good bad --step 0"):
+        with pytest.raises(QueryError, match="damaged"):
+            dispatch(store, line)
+    QueryShell(store).onecmd("state bad 0")
+    assert "error:" in capsys.readouterr().out
+    store.close()

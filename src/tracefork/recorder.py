@@ -35,6 +35,7 @@ Usage (async):
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import anthropic
@@ -56,6 +57,21 @@ from .tape import Tape
 from .transport import AsyncTraceforkTransport, TraceforkTransport
 
 __all__ = ["Recorder", "AsyncRecorder"]
+
+
+def _open_checkpoint(path: str, tape: Tape, span_cm: Any) -> CheckpointWriter:
+    """Open the checkpoint, closing the recording's span if the path is refused:
+    `__exit__` does not run when `__enter__` raises."""
+    try:
+        return CheckpointWriter(
+            path,
+            agent_name=tape.agent_name,
+            boundary=tape.boundary,
+            content_redacted=tape.content_redacted,
+        )
+    except BaseException:
+        span_cm.__exit__(*sys.exc_info())
+        raise
 
 
 class Recorder:
@@ -193,12 +209,7 @@ class Recorder:
         orig_inner = self._orig_client._client._transport
         on_exchange = None
         if self._checkpoint_path is not None:
-            self._checkpoint = CheckpointWriter(
-                self._checkpoint_path,
-                agent_name=self._agent_name,
-                boundary=self._tape.boundary,
-                content_redacted=self._tape.content_redacted,
-            )
+            self._checkpoint = _open_checkpoint(self._checkpoint_path, self._tape, self._span_cm)
             on_exchange = self._checkpoint.append_exchange
         transport = TraceforkTransport(
             "record",
@@ -346,12 +357,7 @@ class AsyncRecorder:
         orig_inner = self._orig_client._client._transport
         on_exchange = None
         if self._checkpoint_path is not None:
-            self._checkpoint = CheckpointWriter(
-                self._checkpoint_path,
-                agent_name=self._agent_name,
-                boundary=self._tape.boundary,
-                content_redacted=self._tape.content_redacted,
-            )
+            self._checkpoint = _open_checkpoint(self._checkpoint_path, self._tape, self._span_cm)
             on_exchange = self._checkpoint.append_exchange
         transport = AsyncTraceforkTransport(
             "record",

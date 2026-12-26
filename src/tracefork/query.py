@@ -41,6 +41,7 @@ from .diff import DiffInputError, branch_diff, require_branch_of, tape_diff
 from .errors import TraceforkError
 from .report import _tape_to_data
 from .store import ForkPointDriftError
+from .tape import CorruptTapeError
 
 if TYPE_CHECKING:
     from .diff import RangeDiff, StepDiff
@@ -198,6 +199,15 @@ def format_tree(store: TapeStore, run_id: str) -> str:
 
 
 def dispatch(store: TapeStore, line: str) -> str:
+    """Run one query-language ``line`` (see `_route`). A damaged tape is a
+    `QueryError` too, so one bad row does not end a REPL session."""
+    try:
+        return _route(store, line)
+    except CorruptTapeError as exc:
+        raise QueryError(f"a tape this query needs is damaged: {exc}") from exc
+
+
+def _route(store: TapeStore, line: str) -> str:
     """Parse one query-language ``line`` and route it to the matching
     ``format_*`` function above.
 
