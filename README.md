@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (2092 tests, $0)
+uv run pytest -q                       # full offline suite (2293 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -271,7 +271,8 @@ and body hashes cannot show when it differs. A cold `AsyncAnthropic` resolves it
 headers in a worker thread per task and does shuffle it, so warm a replay client first with
 `tracefork.boundary_guard.warm_anthropic_async_client_platform(client)` (`AsyncRecorder` does
 this for the client it wraps). Tapes recorded before format v8 did not store that order: they
-replay in completion order, with a warning where a concurrent batch makes this ambiguous.
+replay in completion order, with a warning where a concurrent batch makes this ambiguous
+(proxy tapes that old hold no concurrency log, so they get no warning).
 
 **Headers are out of scope by default.** The bit-exactness claim is asserted on the request
 *body* only: the default matcher fingerprints `sha256(request.content)` and never looks at a
@@ -437,14 +438,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                2092 offline tests ($0, no key)
+tests/                2293 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 2092 offline tests
+uv run pytest -q                       # all 2293 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

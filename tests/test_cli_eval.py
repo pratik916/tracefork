@@ -113,6 +113,7 @@ def test_live_over_budget_and_missing_key(dataset, monkeypatch):
 
     monkeypatch.setattr(httpx2, "HTTPTransport", never)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     missing = run_cli(dataset, "--live")
     assert missing.exit_code == 1 and "ANTHROPIC_API_KEY" in missing.output
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fake")
@@ -149,6 +150,14 @@ def test_straddling_threshold_is_inconclusive(tmp_path):
 
 def one_bad_transport(case_id, trial):
     return ScriptedFakeLLM([FAILURE if case_id == "c0" else SUCCESS])
+
+
+def test_live_accepts_an_auth_token(dataset, monkeypatch, fake_live):
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "token-1")
+    result = run_cli(dataset, "--live")
+    assert result.exit_code == 0, result.output
+    assert len(fake_live) == 5
 
 
 @pytest.fixture

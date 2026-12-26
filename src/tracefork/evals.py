@@ -565,7 +565,7 @@ def run_dataset(
     priced: bool = False,
     budget_usd: float = 5.0,
     model: str | None = None,
-    api_key: str = "sk-ant-eval",
+    api_key: str | None = "sk-ant-eval",
     ci_method: CIMethod = CIMethod.WILSON,
     confidence: float = 0.95,
     progress: Callable[[int, int], None] | None = None,

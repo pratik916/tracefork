@@ -267,16 +267,12 @@ def _exit_on_live_tail_error(exc: BaseException) -> None:
     An API error's body, cause and traceback are never printed: an upstream may
     echo the credential back.
     """
-    import anthropic
-
-    from tracefork.fork import MissingCredentialError
+    from tracefork.fork import MissingCredentialError, describe_api_error, find_api_error
 
     if isinstance(exc, MissingCredentialError):
         _err(str(exc))
-    elif isinstance(exc, anthropic.APIError):
-        status = getattr(exc, "status_code", None)
-        suffix = f" (HTTP {status})" if status is not None else ""
-        _err(f"live tail failed: {type(exc).__name__}{suffix}")
+    elif (api_error := find_api_error(exc)) is not None:
+        _err(f"live tail failed: {describe_api_error(api_error)}")
     else:
         return
     raise typer.Exit(1) from None
@@ -2909,9 +2905,9 @@ def eval_run(
 
         agent_fn = _resolve_agent(agent)
         if live:
-            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-            if not api_key:
-                _err("--live needs ANTHROPIC_API_KEY")
+            api_key = None  # the SDK reads the environment, as for a fork
+            if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+                _err("--live needs ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
                 raise typer.Exit(1)
             estimate = evals.estimate_cost(dataset, k=k, model=model)
             typer.echo(f"  Eval estimate: ~${estimate:.4f} (budget ${budget:.2f})")

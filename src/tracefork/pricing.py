@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
@@ -163,8 +164,7 @@ def parse_cache_tokens(resp: bytes) -> tuple[int, int]:
     ``usage`` object. Returns ``(0, 0)`` on any parse failure, and counts an
     absent field as ``0`` (each field independently) -- a tape recorded before
     prompt caching was in play, a non-Anthropic response body, or a
-    streaming/opaque marker (the same tolerance ``blame._avg_tokens``'s own fallback already has for
-    ``input_tokens``/``output_tokens``).
+    streaming/opaque marker.
 
     Lives here rather than on ``providers.base.NormalizedResponse`` /
     ``ProviderAdapter.parse_response`` (the more natural long-term home once
@@ -245,10 +245,11 @@ def _objects(body: bytes) -> Iterator[Any]:
             yield event
         return
 
-    for line in body.decode(errors="replace").splitlines():
-        if line.startswith("data:"):
+    # Not str.splitlines: it also breaks on U+2028 and U+0085, which JSON may hold.
+    for line in re.split(rb"\r\n|\r|\n", body):
+        if line.startswith(b"data:"):
             try:
-                yield json.loads(line[len("data:") :])
+                yield json.loads(line[len(b"data:") :].decode(errors="replace"))
             except (ValueError, RecursionError):
                 continue
 
@@ -291,6 +292,12 @@ def parse_usage(resp: bytes) -> RecordedUsage:
                 one_hour = _count(detail.get("ephemeral_1h_input_tokens"))
                 if one_hour is not None:
                     _keep("cache_write_1h_tokens", one_hour)
+            details = usage.get("cacheDetails")  # Bedrock Converse
+            if isinstance(details, list):
+                writes = [d for d in details if isinstance(d, dict) and d.get("ttl") == "1h"]
+                _keep(
+                    "cache_write_1h_tokens", sum(_count(d.get("inputTokens")) or 0 for d in writes)
+                )
 
     one_hour = found.get("cache_write_1h_tokens", 0)
     return RecordedUsage(

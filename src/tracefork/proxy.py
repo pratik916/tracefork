@@ -207,7 +207,9 @@ class ReplayProxy:
     arrive in any order. Identical requests are served in the order they arrived
     at record time (see `transport.fingerprint_queues`); separate connections
     can still arrive in a different order at replay, which the proxy cannot
-    detect, and completion order is not reproduced. A
+    detect, and completion order is not reproduced. A proxy tape recorded before
+    format v8 holds neither arrival order nor a concurrency log, so its identical
+    requests are served in completion order with no warning. A
     request whose fingerprint has no (remaining) recorded match — an
     unrecorded request, or a real body/field change the matcher does not
     normalize away — is a hard error (`DivergenceError`, surfaced as HTTP 502).

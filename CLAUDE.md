@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(2092 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(2293 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -30,7 +30,7 @@ live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (2092 tests)
+uv run pytest -q                     # full offline suite (2293 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -756,8 +756,8 @@ The product lives in `src/tracefork/`:
   continuations at ONE fixed `step_index` (a different axis from `blame.py`'s
   per-step-across-runs comparison): each variant is forked `k` times via `ForkEngine.fork`
   (unchanged, zero-diff), graded by an `Oracle`, and scored by its own success rate (no
-  baseline to flip away from) with a `TournamentEngine.estimate` prices each trial as the
-  calls after `step_index`, each by its own recorded usage (`blame.exchange_costs`;
+  baseline to flip away from) with a Wilson CI (`blame.proportion_ci`, reused).
+  `TournamentEngine.estimate` prices each trial as the calls after `step_index`, each by its own recorded usage (`blame.exchange_costs`;
   `cost_per_fork_usd` overrides with a flat fee) BEFORE any trial runs, and `run()` raises
   `blame.py`'s own `BudgetExceededError` if that estimate exceeds `budget_usd`. Forking the
   tape's LAST exchange has an empty tail — `ForkTransport` never calls its inner transport

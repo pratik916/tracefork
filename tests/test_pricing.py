@@ -421,6 +421,27 @@ _GEMINI_EVENTS = (
         (b'{"usage": {"input_tokens": 5', (None, None, 0, 0, 0)),
         (b"data: {broken\n\n", (None, None, 0, 0, 0)),
         (b"[" * 100_000, (None, None, 0, 0, 0)),
+        (
+            'data: {"text": "a\u2028b\u0085c", "usageMetadata": {"promptTokenCount": 7, '
+            '"candidatesTokenCount": 8, "thoughtsTokenCount": 9000}}\r\n\r\n'.encode(),
+            (7, 9008, 0, 0, 0),
+        ),
+        (
+            _j(
+                {
+                    "usage": {
+                        "inputTokens": 1,
+                        "outputTokens": 2,
+                        "cacheWriteInputTokens": 50,
+                        "cacheDetails": [
+                            {"ttl": "1h", "inputTokens": 30},
+                            {"ttl": "5m", "inputTokens": 20},
+                        ],
+                    }
+                }
+            ),
+            (1, 2, 0, 50, 30),
+        ),
         (_event_stream({"usage": {"inputTokens": 3}})[:-2], (None, None, 0, 0, 0)),
     ],
     ids=[
@@ -445,6 +466,8 @@ _GEMINI_EVENTS = (
         "truncated-json",
         "broken-sse",
         "deeply-nested",
+        "unicode-separators-in-sse",
+        "converse-one-hour-write",
         "truncated-event-stream",
     ],
 )

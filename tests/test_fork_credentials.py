@@ -40,6 +40,7 @@ runner = CliRunner()
 KEY = "sk-ant-test-user-key-0001"
 TOKEN = "sk-ant-test-user-token-0002"
 AGENT = "tests.test_fork_credentials:three_turn_agent"
+WRAPPING = "tests.test_fork_credentials:wrapping_agent"
 SWALLOWING = "tests.test_fork_credentials:swallowing_agent"
 
 
@@ -56,6 +57,13 @@ def _turns(client: anthropic.Anthropic, n: int = 3) -> None:
 
 def three_turn_agent(client: anthropic.Anthropic) -> None:
     _turns(client)
+
+
+def wrapping_agent(client: anthropic.Anthropic) -> None:
+    try:
+        _turns(client)
+    except anthropic.APIError as exc:
+        raise RuntimeError("agent gave up") from exc
 
 
 def swallowing_agent(client: anthropic.Anthropic) -> None:
@@ -99,7 +107,7 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture(autouse=True)
 def model(monkeypatch, tmp_path):
     server = _Model()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
@@ -278,6 +286,13 @@ def test_a_custom_authorization_header_works_with_no_key(model, monkeypatch):
     assert {_creds(h) for h in model.seen} == {"Bearer gateway-token"}
 
 
+def test_a_custom_api_key_header_works_with_no_key(model, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: gateway-key")
+    assert _engine_fork().tail_recorded == 2
+    assert {h.get("x-api-key") for h in model.seen} == {"gateway-key"}
+    assert all("authorization" not in h for h in model.seen)
+
+
 def test_a_supplied_transport_never_sees_the_environment_key(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", TOKEN)
@@ -411,6 +426,21 @@ def test_server_401_is_502_and_does_not_leak_the_key(db, model, monkeypatch, cap
     assert resp.json()["detail"] == "live tail failed: AuthenticationError (HTTP 401)"
     assert KEY not in caplog.text
     assert _branches(db) == []
+
+
+def test_an_agent_that_wraps_the_api_error_does_not_leak_the_key(
+    tmp_path, db, model, monkeypatch, caplog
+):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    model.status = 401
+    result = runner.invoke(app, _fork_args(tmp_path, db, agent=WRAPPING))
+    assert result.exit_code == 1
+    assert "live tail failed: AuthenticationError (HTTP 401)" in result.output
+    assert isinstance(result.exception, SystemExit)
+
+    resp = _server_fork(db, agent=WRAPPING)
+    assert resp.status_code == 502, resp.text
+    assert KEY not in resp.text + result.output + caplog.text
 
 
 # ── the spend cap ───────────────────────────────────────────────────────────

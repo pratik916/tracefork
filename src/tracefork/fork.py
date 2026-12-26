@@ -109,6 +109,8 @@ __all__ = [
     "RebaseTransport",
     "ForkEngine",
     "MissingCredentialError",
+    "find_api_error",
+    "describe_api_error",
 ]
 
 # Sent when there is no credential to send. `_LiveTail` refuses to let it leave.
@@ -138,16 +140,40 @@ class _LiveTail(httpx2.BaseTransport):
         self.refused = False
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        if any(
-            _PLACEHOLDER_KEY in request.headers.get(name, "")
+        sent = {
+            name: _PLACEHOLDER_KEY in request.headers[name]
             for name in ("authorization", "x-api-key")
-        ):
+            if name in request.headers
+        }
+        if sent and all(sent.values()):
             self.refused = True
             raise MissingCredentialError(_MISSING_CREDENTIAL)
+        # A custom header carries the real credential: never send the placeholder.
+        for name, is_placeholder in sent.items():
+            if is_placeholder:
+                del request.headers[name]
         return self._inner.handle_request(request)
 
     def close(self) -> None:
         self._inner.close()
+
+
+def find_api_error(exc: BaseException | None) -> anthropic.APIError | None:
+    """The API error in an exception's cause/context chain, for a caller that
+    must not print the chain: an upstream may echo the credential back."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, anthropic.APIError):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def describe_api_error(error: anthropic.APIError) -> str:
+    """Type and status only, never the body."""
+    status = getattr(error, "status_code", None)
+    return type(error).__name__ + (f" (HTTP {status})" if status is not None else "")
 
 
 def _fork_client(

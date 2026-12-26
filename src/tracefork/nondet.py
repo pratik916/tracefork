@@ -158,15 +158,16 @@ class NondetSource(Protocol):
 class RecordingNondet:
     """Draws genuinely real values and logs each draw."""
 
-    #: Read by `UuidPatch` (see the module docstring).
-    sdk_ids_excluded = True
-
     def __init__(
         self,
         *,
         max_read_file_bytes: int = DEFAULT_MAX_READ_FILE_BYTES,
         redact_fn: Callable[[bytes], bytes] | None = None,
+        sdk_ids_excluded: bool = False,
     ) -> None:
+        #: Read by `UuidPatch` (see the module docstring). Whoever sets it must
+        #: also mark the tape with `SDK_IDS_PROVENANCE_KEY`, or replay misaligns.
+        self.sdk_ids_excluded = sdk_ids_excluded
         # Capture the real datetime.now, uuid.uuid4, and random.random at init
         # time, before Recorder.__enter__ patches uuid.uuid4 (datetime and
         # random are not patched by Recorder; capturing them is harmless).

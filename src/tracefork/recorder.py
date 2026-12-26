@@ -179,7 +179,8 @@ class Recorder:
         # A redactor may arrive inside `matcher=` alone; it covers draws too.
         capture = capture_redactor(effective_matcher, redactor)
         self._nondet = RecordingNondet(
-            redact_fn=capture.apply_request if capture is not None else None
+            redact_fn=capture.apply_request if capture is not None else None,
+            sdk_ids_excluded=True,
         )
         self._tape = Tape(agent_name=self._agent_name)
         # Share the draws list so recording nondet populates the tape's draws directly
@@ -333,7 +334,8 @@ class AsyncRecorder:
         # A redactor may arrive inside `matcher=` alone; it covers draws too.
         capture = capture_redactor(effective_matcher, redactor)
         self._nondet = RecordingNondet(
-            redact_fn=capture.apply_request if capture is not None else None
+            redact_fn=capture.apply_request if capture is not None else None,
+            sdk_ids_excluded=True,
         )
         self._tape = Tape(agent_name=self._agent_name)
         self._tape.draws = self._nondet.draws

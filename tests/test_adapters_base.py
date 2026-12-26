@@ -9,6 +9,7 @@ framework present at all.
 
 import uuid
 
+import anthropic
 import httpx2
 import pytest
 
@@ -24,9 +25,11 @@ from tracefork.adapters.base import (
     register_framework_adapter,
     registered_framework_adapters,
 )
-from tracefork.nondet import DivergenceError, ReplayNondet
+from tracefork.nondet import DivergenceError, RecordingNondet, ReplayNondet
+from tracefork.synthetic import ScriptedFakeLLM
 from tracefork.tape import Tape
 from tracefork.transport import TraceforkTransport
+from tracefork.wire import make_text_response
 
 # ── Step / StepDAG ────────────────────────────────────────────────────────────
 
@@ -214,6 +217,36 @@ def test_uuid_patch_skips_the_sdk_idempotency_draw_only_on_a_marked_tape(exclude
         patch.restore()
     assert (key == "c" * 32) is not excluded
     assert nondet.fully_consumed() is not excluded
+
+
+def test_a_tape_recorded_with_a_bare_uuid_patch_replays_through_an_adapter():
+    """No `Recorder` here, so nothing marks the tape: the log must stay complete."""
+
+    def run(transport):
+        client = anthropic.Anthropic(
+            api_key="k", http_client=httpx2.Client(transport=transport), max_retries=0
+        )
+        for _ in range(2):
+            message = {"role": "user", "content": uuid.uuid4().hex}
+            client.messages.create(model="m", max_tokens=5, messages=[message])
+
+    tape, nondet = Tape(), RecordingNondet()
+    patch = UuidPatch(nondet)
+    patch.install()
+    try:
+        run(TraceforkTransport("record", tape, ScriptedFakeLLM([make_text_response("a")] * 2)))
+    finally:
+        patch.restore()
+    tape.draws = nondet.draws
+
+    adapter = BaseFrameworkAdapter()
+    adapter._install_uuid_patch(adapter._replay_nondet(tape))
+    replay = TraceforkTransport("replay", tape)
+    try:
+        run(replay)
+    finally:
+        adapter.teardown()
+    assert replay.fully_consumed()
 
 
 # ── registry ────────────────────────────────────────────────────────────────
