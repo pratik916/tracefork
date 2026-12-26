@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
-from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -22,7 +21,6 @@ from pydantic import BaseModel
 
 from .checkpoint import CheckpointPathNotAllowedError, resolve_confined_checkpoint_path
 from .corpus import build_corpus_blame_index, corpus_report_to_dict, detect_regressions
-from .cost_profile import compute_cost_profile, cost_profile_to_dict
 from .fork import (
     BranchSpec,
     ForkEngine,
@@ -37,7 +35,12 @@ from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .redact import shows_redaction
 from .replay import ProvenanceMismatchError, matcher_for_tape
-from .report import _runs_template_path, _tape_to_data, _template_path
+from .report import (
+    _run_report_fields,
+    _runs_template_path,
+    _tape_to_data,
+    _template_path,
+)
 from .store import ForkPointDriftError, TapeStore
 from .tape import Tape
 
@@ -369,64 +372,9 @@ async def get_run(run_id: str) -> JSONResponse:
     except KeyError:
         raise HTTPException(status_code=404, detail=f"run {run_id!r} not found") from None
     data = _tape_to_data(tape)
-    data["run_id"] = run_id
-    # Additive: the run's saved branches (tracefork-bge.15's fork-tree panel
-    # data) — `list_branches` is the no-`delta_tape`-fetch summary shape, so
-    # this costs no extra `load_branch` round trips. Existing `/api/run`
-    # consumers that ignore the new key are unaffected.
-    data["branches"] = store.list_branches(run_id)
-    # Additive: deeper fork-of-fork rows, so the fork tree draws every level.
-    data["nested_branches"] = store.nested_branches(run_id)
-    # Additive: the run's persisted causal edges (blame + Shapley results
-    # `tracefork blame` already saved via `save_blame_report`/
-    # `save_shapley_report`) — drives the fork-tree panel's causal heatmap
-    # overlay (tracefork-bge.35). Existing `/api/run` consumers that ignore
-    # the new key are unaffected.
-    data["causal_edges"] = store.causal_edges_for_run(run_id)
-    # Additive: step_index-keyed blame/shapley dicts derived from the
-    # `causal_edges` rows just fetched above — zero extra store round trips.
-    # Mirrors `cli.py`'s `report` command's `blame_dict`/`shapley_dict` shape
-    # (`{step_index: row}`), except built from the persisted `causal_edges`
-    # row shape directly rather than a `--blame-report`/`--shapley-report`
-    # JSON file (this endpoint has no such file to read); `report.py`'s
-    # `_tape_to_data`/`generate_report` docstrings already document that the
-    # `causal_edges` row shape is an accepted `shapley` input. `{}` (falsy)
-    # when a run has no rows for that method, same neutral empty-state
-    # pattern every other key here already uses.
-    data["blame"] = {e["step_index"]: e for e in data["causal_edges"] if e.get("method") == "blame"}
-    data["shapley"] = {
-        e["step_index"]: e for e in data["causal_edges"] if e.get("method") == "shapley"
-    }
-    # Additive: per-model/per-tool cost dashboard (tracefork-bge.52), same
-    # one-line pattern as the `branches`/`causal_edges` lines above.
-    data["cost_profile"] = cost_profile_to_dict(compute_cost_profile(tape))
-    # Additive: external-anchor vocabulary (tracefork-bge.70) — responsible
-    # blame edges reachable via fork-promotion lineage, possibly from other
-    # run_ids. `data["run_id"]` is already set above.
-    data["causal_closure"] = store.causal_closure(run_id)
-    # Additive: branch_id -> full delta-tape report data — the exact shape
-    # `GET /api/branch/{id}` already returns, baked in here too so a
-    # fork-tree click needs no extra round trip. Mirrors `cli.py`'s `report`
-    # command's run_id path verbatim, including its `ForkPointDriftError`
-    # handling: a branch whose cited fork point has drifted since it was
-    # forked renders an explicit `{"error": "fork_point_drift"}` marker
-    # instead of aborting this whole response.
-    branch_details: dict[str, dict[str, Any]] = {}
-    for b in data["branches"]:
-        bid = b["branch_id"]
-        try:
-            branch = store.load_branch(bid)
-        except ForkPointDriftError as exc:
-            branch_details[bid] = {"error": "fork_point_drift", "detail": str(exc)}
-            continue
-        branch_details[bid] = {
-            **_tape_to_data(branch["delta_tape"]),
-            "divergence_step": branch["divergence_step"],
-            "mutation_desc": branch["mutation_desc"],
-            "branch_digest": branch["branch_digest"],
-            "parent_run_id": branch["parent_run_id"],
-        }
-    data["branch_details"] = branch_details
+    # `update`, not keyword arguments to `_tape_to_data`: the live API does not
+    # apply the static report's branch_details size cap.
+    data.update(_run_report_fields(store, run_id, tape))
     # `data["replay"]` deliberately stays the `{}` empty state `_tape_to_data`
     # already defaults to: a replay receipt needs live re-execution of the
     # recording agent (`ReplayVerifier(tape, agent_fn).verify()`), which this

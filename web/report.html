@@ -756,7 +756,7 @@ function renderBlame(data) {
     return `<div class="blame-row">
       <span class="blame-rank">${rank+1}</span>
       <div class="blame-info">
-        <div class="blame-step">step-${step}${evidenceHtml}</div>
+        <div class="blame-step">step-${escape(step)}${evidenceHtml}</div>
         <div class="blame-ci">95% CI [${info.ci_lo.toFixed(2)}, ${info.ci_hi.toFixed(2)}]${statsHtml}</div>
         ${trustHtml}
       </div>
@@ -846,7 +846,7 @@ function renderTrustFlags(info) {
   const undef = info.undefined !== undefined ? info.undefined : 0;
   const trials = info.trials !== undefined ? info.trials : (info.valid_trials || 0) + undef;
   const warn = info.trustworthy === false ? ' <span class="trust-warn">⚠ low-confidence</span>' : '';
-  return `<div class="trust-flags">divergence ${divPct}% · undefined ${undef}/${trials}${warn}</div>`;
+  return `<div class="trust-flags">divergence ${divPct}% · undefined ${escape(undef)}/${escape(trials)}${warn}</div>`;
 }
 
 let _selected = -1;
@@ -1402,7 +1402,7 @@ function renderBranchDiffTableHtml(branchId, branch) {
   const rowsHtml = rows
     .map(
       (r) => `<tr class="${r.changed ? 'diff-row-changed' : 'diff-row-same'}">
-      <td>${r.step}</td>
+      <td>${escape(r.step)}</td>
       <td>${_diffCellHtml(r.parentEx)}</td>
       <td>${_diffCellHtml(r.branchEx)}</td>
       <td>${r.changed ? '<span class="diff-status changed">changed</span>' : '<span class="diff-status same">same</span>'}</td>

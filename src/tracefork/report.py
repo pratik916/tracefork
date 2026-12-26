@@ -12,10 +12,14 @@ import base64
 import gzip
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .cost_profile import compute_cost_profile, cost_profile_to_dict
 from .providers import get_adapter
 from .tape import Tape
+
+if TYPE_CHECKING:
+    from .store import TapeStore
 
 __all__ = [
     "DEFAULT_COMPRESSION_STEP_THRESHOLD",
@@ -270,6 +274,47 @@ def _tape_to_data(
         # (`edge["run_id"] != data["run_id"]`) apart from one that's already
         # covered by this run's own `blame` rows. `None` when not passed.
         "run_id": run_id,
+    }
+
+
+def _run_report_fields(store: TapeStore, run_id: str, tape: Tape) -> dict[str, Any]:
+    """Every report field that describes a stored run, keyed by
+    `generate_report`'s keyword names. `server.get_run` and `cli.py`'s
+    `report <run_id>` both use it, so the two cannot drift.
+
+    `blame`/`shapley` are step_index-keyed views of the run's persisted
+    `causal_edges` rows. A branch whose cited fork point has drifted becomes an
+    `{"error": "fork_point_drift", ...}` entry in `branch_details`.
+    """
+    from .store import ForkPointDriftError
+
+    branches = store.list_branches(run_id)
+    causal_edges = store.causal_edges_for_run(run_id)
+    branch_details: dict[str, dict[str, Any]] = {}
+    for b in branches:
+        bid = b["branch_id"]
+        try:
+            branch = store.load_branch(bid)
+        except ForkPointDriftError as exc:
+            branch_details[bid] = {"error": "fork_point_drift", "detail": str(exc)}
+            continue
+        branch_details[bid] = {
+            **_tape_to_data(branch["delta_tape"]),
+            "divergence_step": branch["divergence_step"],
+            "mutation_desc": branch["mutation_desc"],
+            "branch_digest": branch["branch_digest"],
+            "parent_run_id": branch["parent_run_id"],
+        }
+    return {
+        "run_id": run_id,
+        "branches": branches,
+        "nested_branches": store.nested_branches(run_id),
+        "causal_edges": causal_edges,
+        "blame": {e["step_index"]: e for e in causal_edges if e.get("method") == "blame"},
+        "shapley": {e["step_index"]: e for e in causal_edges if e.get("method") == "shapley"},
+        "cost_profile": cost_profile_to_dict(compute_cost_profile(tape)),
+        "causal_closure": store.causal_closure(run_id),
+        "branch_details": branch_details,
     }
 
 

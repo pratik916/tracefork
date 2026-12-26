@@ -1209,7 +1209,8 @@ class TapeStore:
         """All causal edges (blame and Shapley) saved for ``run_id``, ordered
         by ``step_index`` then ``method``."""
         rows = self._con.execute(
-            f"SELECT {self._edge_select} FROM causal_edges WHERE run_id=? ORDER BY step_index, method",
+            f"SELECT {self._edge_select} FROM causal_edges "
+            "WHERE run_id=? ORDER BY step_index, method",
             (run_id,),
         ).fetchall()
         return [_edge_row_to_dict(r) for r in rows]
