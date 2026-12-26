@@ -2155,7 +2155,11 @@ def ingest(
     except (OSError, ValueError, RecursionError) as exc:
         _err(" ".join(f"cannot ingest {input_path}: {exc}".split()))
         raise typer.Exit(1) from exc
-    tape.save(str(output))
+    try:
+        tape.save(str(output))
+    except (OSError, sqlite3.Error) as exc:
+        _err(" ".join(f"cannot write {output}: {exc}".split()))
+        raise typer.Exit(1) from exc
 
     typer.echo(f"\n  Ingested {len(tape.exchanges)} exchange(s) -> {output}")
     typer.echo("  NOTE: step structure only, reconstructed from span attributes — NOT")

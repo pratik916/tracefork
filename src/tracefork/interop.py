@@ -34,7 +34,9 @@ a registered adapter name, or a semantic-convention spelling of one. Any other
 value, or none, is synthesized in the default (Anthropic) wire shape.
 
 **Bad input** raises `IngestError`, and so does a non-empty trace or dataset
-with no LLM step in it, rather than returning an empty tape.
+with no LLM step in it, rather than returning an empty tape. Spans are read
+from `scopeSpans` only; the older `instrumentationLibrarySpans` and the
+snake_case `scope_spans` are refused, not skipped.
 
 IMPORTANT — an ingested tape supports blame-by-re-execution, NOT $0
 bit-exact replay:
@@ -78,6 +80,7 @@ from .constants import GENAI_SEMCONV_VERSION, OTEL_INGESTED_BOUNDARY
 from .errors import TraceforkError
 from .providers import detect_provider, get_adapter, registered_providers
 from .providers.base import DEFAULT_PROVIDER, NormalizedResponse
+from .providers.bedrock import ANTHROPIC_VERSION
 from .store import TapeStore
 from .tape import Tape, sha256_hex
 
@@ -275,6 +278,43 @@ def _exchange_view(
         name or DEFAULT_PROVIDER, req, resp, request_url
     )
     return name or "unknown", request_model, normalized
+
+
+def _completion_text(response_bytes: bytes) -> str:
+    """Text of the first completion in a stream or an OpenAI Responses body,
+    which the adapters' `parse_response` does not read; ``""`` if there is none."""
+    deltas: list[str] = []
+    whole: list[str] = []
+    for event in pricing._objects(response_bytes):
+        try:
+            kind = event.get("type")
+            if kind == "response.output_text.delta":
+                deltas.append(event["delta"])
+            elif "choices" in event:  # Chat Completions chunk
+                deltas += [
+                    c["delta"].get("content") or ""
+                    for c in event["choices"]
+                    if c.get("index", 0) == 0 and "delta" in c
+                ]
+            elif "candidates" in event:  # Gemini chunk
+                parts = event["candidates"][0]["content"]["parts"]
+                deltas += [p["text"] for p in parts if "text" in p and not p.get("thought")]
+            elif "delta" in event:  # Anthropic and Bedrock Converse streams
+                deltas.append(event["delta"].get("text") or "")
+            else:  # Responses body, bare or inside `response.completed`
+                body = event.get("response", event)
+                whole += [
+                    block["text"]
+                    for item in body.get("output") or []
+                    for block in item.get("content") or []
+                    if block.get("type") == "output_text"
+                ]
+        except (AttributeError, KeyError, IndexError, TypeError):
+            continue
+    try:
+        return "".join(deltas or whole)
+    except TypeError:
+        return ""
 
 
 def blame_report_from_json(data: Mapping[str, Any]) -> BlameReport:
@@ -650,7 +690,11 @@ def build_openinference_dataset(
             {
                 "id": _hex_id(f"{tape.digest() or 'tracefork-empty-tape'}:{i}", 8),
                 OI_INPUT_VALUE: req.decode(errors="replace"),
-                OI_OUTPUT_VALUE: normalized.first_text() or resp.decode(errors="replace"),
+                OI_OUTPUT_VALUE: (
+                    normalized.first_text()
+                    or _completion_text(resp)
+                    or resp.decode(errors="replace")
+                ),
                 "metadata": metadata,
             }
         )
@@ -711,9 +755,15 @@ def _records(data: Any, key: str, other_key: str, other_flag: str) -> list[Any]:
 
 
 def _string(value: Any, what: str) -> str | None:
-    if value is None or isinstance(value, str):
+    if value is None:
         return value
-    raise IngestError(f"{what} must be a string, not {type(value).__name__}")
+    if not isinstance(value, str):
+        raise IngestError(f"{what} must be a string, not {type(value).__name__}")
+    try:
+        value.encode()
+    except UnicodeEncodeError as exc:  # a lone surrogate, which no tape can store
+        raise IngestError(f"{what} is not valid UTF-8 text") from exc
+    return value
 
 
 @contextmanager
@@ -730,6 +780,9 @@ def _malformed(what: str) -> Iterator[None]:
 def _iter_spans_sorted(resource_spans: list[Any]) -> list[dict[str, Any]]:
     spans: list[dict[str, Any]] = []
     for rs in resource_spans:
+        unread = [k for k in ("instrumentationLibrarySpans", "scope_spans") if rs.get(k)]
+        if unread and "scopeSpans" not in rs:
+            raise IngestError(f"spans under {unread[0]!r} are not read; expected 'scopeSpans'")
         for ss in rs.get("scopeSpans", []):
             spans.extend(ss.get("spans", []))
     spans.sort(key=lambda s: int(s.get("startTimeUnixNano", "0") or "0"))
@@ -751,7 +804,12 @@ def _synthesize_exchange(
     not recoverable from span attributes, so `messages` is deliberately empty.
     This is exactly the "not bit-exact" gap the module docstring documents.
     """
-    request_bytes = json.dumps({"model": model, "messages": []}, sort_keys=True).encode()
+    request: dict[str, Any] = {"model": model, "messages": []}
+    if provider == "bedrock":
+        # No request URL is synthesized, and the response is Anthropic-shaped:
+        # this is what lets `detect_provider` still say Bedrock.
+        request["anthropic_version"] = ANTHROPIC_VERSION
+    request_bytes = json.dumps(request, sort_keys=True).encode()
     adapter = get_adapter(provider)
     response_bytes = adapter.build_text_response(
         text,
@@ -798,7 +856,11 @@ def ingest_otel_trace(export: Mapping[str, Any], *, provider: str | None = None)
                 message_id=_string(attrs.get(ATTR_RESPONSE_ID), ATTR_RESPONSE_ID),
             )
             tape.append_exchange(req_bytes, resp_bytes)
-    if spans and not tape.exchanges:
+    if resource_spans and not tape.exchanges:
+        if not spans:
+            raise IngestError(
+                "no spans found under resourceSpans[].scopeSpans[]; nothing to ingest"
+            )
         raise IngestError(f"none of the {len(spans)} span(s) names a model; nothing to ingest")
     return tape
 

@@ -30,6 +30,7 @@ from tracefork.interop import (
     OI_MODEL_NAME,
     OI_OUTPUT_VALUE,
     OI_SPAN_KIND,
+    IngestError,
     OtlpExportError,
     _flatten_attrs,
     blame_report_from_json,
@@ -778,3 +779,127 @@ def test_cli_export_and_ingest_take_a_provider_override(tmp_path):
     for command in (export, ingest):
         line = _one_error_line(runner.invoke(app, [*command, "--provider", "nope"]))
         assert "nope" in line and "gemini" in line
+
+
+@pytest.mark.parametrize("key", ["instrumentationLibrarySpans", "scope_spans", "other"])
+def test_cli_ingest_of_spans_under_an_unread_key_fails(tmp_path, key):
+    source = tmp_path / "in.json"
+    span = _span({ATTR_REQUEST_MODEL: "gpt-4o"})
+    source.write_text(json.dumps({"resourceSpans": [{key: [{"spans": [span]}]}]}))
+    output = tmp_path / "out.tape.sqlite"
+    output.write_bytes(b"previous")
+    result = CliRunner().invoke(app, ["ingest", str(source), "--otel", "-o", str(output)])
+    assert "scopeSpans" in _one_error_line(result)
+    assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("key", ["instrumentationLibrarySpans", "scope_spans"])
+def test_ingest_does_not_drop_a_resource_that_uses_an_unread_spelling(key):
+    span = _span({ATTR_REQUEST_MODEL: "gpt-4o"})
+    export = _trace([span])
+    export["resourceSpans"].append({key: [{"spans": [span]}]})
+    with pytest.raises(IngestError, match=key):
+        ingest_otel_trace(export)
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        {"dataset_name": "\ud800", "examples": []},
+        {"examples": [{OI_OUTPUT_VALUE: "\ud800", "metadata": {}}]},
+    ],
+    ids=["dataset-name", "output"],
+)
+def test_cli_ingest_rejects_text_that_is_not_utf8(tmp_path, dataset):
+    source = tmp_path / "in.json"
+    source.write_text(json.dumps(dataset))
+    output = tmp_path / "out.tape.sqlite"
+    result = CliRunner().invoke(app, ["ingest", str(source), "--openinference", "-o", str(output)])
+    assert "UTF-8" in _one_error_line(result)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("target", ["missing/out.tape.sqlite", ".", "not-a-database"])
+def test_cli_ingest_reports_an_unwritable_output_in_one_line(tmp_path, target):
+    source = tmp_path / "in.json"
+    source.write_text('{"examples": []}')
+    (tmp_path / "not-a-database").write_bytes(b"x" * 200)
+    result = CliRunner().invoke(
+        app, ["ingest", str(source), "--openinference", "-o", str(tmp_path / target)]
+    )
+    assert "cannot write" in _one_error_line(result)
+
+
+@pytest.mark.parametrize(
+    ("url", "resp"),
+    [
+        (
+            "https://h/model/amazon.nova-pro-v1%3A0/converse",
+            {"output": {"message": {"content": [{"text": "a"}]}}},
+        ),
+        (
+            "https://h/model/x/invoke",
+            {"type": "message", "model": "claude-haiku-4-5-20251001", "content": []},
+        ),
+    ],
+    ids=["converse", "invoke-short-model"],
+)
+def test_bedrock_provider_survives_a_second_round_trip(url, resp):
+    tape = Tape(agent_name="t")
+    tape.append_exchange(b'{"messages":[]}', json.dumps(resp).encode(), request_url=url)
+    first = build_otel_trace(ingest_otel_trace(build_otel_trace(tape)))
+    second = build_openinference_dataset(
+        ingest_openinference_dataset(build_openinference_dataset(tape))
+    )
+    assert _llm_attrs(first)[0][ATTR_PROVIDER_NAME] == "bedrock"
+    assert second["examples"][0]["metadata"]["llm.provider"] == "bedrock"
+
+
+def _sse(*events: dict) -> bytes:
+    return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+
+
+def _chat(text: str, index: int = 0) -> dict:
+    return {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": index, "delta": {"content": text}}],
+    }
+
+
+def _anthropic_delta(text: str) -> dict:
+    return {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}
+
+
+def _gemini_chunk(text: str) -> dict:
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
+_RESPONSES_BODY = {
+    "object": "response",
+    "output": [
+        {"type": "reasoning", "summary": []},
+        {"type": "message", "content": [{"type": "output_text", "text": "hello"}]},
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "resp",
+    [
+        _sse(_chat("hel"), _chat("other", index=1), _chat("lo")) + b"data: [DONE]\n\n",
+        _sse(_anthropic_delta("hel"), _anthropic_delta("lo")),
+        _sse(_gemini_chunk("hel"), _gemini_chunk("lo")),
+        json.dumps([_gemini_chunk("hel"), _gemini_chunk("lo")]).encode(),
+        _sse(
+            {"type": "response.output_text.delta", "delta": "hel"},
+            {"type": "response.output_text.delta", "delta": "lo"},
+            {"type": "response.completed", "response": _RESPONSES_BODY},
+        ),
+        json.dumps(_RESPONSES_BODY).encode(),
+    ],
+    ids=["chat", "anthropic", "gemini-sse", "gemini-array", "responses-sse", "responses"],
+)
+def test_openinference_output_is_the_completion_text(resp):
+    tape = Tape(agent_name="t")
+    tape.append_exchange(b'{"model":"m"}', resp)
+    assert build_openinference_dataset(tape)["examples"][0][OI_OUTPUT_VALUE] == "hello"
