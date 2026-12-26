@@ -172,9 +172,9 @@ The product lives in `src/tracefork/`:
   provider-fetched URL, file id or unrecognised body key that the parent tape's requests did
   not use (`allow_server_side`); `anthropic-beta` only from `allowed_betas` (a tape records no
   headers); `_LiveTail` also enforces `allowed_hosts`. The prompt text itself still reaches
-  the provider. **Writable roots** (`check_writable_root`) must be data directories: never
-  the project, an import or `PATH` entry, the Python install, a store, git, a package,
-  home dot files, or anything already holding code. **Draws**: the child builds the same
+  the provider. **Writable roots** (`check_writable_root`) must be empty directories of
+  the user's own, away from the project and anything run or imported: a fixed rule, because a
+  list of dangerous file kinds is never complete. The CLI lists what was left there. **Draws**: the child builds the same
   `BranchNondet` an in-process fork does and reports fresh draws in its `done` frame, which
   the parent validates (`nondet.check_draw`) and redacts; a recorded env/file draw the child
   could not make itself (`pass_env`, readable roots) refuses the fork. The agent also runs

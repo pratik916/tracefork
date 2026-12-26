@@ -112,6 +112,8 @@ def outcomes(tmp_path_factory):
 def test_every_bypass_works_unsandboxed(outcomes):
     _, control = outcomes
     names = {attack.__name__ for attack in sandbox_attacks.ATTACKS} - sandbox_attacks.NO_CONTROL
+    if control.get("name_to_handle") in ("denied:EOPNOTSUPP", "denied:ENOTSUP"):  # e.g. a container's overlayfs
+        names.remove("name_to_handle")
     assert {name: control[name] for name in names if control[name] != "ok"} == {}
 
 

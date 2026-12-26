@@ -70,6 +70,7 @@ def misbehave(mode: str, wfd: int) -> None:
         "second_ready": b'{"kind":"ready"}',
         "bad_header_value": request(headers=[["accept", "a\r\nx-api-key: b"]]),
         "surrogate_url": request(url="https://sandbox.invalid/v1/messages\ud800"),
+        "idna_url": request(url="https://pxn--/"),
         "surrogate_method": request(method="PO\ud800"),
         "forged_draws": b'{"kind":"done","served":5}',
     }

@@ -30,9 +30,11 @@ the home directory or an ancestor of it, so `~/.ssh` and `~/.aws` stay closed.
   child chooses the model, `max_tokens` and the prompt, so anything it can read
   reaches the provider, and a server tool the recorded run used can be steered
   by that prompt to fetch or search.
-* A writable root must be a data directory (see `check_writable_root`). Treat
-  what the agent leaves there as untrusted: a new `conftest.py`, say, would be
-  run by the next `pytest`.
+* A writable root must be an empty directory away from your project and from
+  anything run or imported (see `check_writable_root`). Treat what the agent
+  leaves there as untrusted, and look at it before copying it anywhere.
+* `--budget` estimates from the recorded run and is not a cap: the child can make
+  up to `max_requests` live calls, on any model.
 * Recorded `clock`, `uuid` and `random` draws are served in the child. A recorded
   `get_env` or `read_file` draw is served only if the child could make it itself
   (`pass_env`, the readable roots); otherwise the fork is refused. After the
@@ -366,8 +368,9 @@ def _write_roots(spec: ConfinementSpec, options: SandboxOptions) -> tuple[str, .
         reason = check_writable_root(path, protected)
         if reason is not None:
             raise SandboxError(
-                f"refusing writable root {declared!r}: {reason}, so the agent could change "
-                "what you later run. Declare a data directory instead."
+                f"refusing writable root {declared!r}: {reason}, and the agent could leave "
+                "something there that runs later. Use an empty directory outside your project "
+                "(mktemp -d makes one) and copy back what you want to keep."
             )
         roots.append(path)
     return tuple(roots)
@@ -717,7 +720,8 @@ class _Broker:
         child come only the method, path, body and a few headers."""
         try:
             url = httpx2.URL(frame["url"])
-        except httpx2.InvalidURL:
+            _ = url.host, url.port, url.raw_path  # decoded lazily: may raise IDNAError
+        except (httpx2.InvalidURL, ValueError):
             raise _malformed("url") from None
         origin = httpx2.URL(PLACEHOLDER_ORIGIN)
         if (url.scheme, url.host, url.port) != (origin.scheme, origin.host, origin.port):

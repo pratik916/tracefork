@@ -251,6 +251,7 @@ def test_nonsense_timeout_is_refused(seconds):
         ("second_ready", SandboxProtocolError, "ready"),
         ("bad_header_value", SandboxProtocolError, "malformed"),
         ("surrogate_url", SandboxProtocolError, "malformed"),
+        ("idna_url", SandboxProtocolError, "malformed"),
         ("surrogate_method", SandboxProtocolError, "malformed"),
         ("forged_draws", SandboxProtocolError, "malformed"),
         ("pickle", SandboxProtocolError, "malformed"),
@@ -615,12 +616,11 @@ def agent(client):
 
 
 @pytest.fixture
-def cli_run(tmp_path, monkeypatch, server):
+def cli_run(tmp_path, tmp_path_factory, monkeypatch, server):
     (tmp_path / "sb_cli_agent.py").write_text(_CLI_AGENT)
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.chdir(tmp_path)  # the project: writable roots are inside it
-    out = tmp_path / "out"
-    out.mkdir()
+    monkeypatch.chdir(tmp_path)  # the project: a writable root must be outside it
+    out = tmp_path_factory.mktemp("out")
     pids = out / "pids"
     monkeypatch.setenv("TF_SB_PIDS", str(pids))
     db = tmp_path / "store.db"
@@ -694,6 +694,7 @@ def test_cli_coalition_and_session_fork_accept_sandbox(backend, cli_run, tmp_pat
         ],  # fmt: skip
     )
     assert coalition.exit_code == 0, coalition.output
+    cli_run["pids"].unlink()  # a writable root must start empty
     session = runner.invoke(
         app,
         [
@@ -735,6 +736,24 @@ def test_cli_sandbox_options_need_sandbox(cli_run, extra):
     assert result.exit_code == 1
     assert "--sandbox" in result.output
     assert _tiers(cli_run["db"], cli_run["run_id"]) == []
+
+
+@pytest.mark.parametrize("step", ["0", "99"], ids=["forked", "refused"])
+def test_cli_lists_what_the_agent_left_only_after_a_run(backend, cli_run, server, step):
+    args = ["fork", cli_run["run_id"], *cli_run["common"], *cli_run["boxed"]]
+    args[args.index("--step") + 1] = step
+    result = CliRunner().invoke(app, args)
+    assert (result.exit_code == 0) is (step == "0"), result.output
+    assert ("untrusted" in result.output) is (step == "0")
+    assert (repr(str(cli_run["pids"])) in result.output) is (step == "0")
+
+
+def test_cli_does_not_blame_the_agent_for_files_that_were_there(cli_run):
+    cli_run["pids"].write_text("mine")
+    args = ["fork", cli_run["run_id"], *cli_run["common"], *cli_run["boxed"]]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "not empty" in result.output and "untrusted" not in result.output
 
 
 def test_cli_sandbox_protects_the_store_it_was_given(cli_run, tmp_path):

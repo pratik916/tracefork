@@ -36,7 +36,7 @@ from tracefork.sandbox import (
     SandboxOptions,
     SandboxProtocolError,
 )
-from tracefork.sandbox_policy import BETA_EXTENSION, RequestPolicy
+from tracefork.sandbox_policy import BETA_EXTENSION, RequestPolicy, written_files
 from tracefork.tape import Tape
 
 LOOPBACK = ConfinementSpec(allowed_hosts=("127.0.0.1",))
@@ -348,6 +348,12 @@ ForkEngine.fork(
 
 
 def _running(pid: int) -> bool:
+    if sys.platform == "linux":  # slim images have no ps
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except FileNotFoundError:
+            return False
+        return stat.rpartition(")")[2].split()[0] != "Z"
     state = subprocess.run(
         ["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
     ).stdout.strip()
@@ -404,9 +410,14 @@ def _project(tmp_path: Path, monkeypatch) -> Path:
         tmp_path / "onpath",
         tmp_path / "tools",
         tmp_path / "repo" / ".git",
+        tmp_path / "repo" / "data",
+        tmp_path / "bare" / "objects",
+        tmp_path / "bare" / "data",
+        tmp_path / "a" / ".hidden" / "data",
     ):
         path.mkdir(parents=True)
     (home / ".zshrc").write_text("")
+    (tmp_path / "bare" / "HEAD").write_text("")
     (project / "scripts" / "run.py").write_text("")
     (project / "pkg" / "__init__.py").write_text("")
     (project / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
@@ -434,12 +445,16 @@ def _project(tmp_path: Path, monkeypatch) -> Path:
         ".git/hooks",
         ".github/workflows",
         "hooks",
+        "out",
         "logging",
         "state/trace.db",
         "state",
         "../onpath",
         "../tools",
         "../repo",
+        "../repo/data",
+        "../bare/data",
+        "../a/.hidden/data",
         "../home/.config",
         "../home/.config/fish",
         "../home/.zshrc",
@@ -459,11 +474,32 @@ def test_writable_root_that_could_plant_code_is_refused(tmp_path, monkeypatch, r
     assert started == []
 
 
-def test_a_data_directory_in_the_project_is_writable(tmp_path, monkeypatch):
-    project = _project(tmp_path, monkeypatch)
-    (project / "out" / "earlier.json").write_text("{}")
-    roots = sandbox._write_roots(ConfinementSpec(writable_roots=("out",)), SandboxOptions())
-    assert roots == (os.path.realpath(project / "out"),)
+def test_an_empty_directory_outside_the_project_is_writable(tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    spec = ConfinementSpec(writable_roots=("../out",))
+    assert sandbox._write_roots(spec, SandboxOptions()) == (os.path.realpath(out),)
+    for name in ("deploy.sh", "Makefile", "package.json", "notes.txt", ".hidden"):
+        (out / name).write_text("")
+        with pytest.raises(SandboxError, match="not empty"):
+            sandbox._write_roots(spec, SandboxOptions())
+        (out / name).unlink()
+
+
+def test_a_store_not_created_yet_is_protected(tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch)
+    (tmp_path / "out").mkdir()
+    options = SandboxOptions(protected_paths=(str(tmp_path / "out" / "new.db"),))
+    with pytest.raises(SandboxError, match="writable root"):
+        sandbox._write_roots(ConfinementSpec(writable_roots=("../out",)), options)
+
+
+def test_written_files_lists_links_and_nested_files(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "f").write_text("")
+    (tmp_path / "link").symlink_to("/etc")
+    assert written_files([str(tmp_path)]) == [str(tmp_path / "a" / "f"), str(tmp_path / "link")]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs a case-insensitive filesystem")

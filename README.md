@@ -146,14 +146,13 @@ provider would fetch, or another request key that the recorded run did not use
 
 ```bash
 uv run tracefork fork <run_id> --step 2 --response new.json --agent myproj.agent:run \
-  --sandbox --allowed-host api.anthropic.com --writable-root out
+  --sandbox --allowed-host api.anthropic.com --writable-root "$(mktemp -d)"
 ```
 
-A writable root has to be a data directory. The fork refuses the project directory or anything
-above it, `sys.path` and `PATH` entries, the Python install, the trace store, git and dot
-directories, Python packages, home startup files and configuration, and any directory that
-already holds code, an executable, a git repository or a hard link. A plain directory inside the
-project, such as `out`, is fine.
+A writable root has to be an empty directory of your own, outside your project, any git
+repository or Python package, dot directories, `sys.path` and `PATH` entries, the Python install,
+system directories and the trace store. After the run the command lists what the agent left there.
+Copy back what you want to keep once you have looked at it.
 
 The child can read the Python environment, `sys.path`, the working directory, the writable roots,
 each `--readable-root` and the system libraries; never `/`, your home directory or anything above
@@ -167,8 +166,9 @@ Know the limits before relying on it:
   to the allowed model host.
 - The prompt itself reaches the provider. The child writes it and picks the model and
   `max_tokens`, and a server tool that the recorded run used can be steered by it.
-- What the agent leaves in a writable root is untrusted: a new `conftest.py` there would be run
-  by your next `pytest`.
+- What the agent leaves in a writable root is untrusted.
+- `--budget` is an estimate from the recorded run, not a cap: the child can make up to 1,000 live
+  calls (`SandboxOptions.max_requests`), on any model.
 - The agent also runs under `BoundaryGuard`: threads, `time.sleep`, `time.monotonic` and direct
   `random` are refused.
 - A recorded `get_env` or `read_file` draw is served only if the child could make it itself

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An opt-in OS sandbox for forks (`--sandbox` on `fork`, `coalition-fork` and `session fork`, or
+  `ForkEngine.fork(sandbox=)`): the agent runs in a child process under macOS Seatbelt or Linux
+  Landlock plus seccomp, with no network and no credentials. The parent makes the model calls and
+  allows only what the recorded run used. It fails closed. `blame`, `tournament`, `eval` and
+  click-to-fork do not use it yet, and a kernel bug still escapes it; see the README for its
+  limits. (#57)
+- A prototype of joint coalition blame over a two-run session with one spawn
+  (`docs/cross-tape-blame-spec.md`), offline and internal. (#56)
 - `BlameEngine.shapley_rank(detect_conjunctions=True)`: an opt-in but-for check that credits
   the earlier half of a conjunction on a strictly sequential tape (`but_for_score`,
   `ShapleyReport.conjunction`). It measures necessity relative to the failing prefix, not a
@@ -24,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tracefork eval run` re-runs confirmed cases against an agent, with a `--budget` check for
   `--live`, a `--baseline` regression test (Fisher and sign tests, Benjamini-Hochberg) and
   `--min-pass-rate`. Datasets are versioned plain data holding minimised tapes (no
-  nondeterminism draws, tool exchanges or URL queries); prompts and responses are kept
+  tool exchanges, URL queries, or environment or file draws); prompts and responses are kept
   verbatim. Undefined trials count against the version that had them. (#60)
 - The architecture self-audit now runs as its own step in `scripts/e2e.sh` and CI
   (`python -m tracefork.selfaudit`, exit 1 on an unsanctioned call or an empty scan).
@@ -44,6 +52,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `replay` and `verify` report a refused extra request as a divergence even when the agent hides
+  the error. `fingerprints_match` is now computed from the requests made and responses served, so
+  it can differ from `bit_exact`; a mismatch never badges green. (#70)
+- `fork`, `coalition-fork`, rebase, `blame`, `tournament` and `eval` give the agent its recorded
+  `nondet` source and `uuid4` values, then fresh ones after the divergence, which a fork keeps on
+  its delta tape.
+- Release-receipt verification recomputes the digest, so an edited receipt no longer verifies.
+- `ReplayCertificate` rejects more matches than there are exchanges.
+- Click-to-fork answers 400 or 422 for a replacement response it cannot use, and logs where the
+  agent failed.
+- The mutation-testing pass runs again (mutmut 3.6.0), and a broken or empty run fails its job.
+- Saved tapes no longer carry an unread `schema_version` row. (#72)
 - Security: the live server and both proxies refuse a `Host` that is not loopback
   (`proxy --allow-host` adds names), the server refuses cross-origin POSTs, and the proxies
   refuse requests made by another web page.

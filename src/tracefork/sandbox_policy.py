@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import os
 import site
-import stat
 import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -26,7 +25,7 @@ import httpx2
 
 from .boundary_guard import ConfinementViolationError
 
-__all__ = ["BETA_EXTENSION", "RequestPolicy", "within", "check_writable_root"]
+__all__ = ["BETA_EXTENSION", "RequestPolicy", "within", "check_writable_root", "written_files"]
 
 #: `request.extensions` key holding the `anthropic-beta` header the child sent.
 BETA_EXTENSION = "tracefork_child_beta"
@@ -185,6 +184,7 @@ class RequestPolicy:
 
 # ── writable roots ──────────────────────────────────────────────────────────
 
+# Places something may run or load a new file from without being asked to.
 _SYSTEM_DIRS = (
     "/etc",
     "/usr",
@@ -196,12 +196,15 @@ _SYSTEM_DIRS = (
     "/dev",
     "/proc",
     "/sys",
+    "/opt",
     "/var/spool",
     "/System",
     "/Library",
+    "/Applications",
+    "~/bin",
+    "~/Library",
+    "~/Applications",
 )
-_CODE_SUFFIXES = (".py", ".pyc", ".pyo", ".pyw", ".pyd", ".pth", ".so", ".dylib")
-_MAX_ENTRIES = 20_000
 
 
 def _identity(path: str) -> tuple[int, int] | None:
@@ -222,95 +225,57 @@ def within(path: str, other: str) -> bool:
     return any(_identity(str(p)) == wanted for p in (Path(path), *Path(path).parents))
 
 
-def _relative(path: str, root: str) -> list[str]:
-    """The components of `path` below `root`."""
-    wanted = _identity(root)
-    parts: list[str] = []
-    current = Path(path)
-    while _identity(str(current)) != wanted and current != current.parent:
-        parts.append(current.name.casefold())
-        current = current.parent
-    return parts[::-1]
-
-
-def _planted_code(path: str) -> str | None:
-    """Why the existing content of `path` must not be writable, or `None`."""
-
-    def unreadable(error: OSError) -> None:
-        raise error
-
-    def entries() -> Iterator[tuple[str, str]]:
-        if not os.path.isdir(path):
-            yield os.path.basename(path), path
-            return
-        for parent, directories, files in os.walk(path, onerror=unreadable):
-            for name in (*directories, *files):
-                yield name, os.path.join(parent, name)
-
-    try:
-        for count, (name, full) in enumerate(entries()):
-            if count >= _MAX_ENTRIES:
-                return f"it holds more than {_MAX_ENTRIES} entries, too many to check"
-            info = os.lstat(full)
-            if name.casefold() == ".git":
-                return f"it holds a git repository ({full!r})"
-            if name.casefold().endswith(_CODE_SUFFIXES):
-                return f"it holds code ({full!r})"
-            if stat.S_ISREG(info.st_mode):
-                if info.st_mode & 0o111:
-                    return f"it holds an executable ({full!r})"
-                if info.st_nlink > 1:
-                    return f"it holds a hard link ({full!r}), which may be a file elsewhere"
-    except OSError as exc:
-        return f"it cannot be checked ({type(exc).__name__}: {exc.filename!r})"
-    return None
-
-
 def check_writable_root(path: str, protected: Iterable[str]) -> str | None:
     """Why the real path `path` must not be writable, or `None`.
 
-    Refused: anything that equals, contains or lies inside the Python
-    installation, user site, a `protected` path or a system directory; anything
-    that equals or contains the working directory or an import or `PATH` entry;
-    anything inside such an entry, except a data directory below the working
-    directory; dot files and `bin`/`Library` under home; git directories,
-    Python packages, and whatever already holds code or an executable.
+    It must be an empty directory of the user's own, away from anything that is
+    run or imported: not in the working directory, a git repository, a Python
+    package, a dot directory, an import or `PATH` entry, the Python installation,
+    a system directory or a `protected` path. Judging what a directory already
+    holds would mean listing every kind of file that something executes.
     """
-    real = os.path.realpath
-    cwd = real(os.getcwd())
-    home = real(os.path.expanduser("~"))
-    in_project = within(path, cwd) and _identity(path) != _identity(cwd)
+    try:
+        if not os.path.isdir(path):
+            return "it is not a directory"
+        if os.stat(path).st_uid != os.geteuid():
+            return "it belongs to another user"
+        with os.scandir(path) as entries:
+            if next(entries, None) is not None:
+                return "it is not empty"
+    except OSError as exc:
+        return f"it cannot be checked ({type(exc).__name__})"
 
-    installed = [real(p) for p in (sys.prefix, sys.base_prefix, site.getusersitepackages())]
-    for other in (*installed, *(real(p) for p in protected)):
-        if within(path, other) or within(other, path):
-            return f"it overlaps {other!r}"
-
-    imports = [real(p or cwd) for p in sys.path]
-    commands = [real(p or cwd) for p in os.environ.get("PATH", "").split(os.pathsep)]
-    for entry in dict.fromkeys([cwd, *imports, *commands]):
-        if os.path.exists(entry) and within(entry, path):
-            return f"it holds {entry!r}, the working directory or an import or PATH entry"
-        if within(path, entry) and not (in_project and within(cwd, entry)):
-            return f"it is inside {entry!r}, which is on sys.path or PATH"
-
-    if not in_project:
-        for other in _SYSTEM_DIRS:
-            if within(path, real(other)):
-                return f"it is inside the system directory {other!r}"
-        if within(path, home):
-            first = _relative(path, home)[0]
-            if first.startswith(".") or first in ("bin", "library"):
-                return "it is a startup file or configuration directory in your home directory"
-    elif any(part.startswith(".") for part in _relative(path, cwd)):
-        return "it is a dot file or dot directory of the project"
-    elif os.path.basename(path) in {*sys.stdlib_module_names, *sys.modules}:
-        if _identity(os.path.dirname(path)) == _identity(cwd):
-            return "its name is that of a module, which it could shadow"
-
-    if ".git" in (part.casefold() for part in Path(path).parts):
-        return "it is inside a git directory"
-    for directory in (Path(path), *Path(path).parents):
+    if any(part.startswith(".") for part in Path(path).parts):
+        return "it is inside a dot directory"
+    for directory in Path(path).parents:
+        if (directory / ".git").exists() or (
+            (directory / "HEAD").is_file() and (directory / "objects").is_dir()
+        ):
+            return f"it is inside the git repository {str(directory)!r}"
         if (directory / "__init__.py").exists():
             return f"it is inside the Python package {str(directory)!r}"
-    return _planted_code(path)
+
+    places = [
+        os.getcwd(),
+        *(p or os.getcwd() for p in sys.path),
+        *(p or os.getcwd() for p in os.environ.get("PATH", "").split(os.pathsep)),
+        sys.prefix,
+        sys.base_prefix,
+        site.getusersitepackages(),
+        *(os.path.expanduser(p) for p in _SYSTEM_DIRS),
+        *protected,
+    ]
+    for place in dict.fromkeys(map(os.path.realpath, places)):
+        if within(path, place) or within(place, path):
+            return f"it is not separate from {place!r}"
+    return None
+
+
+def written_files(roots: Iterable[str]) -> list[str]:
+    """Everything now under the writable roots, for the user to look at."""
+    return sorted(
+        os.path.join(parent, name)
+        for root in roots
+        for parent, directories, files in os.walk(root)
+        for name in (*(d for d in directories if os.path.islink(os.path.join(parent, d))), *files)
+    )

@@ -63,7 +63,7 @@ For context when assessing impact, here's how tracefork is actually built:
   The opt-in OS tier (`fork --sandbox`, `src/tracefork/sandbox.py`) runs the agent in a child
   process under macOS Seatbelt or Linux Landlock plus seccomp, with no network and no
   credentials, and fails closed when it cannot engage. The parent limits what it sends with your
-  key to what the recorded run used, and refuses writable roots where code could be planted. Its
+  key to what the recorded run used, and allows writing only to empty directories outside the project. Its
   limits (the project directory stays readable, the prompt text reaches the provider, the kernel
   is shared, Apple has deprecated `sandbox-exec`) are listed in the README.
   The server's click-to-fork endpoints do not use it.

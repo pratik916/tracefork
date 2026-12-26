@@ -317,6 +317,24 @@ def _require_step_in_range(tape: Tape, step: int, option: str) -> None:
         raise typer.BadParameter(f"{option} step {step} out of range [0, {n})")
 
 
+def _empty_dirs(paths: list[str]) -> list[str]:
+    """The ones a sandboxed fork accepts; what is in them later, the agent wrote."""
+    return [p for p in paths if os.path.isdir(p) and not any(os.scandir(p))]
+
+
+def _list_written_files(roots: list[str]) -> None:
+    """Name what a sandboxed agent left behind, even when its fork failed."""
+    from tracefork.sandbox_policy import written_files
+
+    files = written_files(roots)
+    if files:
+        _err(f"  The agent left {len(files)} file(s). They are untrusted: check them before use.")
+        for path in files[:20]:
+            _err(f"    {path!r}")
+        if len(files) > 20:
+            _err(f"    ... and {len(files) - 20} more")
+
+
 def _exit_on_live_tail_error(exc: BaseException) -> None:
     """One clean line for a fork whose live tail could not be recorded.
 
@@ -905,6 +923,7 @@ def fork(
             else None
         )
 
+        fresh_roots = _empty_dirs(writable_root) if box else []
         try:
             branch = ForkEngine.fork(
                 parent_tape,
@@ -915,6 +934,8 @@ def fork(
                 sandbox=box,
             )
         except Exception as exc:
+            if box:
+                _list_written_files(fresh_roots)
             violation = _confinement_violation_from(exc)
             if violation is None:
                 _exit_on_divergence(exc)
@@ -953,6 +974,7 @@ def fork(
         typer.echo(f"  delta_exchanges {len(branch.delta_tape.exchanges)}")
         if box:
             typer.echo(f"  confinement     {branch.confinement_tier}")
+            _list_written_files(fresh_roots)
         typer.echo(f"  description     {desc or '(none)'}\n")
     finally:
         db.close()
@@ -1076,6 +1098,7 @@ def coalition_fork(
             else None
         )
 
+        fresh_roots = _empty_dirs(writable_root) if box else []
         try:
             branch = ForkEngine.fork_coalition(
                 parent_tape,
@@ -1088,6 +1111,8 @@ def coalition_fork(
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         except Exception as exc:
+            if box:
+                _list_written_files(fresh_roots)
             violation = _confinement_violation_from(exc)
             if violation is None:
                 _exit_on_divergence(exc)
@@ -1133,6 +1158,7 @@ def coalition_fork(
         typer.echo(f"  delta_exchanges  {len(branch.delta_tape.exchanges)}")
         if box:
             typer.echo(f"  confinement      {branch.confinement_tier}")
+            _list_written_files(fresh_roots)
         typer.echo(f"  description      {desc or '(none)'}\n")
     finally:
         db.close()
