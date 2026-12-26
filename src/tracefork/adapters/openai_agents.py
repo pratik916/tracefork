@@ -55,7 +55,9 @@ from .base import (
     Step,
     StepDAG,
     build_http_clients,
+    inject_sdk_clients,
     register_framework_adapter,
+    sdk_transports,
 )
 
 OPENAI_AGENTS_IMPORT_HINT = (
@@ -109,14 +111,6 @@ def _get(obj: Any, *keys: str, default: Any = None) -> Any:
         if hasattr(obj, key):
             return getattr(obj, key)
     return default
-
-
-def _set_attr(obj: Any, name: str, value: Any) -> None:
-    """Assign ``obj.name = value``, falling back through pydantic's guardrails."""
-    try:
-        setattr(obj, name, value)
-    except Exception:  # pragma: no cover - pydantic-version dependent
-        object.__setattr__(obj, name, value)
 
 
 # ── framework-independent tracing core (fully offline-testable) ────────────────
@@ -253,6 +247,7 @@ def bind_default_client(
     async_inner: Any = None,
     matcher: Any = None,
     redactor: Any = None,
+    adapter: OpenAIAgentsAdapter | None = None,
 ) -> BindResult:
     """Build tracefork-backed clients and install them SDK-wide.
 
@@ -272,6 +267,10 @@ def bind_default_client(
     the same way a bare ``openai.AsyncOpenAI()`` would (nothing else to copy a
     real key *from* here — unlike ``OpenAIAgentsAdapter.bind``, there is no
     pre-existing ``target`` client).
+
+    Pass ``adapter`` to log (record) and serve (replay) ``uuid4`` draws, which
+    the SDK's random ``prompt_cache_key`` needs; call ``adapter.teardown()``
+    afterwards. Without it, set a stable ``RunConfig(group_id=...)``.
     """
     require_openai_agents()
     import agents
@@ -295,15 +294,25 @@ def bind_default_client(
         )
     else:  # pragma: no cover - record needs a live key
         sdk_async_client = openai.AsyncOpenAI(http_client=async_client, max_retries=0)
-    agents.set_default_openai_client(sdk_async_client)
+    # On replay the key is a placeholder: never register it for trace uploads.
+    agents.set_default_openai_client(sdk_async_client, use_for_tracing=mode != "replay")
+    nondet = None
+    notes = (
+        "uuid4 is not logged: pass adapter= (or a stable RunConfig(group_id=...)) "
+        "so prompt_cache_key replays"
+    )
+    if adapter is not None:
+        nondet = adapter._bind_nondet(tape, mode, None, True, matcher, redactor)
+        notes = ""
     return BindResult(
         mode=mode,
         http_client=sync_client,
         http_async_client=async_client,
         transport=sync_t,
         async_transport=async_t,
+        nondet=nondet,
         injected_fields=("default_openai_client",),
-        notes="",
+        notes=notes,
     )
 
 
@@ -316,43 +325,12 @@ _ASYNC_CLIENT_ATTRS = ("_client", "client", "openai_client", "_openai_client")
 _SYNC_CLIENT_ATTRS = ("_sync_client", "sync_client")
 
 
-def _inject(target: Any, sync_client: Any, async_client: Any) -> list[str]:
-    injected: list[str] = []
-    for name in _ASYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            _set_attr(target, name, current.copy(http_client=async_client))
-            injected.append(name)
-            break
-    for name in _SYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            _set_attr(target, name, current.copy(http_client=sync_client))
-            injected.append(name)
-            break
-    return injected
-
-
-def _underlying_transports(target: Any) -> tuple[Any, Any]:  # pragma: no cover - needs real SDK
-    """Best-effort (sync, async) inner httpx transports, for record mode only."""
-    inner = async_inner = None
-    for name in _SYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            inner = getattr(getattr(current, "_client", None), "_transport", None)
-            break
-    for name in _ASYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            async_inner = getattr(getattr(current, "_client", None), "_transport", None)
-            break
-    return inner, async_inner
-
-
 class OpenAIAgentsAdapter(BaseFrameworkAdapter):
     """Bind an OpenAI Agents SDK model wrapper to tracefork's transport + annotate its run."""
 
     name = "openai_agents"
+    # `agents` derives `prompt_cache_key` from a `uuid4` it imported by name.
+    uuid_packages = ("agents",)
 
     def bind(
         self,
@@ -368,15 +346,15 @@ class OpenAIAgentsAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (a model wrapper holding an ``openai`` client) through tracefork.
 
-        ``replay`` mode needs no inner transport and no live client; ``record``
-        mode reuses the target's current underlying httpx transport as the inner
-        so live calls still reach the network (that path needs the real SDK and
-        is not offline-testable). On replay, a ``ReplayNondet``-backed uuid patch
-        (``patch_uuid=True``) makes framework-generated ids match the tape.
+        ``replay`` mode needs no inner transport and no live client; ``record`` mode
+        reuses the target's current underlying httpx transport as the inner so live
+        calls still reach the network. With ``patch_uuid=True``, record logs ``uuid4``
+        draws to the tape and replay serves them back, so call ``teardown`` after
+        either.
         """
         inner = inner_async = None
         if mode == "record":  # pragma: no cover - needs real SDK
-            inner, inner_async = _underlying_transports(target)
+            inner, inner_async = sdk_transports(target, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS)
 
         # Always the openai SDK -- see bind_default_client's matching comment
         # above.
@@ -389,14 +367,11 @@ class OpenAIAgentsAdapter(BaseFrameworkAdapter):
             redactor=redactor,
             client_lib="httpx",
         )
-        injected = _inject(target, sync_client, async_client)
+        injected = inject_sdk_clients(
+            target, sync_client, async_client, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS
+        )
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
             ""
