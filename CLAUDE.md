@@ -469,7 +469,10 @@ The product lives in `src/tracefork/`:
   `FlipRateResult`/`ShapleyResult`s into a `causal_edges` table (upsert-by-
   replace on `edge_id=f"{run_id}:{step_index}:{method}"`, so a re-blame
   replaces rather than duplicates) instead of letting every blame run be
-  computed and discarded; `causal_edges_for_run`/`cited_by`/`causal_closure`
+  computed and discarded. Shapley rows also keep `necessity_score`/`sufficiency_score`
+  (NULL on blame rows and on rows saved before the columns existed, meaning "not
+  recorded"; an older store is altered on open, a read-only one is read as is).
+  `causal_edges_for_run`/`cited_by`/`causal_closure`
   read them back — `cited_by` derives citing branch ids straight from the
   existing `branches` table, and `causal_closure` BFS-walks
   `branches.parent_run_id` chains (where a branch was promoted to its own
@@ -896,14 +899,21 @@ The product lives in `src/tracefork/`:
   panel; `cost_profile` (see `cost_profile.py`) renders a per-model/per-tool cost dashboard
   panel; `causal_closure` renders "external anchor" entries — responsible edges reachable via
   fork-promotion lineage that may belong to OTHER run_ids — distinguished from this run's own
-  blame rows via `run_id`. `cli.py`'s `report` command populates all of these when loaded via
-  `run_id` (still empty on the `--tape` path, the same documented scope limit); `server.py`'s
-  `GET /api/run/{id}` populates `causal_edges`/`shapley`/`branch_details`/`cost_profile`/
-  `causal_closure` the same way. `generate_report` additionally takes
+  blame rows via `run_id`. `report.py`'s `_run_report_fields(store, run_id, tape)` is the one
+  builder of every store-derived field (including `blame`/`shapley`, derived from
+  `causal_edges`); `cli.py`'s `report <run_id>` and `server.py`'s `GET /api/run/{id}` both use
+  it, so add a new field there, never in one caller. `--blame-report`/`--shapley-report` replace
+  their method's stored results. The `--tape` path has only the cost profile. The values
+  end up in shareable files and SQLite does not enforce column types, so escape them.
+  `generate_report` additionally takes
   `branch_details_cap_bytes` (default `DEFAULT_BRANCH_DETAILS_CAP_BYTES` = 256 KiB; `report
   --branch-details-cap-bytes`) and `compression_step_threshold` (default
   `DEFAULT_COMPRESSION_STEP_THRESHOLD` = 50 steps, at or above which the tape data is gzip-embedded).
   `web/report.html` also ships a Timeline scrubber (play/pause + a tick-per-exchange slider).
+  **Ids in URLs.** Run and branch ids are free text: `web/report.html` builds run URLs with
+  `_runApiUrl`, redirects quote the id, and the `/api/run` and `/api/branch` routes use
+  `{...:path}` because `%2F` is decoded before routing (`/related` is registered before the
+  bare branch route).
   `server.py` additionally exposes: click-to-fork endpoints `POST /api/run/{id}/fork
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
@@ -926,6 +936,10 @@ The product lives in `src/tracefork/`:
   into the Timeline through `EventSource`, closed on `done`, `error`, Stop and `pagehide`;
   Resume reconnects from the last `seq`. Observation only. Its state lives in `_tail`, never
   as new `DATA` keys.
+  **Keyboard shortcuts.** The document-level listener (`TF.keys`, and `_boardKeydown` in
+  `session_report.html`) ignores typing targets, `defaultPrevented` or composing events,
+  Ctrl/Meta/Alt chords (Alt/AltGr-typed `[`/`]` excepted) and Space on a button or summary.
+  A widget with its own keys calls `preventDefault` and ignores browser chords.
   **Workbench shell (`<!-- TF:shell -->` in `web/report.html`).** The page is a
   three-region layout: a collapsible left rail (`#rail-left`, Timeline), a fixed
   center panel (`#detail-panel`, Exchange Detail), and a collapsible right rail
