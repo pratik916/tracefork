@@ -60,8 +60,10 @@ tests.test_url_model_detection::test_digest_identical_regardless_of_request_url
 tests.test_url_model_detection::test_pre_v6_envelope_upcasts_request_urls_to_empty_strings
 
 # Architectural self-audit (tracefork-bge.48) — no unsanctioned direct
-# nondeterminism/subprocess call may creep into tracefork's own source.
+# nondeterminism/subprocess call may creep into tracefork's own source. The
+# negative control proves the gate exits non-zero.
 tests.test_selfaudit::test_no_unsanctioned_nondeterminism_calls_in_tracefork_source
+tests.test_selfaudit::test_scan_flags_a_synthetic_violation
 
 # CI-method nesting (tracefork-bge.71) — Clopper-Pearson must contain the
 # narrower Wilson/Jeffreys/Agresti-Coull intervals; a correctness check on the

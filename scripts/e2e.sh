@@ -25,6 +25,9 @@ uv run ruff format --check .
 echo "==> uv run mypy src/tracefork"
 uv run mypy src/tracefork
 
+echo "==> uv run python -m tracefork.selfaudit"
+uv run python -m tracefork.selfaudit
+
 echo "==> uv run python scripts/check_readme_links.py"
 uv run python scripts/check_readme_links.py
 

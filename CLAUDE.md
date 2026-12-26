@@ -920,7 +920,11 @@ The product lives in `src/tracefork/`:
   ("tracefork's own source never bypasses `NondetSource`/`BoundaryGuard`") into a
   machine-checked one, reusing `coverage.py`'s existing `_call_path` dotted-path resolver
   rather than duplicating it. Same best-effort scope limits as `coverage.py`'s own lint
-  (misses aliasing/indirection). Not yet wired into `scripts/e2e.sh`.
+  (misses aliasing/indirection). `python -m tracefork.selfaudit` (exit 1 on any violation or
+  an empty scan) runs as its own step in `scripts/e2e.sh` and `.github/workflows/ci.yml`; its
+  clean-tree test and negative control are both in `tests/required_test_ids.txt`.
+  Two known calls the scan does not see: `adapters/base.py`'s aliased `_uuid_module.uuid4()`
+  step-id fallback, and `basis.py`'s `subprocess.run` (best-effort git SHA lookup).
 - `cli.py` — Typer entry point for all top-level commands: `replay`/`verify`/`fork`/
   `coalition-fork`/`diff`/`converge`/`conflicts`/`settlement-diff`/`report`/`receipt`/
   `release-receipt`/`serve`/`blame`/`tournament`/`validate`/`bench`/`export`/`ingest`/
