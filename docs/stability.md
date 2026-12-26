@@ -51,7 +51,7 @@ Covered, under the same "one minor release deprecates, next major removes" disci
 
 - **Command names** (`replay`, `verify`, `fork`, `blame`, `report`, `serve`, `validate`,
   `bench`, `coalition-fork`, `tournament`, `diff`, `receipt`, `coverage`, `prune`,
-  `bundle-export`/`bundle-import`, `export`/`ingest`, `proxy`, `session`, and the rest listed by
+  `bundle-export`/`bundle-import`, `export`/`ingest`, `proxy`, `session`, `eval`, and the rest listed by
   `tracefork --help`).
 - **Flag names** for each command (`--agent`, `--step`, `--budget`, `--k`, `--check`,
   `--corpus`, `--store`, etc.) and their types/defaults.
@@ -59,6 +59,8 @@ Covered, under the same "one minor release deprecates, next major removes" disci
   code on divergence).
 - **`--json`/`--output` schemas** — the field names and shapes of any machine-readable output a
   command opts into (structured JSON exports, the trust receipt's JSON document, etc.).
+- **Eval datasets and reports** — both carry a `format_version`; a release that cannot read an
+  earlier one rejects it rather than guessing.
 
 **Not covered:** human-readable stdout formatting — column widths, exact wording, emoji/box
 characters, the layout of `tracefork validate`'s printed report. Script against `--json`/

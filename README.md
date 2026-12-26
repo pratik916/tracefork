@@ -105,7 +105,8 @@ uv run tracefork --help
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
 | `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |
 
-Also available: `coalition-fork`, `tournament`, `diff`, `converge`, `conflicts`, `settlement-diff`,
+Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tournament`, `diff`,
+`converge`, `conflicts`, `settlement-diff`,
 `receipt`, `release-receipt`, `coverage`, `prune`, `bundle-export`/`bundle-import`,
 `export`/`ingest` (OTel / OpenInference), `proxy`, `corpus-blame`, `locate`, `query`, `branch`
 (`ancestors`/`descendants`/`siblings`), and `session` (`create`, `spawn`, `show`, `board`, `cost`,
@@ -118,6 +119,42 @@ With `serve`, the `/runs` page also shows corpus-wide blame and can watch a reco
 > Replay, verify, fork, and the offline demos need no key. `blame` on a *real* run re-runs
 > the agent's counterfactual tails against the live API, so it's budget-capped — the offline,
 > $0 proof that blame works is `tracefork validate`.
+
+### Eval cases from recorded runs
+
+A blamed run can become a regression test. A dataset is a committable directory
+(`dataset.json` plus `tapes/`) of plain data; it never names code to run.
+
+```bash
+uv run tracefork eval propose <run_id> --dataset evals/ --success-re SUCCESS --failure-re FAIL
+# confirm: set "status": "confirmed" and write "expected_behavior" in evals/dataset.json
+uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --output base.json
+# after changing the agent:
+uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --baseline base.json
+```
+
+`propose` reads the results `blame` already stored ($0) and writes a **draft**; `run` skips
+drafts. It copies the tape's recorded prompts and responses into the dataset, so check them
+for secrets before committing.
+
+`run` re-executes the agent: exchanges before the case's `start_step` come from the tape,
+later calls are fresh, and the last response is graded (`string_match` or `field_diff`).
+The agent is `fn(client)`, or `fn(client, input)` when the case has an `input`. Instead of
+`--live`, `--transport pkg.mod:factory` supplies `factory(case_id, trial)` returning an
+`httpx2` transport, priced at $0.
+
+A case passes only if all `--k` trials succeed; the pass rate is a CI over cases.
+`--baseline` runs a one-sided Fisher exact test per case plus a sign test over cases, in one
+Benjamini-Hochberg family (`--fdr-q`). `--min-pass-rate` gates on the CI. `--live` is
+estimated before the first trial and re-checked between trials, so one runaway trial can
+still overshoot `--budget`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Gate passed, or report only (no `--baseline` or `--min-pass-rate`) |
+| 1 | Significant regression, pass rate below the threshold, or an error |
+| 2 | Usage error |
+| 3 | Inconclusive: sample too small, too few valid trials, or the CI straddles the threshold |
 
 ## Install
 

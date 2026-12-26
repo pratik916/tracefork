@@ -5,8 +5,8 @@
 Commands: replay, verify, fork, coalition-fork, diff, converge, conflicts,
 settlement-diff, report, receipt, release-receipt, serve, blame, tournament,
 validate, bench, export, ingest, prune, proxy, coverage, corpus-blame, locate,
-query, bundle-export, bundle-import, plus the `branch` sub-app
-(descendants/ancestors/siblings) and the `session` sub-app (create/spawn/show/
+query, bundle-export, bundle-import, plus the `eval` sub-app (run/propose), the
+`branch` sub-app (descendants/ancestors/siblings) and the `session` sub-app (create/spawn/show/
 board/cost/divergence/record/replay/fork/blame/cross-blame/chaos/serve).
 """
 
@@ -16,6 +16,7 @@ import importlib
 import json
 import sqlite3
 import struct
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -64,6 +65,9 @@ __all__ = [
     "tournament",
     "locate",
     "query",
+    "eval_app",
+    "eval_run",
+    "eval_propose",
     "branch_app",
     "branch_descendants_cmd",
     "branch_ancestors_cmd",
@@ -103,7 +107,7 @@ def _err(msg: str) -> None:
     typer.echo(msg, err=True)
 
 
-def _resolve_agent(spec: str) -> Callable[..., Any]:
+def _resolve_agent(spec: str, option: str = "--agent") -> Callable[..., Any]:
     """Resolve a `pkg.module:fn_name` agent spec into the callable it names.
 
     Turns the three ways this goes wrong for a newcomer into one actionable
@@ -114,7 +118,7 @@ def _resolve_agent(spec: str) -> Callable[..., Any]:
     """
     if ":" not in spec:
         _err(
-            f"invalid --agent {spec!r}: expected the form 'pkg.module:fn_name' "
+            f"invalid {option} {spec!r}: expected the form 'pkg.module:fn_name' "
             "(a dotted module path, a colon, then the callable's name)"
         )
         raise typer.Exit(1)
@@ -122,12 +126,12 @@ def _resolve_agent(spec: str) -> Callable[..., Any]:
     try:
         module = importlib.import_module(module_path)
     except ModuleNotFoundError as exc:
-        _err(f"invalid --agent {spec!r}: module {module_path!r} not found ({exc})")
+        _err(f"invalid {option} {spec!r}: module {module_path!r} not found ({exc})")
         raise typer.Exit(1) from exc
     try:
         return cast("Callable[..., Any]", getattr(module, fn_name))
     except AttributeError as exc:
-        _err(f"invalid --agent {spec!r}: {module_path!r} has no attribute {fn_name!r}")
+        _err(f"invalid {option} {spec!r}: {module_path!r} has no attribute {fn_name!r}")
         raise typer.Exit(1) from exc
 
 
@@ -2504,6 +2508,245 @@ def query(
             run_repl(db)
     finally:
         db.close()
+
+
+eval_app = typer.Typer(help="Eval datasets built from recorded runs.")
+app.add_typer(eval_app, name="eval")
+
+
+@eval_app.command("run")
+def eval_run(
+    dataset_dir: Path = typer.Argument(..., help="Dataset directory (holds dataset.json)"),  # noqa: B008
+    agent: str = typer.Option(
+        ...,
+        "--agent",
+        "-a",
+        help="Import path of the agent (pkg.mod:fn), called as fn(client), "
+        "or fn(client, input) for a case with an input",
+    ),
+    transport: str = typer.Option(
+        None,
+        "--transport",
+        help="pkg.mod:factory called as factory(case_id, trial) -> httpx2.BaseTransport; "
+        "priced at $0 because you supply it",
+    ),
+    live: bool = typer.Option(False, "--live", help="Call the real API (spends money)"),
+    k: int = typer.Option(5, "--k", min=1, help="Trials per case"),
+    budget: float = typer.Option(_DEFAULT_CONFIG.budget_usd, "--budget", help="USD spend cap"),
+    model: str = typer.Option(None, "--model", help="Price --live calls as this model"),
+    ci_method: str = typer.Option(
+        "wilson", "--ci-method", help="Proportion CI: wilson|jeffreys|clopper_pearson|agresti_coull"
+    ),
+    confidence: float = typer.Option(0.95, "--confidence", help="CI confidence level (0,1)"),
+    fdr_q: float = typer.Option(
+        0.10, "--fdr-q", help="Benjamini-Hochberg false-discovery-rate for regressions"
+    ),
+    baseline: Path = typer.Option(  # noqa: B008
+        None, "--baseline", help="Report saved by --output to compare against"
+    ),
+    min_pass_rate: float = typer.Option(
+        None, "--min-pass-rate", min=0.0, max=1.0, help="Gate on the case pass-rate CI"
+    ),
+    output: Path = typer.Option(None, "--output", help="Write the JSON report here"),  # noqa: B008
+) -> None:
+    """Run a dataset's confirmed cases and optionally gate on the result.
+
+    Exit codes: 0 passed or report-only, 1 significant regression, pass rate
+    below the threshold or an error, 2 usage error, 3 inconclusive.
+    """
+    import os
+
+    import httpx2
+
+    from tracefork import evals
+    from tracefork.blame import BudgetExceededError, CIMethod
+
+    if (transport is None) == (not live):
+        raise typer.BadParameter("pass exactly one of --transport or --live")
+    if not 0.0 < confidence < 1.0:
+        raise typer.BadParameter("--confidence must be in (0, 1)")
+    if not 0.0 < fdr_q < 1.0:
+        raise typer.BadParameter("--fdr-q must be in (0, 1)")
+    try:
+        method = CIMethod(ci_method)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    mode = "live" if live else "transport"
+    try:
+        dataset = evals.load_dataset(dataset_dir)
+        cases = dataset.confirmed()
+        drafts = len(dataset.cases) - len(cases)
+        if drafts:
+            typer.echo(f"  Skipping {drafts} draft case(s).")
+        if not cases:
+            _err("the dataset has no confirmed cases")
+            raise typer.Exit(1)
+        old = None
+        if baseline is not None:
+            old = evals.load_report(baseline)
+            evals.check_comparable(
+                old,
+                fingerprint=evals.dataset_fingerprint(dataset),
+                case_ids=[case.id for case in cases],
+                k=k,
+                mode=mode,
+            )
+        problem = evals.sample_size_problem(
+            n_cases=len(cases),
+            k=k,
+            baseline=old,
+            min_pass_rate=min_pass_rate,
+            fdr_q=fdr_q,
+            ci_method=method,
+            confidence=confidence,
+        )
+        if problem is not None:
+            _err(problem)
+            raise typer.Exit(3)
+
+        agent_fn = _resolve_agent(agent)
+        if live:
+            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+            if not api_key:
+                _err("--live needs ANTHROPIC_API_KEY")
+                raise typer.Exit(1)
+            estimate = evals.estimate_cost(dataset, k=k, model=model)
+            typer.echo(f"  Eval estimate: ~${estimate:.4f} (budget ${budget:.2f})")
+
+            def factory(case_id: str, trial: int) -> httpx2.BaseTransport:
+                return httpx2.HTTPTransport()
+
+        else:
+            api_key = "sk-ant-eval"
+            factory = _resolve_agent(transport, option="--transport")
+            typer.echo("  --transport is user-supplied: priced at $0, no budget check.")
+
+        report = evals.run_dataset(
+            dataset,
+            agent_fn,
+            factory,
+            k=k,
+            mode=mode,
+            priced=live,
+            budget_usd=budget,
+            model=model,
+            api_key=api_key,
+            ci_method=method,
+            confidence=confidence,
+            progress=_trial_progress_printer("eval"),
+        )
+        comparison = evals.compare_reports(old, report, fdr_q=fdr_q) if old is not None else None
+    except (evals.EvalDatasetError, BudgetExceededError) as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
+
+    for case in report.cases:
+        flag = "" if case.trustworthy else "  (too few valid trials)"
+        typer.echo(
+            f"  {'pass' if case.passed else 'FAIL'}  {case.id}: {case.successes}/{case.valid} "
+            f"valid, {case.undefined} undefined, {case.divergences} diverged{flag}"
+        )
+        if case.first_error:
+            _err(f"    {case.id}: {case.first_error}")
+    pct = round(confidence * 100)
+    typer.echo(
+        f"  cases passed {report.cases_passed}/{report.n_cases} "
+        f"({pct}% CI [{report.ci_lo:.3f}, {report.ci_hi:.3f}])"
+    )
+    if comparison is not None:
+        for row in comparison.cases:
+            if row.in_family:
+                typer.echo(
+                    f"  {row.id}: baseline {row.baseline}, now {row.candidate}, "
+                    f"p={row.p_value:.3g}, q={row.q_value:.3g}"
+                )
+        typer.echo(
+            f"  overall: {comparison.worse} worse, {comparison.better} better, "
+            f"p={comparison.overall_p:.3g}"
+        )
+        warning = evals.detection_warning(comparison)
+        if warning:
+            _err(f"warning: {warning}")
+
+    verdict = evals.gate(report, comparison, min_pass_rate=min_pass_rate)
+    for message in verdict.messages:
+        typer.echo(f"  {message}", err=bool(verdict.exit_code))
+    if output is not None:
+        document = evals.report_to_dict(report)
+        document["gate"] = {
+            "exit_code": verdict.exit_code,
+            "messages": verdict.messages,
+            "comparison": asdict(comparison) if comparison is not None else None,
+        }
+        output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        typer.echo(f"  Report saved to {output}")
+    if verdict.exit_code:
+        raise typer.Exit(verdict.exit_code)
+
+
+@eval_app.command("propose")
+def eval_propose(
+    run_id: str = typer.Argument(..., help="run_id that `tracefork blame` has analyzed"),
+    dataset_dir: Path = typer.Option(..., "--dataset", help="Dataset directory to add to"),  # noqa: B008
+    store: Path = typer.Option(  # noqa: B008
+        Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
+    ),
+    success_re: str = typer.Option("SUCCESS", "--success-re", help="Regex for success outcome"),
+    failure_re: str = typer.Option("FAIL", "--failure-re", help="Regex for failure outcome"),
+    field: str = typer.Option(None, "--field", help="Grade one JSON field ($.a.b[0])"),
+    expected: str = typer.Option("", "--expected", help="Expected behavior, in words"),
+    input_json: str = typer.Option(None, "--input-json", help="JSON passed to the agent"),
+    step: int = typer.Option(None, "--step", help="Start step, overriding blame's pick"),
+    case_id: str = typer.Option(None, "--case-id", help="Case id (default <run_id>-step<N>)"),
+) -> None:
+    """Draft an eval case from a run's stored blame results ($0, never re-runs blame).
+
+    The draft is skipped by `eval run` until a human sets `status` to
+    "confirmed" and writes `expected_behavior` in dataset.json.
+    """
+    from tracefork import evals
+    from tracefork.store import TapeStore
+
+    try:
+        input_value = json.loads(input_json) if input_json is not None else None
+    except ValueError as exc:
+        raise typer.BadParameter(f"--input-json is not valid JSON: {exc}") from exc
+    oracle = {"type": "string_match", "success_re": success_re, "failure_re": failure_re}
+    if field is not None:
+        oracle = {**oracle, "type": "field_diff", "field_path": field}
+
+    db = TapeStore(str(store))
+    try:
+        tape = _load_run_or_exit(db, run_id, str(store))
+        edges = db.causal_edges_for_run(run_id)
+    finally:
+        db.close()
+
+    try:
+        case = evals.propose_case(
+            tape,
+            edges,
+            run_id=run_id,
+            oracle=oracle,
+            step=step,
+            case_id=case_id,
+            expected_behavior=expected,
+            input_value=input_value,
+        )
+        path = evals.add_case(dataset_dir, case, tape)
+    except evals.EvalDatasetError as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
+
+    typer.echo(f"  Draft case {case['id']!r} (start_step {case['start_step']}) added to {path}")
+    typer.echo('  To confirm: set "status" to "confirmed" and write "expected_behavior".')
+    if case["recorded_verdict"]:
+        _err("warning: the recorded run PASSES this oracle")
+    _err(
+        "note: the tape's recorded prompts and responses were copied into the dataset; "
+        "check them for secrets before committing"
+    )
 
 
 # ── session (orchestration spawn-lineage) sub-app ───────────────────────────
