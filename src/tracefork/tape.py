@@ -23,6 +23,7 @@ import hashlib
 import json
 import sqlite3
 import struct
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,12 +33,14 @@ from urllib.parse import urlsplit, urlunsplit
 import zstandard as zstd
 
 from .constants import BOUNDARY_V1, TAPE_FORMAT_VERSION, TAPE_MAGIC
+from .errors import TraceforkError
 from .plugins import SERIALIZER_GROUP, Registry
 
 __all__ = [
     "sha256_hex",
     "bare_url",
     "open_sqlite",
+    "CorruptTapeError",
     "Tape",
     "TapeSerializer",
     "BinaryTapeSerializer",
@@ -49,10 +52,45 @@ __all__ = [
 ]
 
 
-_ZCTX = zstd.ZstdCompressor(level=3)
-_DCTX = zstd.ZstdDecompressor()
+class _Zstd(threading.local):
+    """Per-thread contexts: one zstd context must not be used by two threads at once."""
+
+    def __init__(self) -> None:
+        self.compress = zstd.ZstdCompressor(level=3).compress
+        self.decompress = zstd.ZstdDecompressor().decompress
+
+
+_ZSTD = _Zstd()
 
 _MAGIC_LEN = len(TAPE_MAGIC)
+
+
+class CorruptTapeError(ValueError, TraceforkError):
+    """Stored tape bytes that do not decode, or a blob that does not match its sha256.
+
+    The hash check catches damage and casual edits to request, response and tool
+    bodies. It does not stop someone who recomputes the hashes, and it does not
+    cover draws, exchange order or other metadata: only a digest kept elsewhere
+    (``replay --check``, a branch's ``parent_tape_digest``) covers those."""
+
+
+#: What decoding damaged tape bytes raises, across `struct`, `json`, zstd and lookups.
+_DECODE_ERRORS = (
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+    struct.error,
+    zstd.ZstdError,
+)
+
+
+def _checked_blob(key: str, compressed: bytes) -> bytes:
+    """Decompress one content-addressed blob and check it against its key."""
+    data = _ZSTD.decompress(compressed)
+    if sha256_hex(data) != key:
+        raise CorruptTapeError(f"blob {str(key)[:12]} does not match its sha256")
+    return data
 
 
 def bare_url(url: str) -> str:
@@ -77,11 +115,27 @@ def open_sqlite(path: str) -> sqlite3.Connection:
     foreign-key enforcement. ``isolation_level=None`` puts us in autocommit mode
     so writers can take an explicit ``BEGIN IMMEDIATE`` write lock up front."""
     con = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    con.execute("PRAGMA busy_timeout=5000")
-    con.execute("PRAGMA foreign_keys=ON")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA foreign_keys=ON")
+    except BaseException:
+        con.close()
+        raise
     return con
+
+
+# Separate statements: `executescript` would commit the caller's transaction.
+_TAPE_SCHEMA = (
+    "DROP TABLE IF EXISTS blobs",
+    "DROP TABLE IF EXISTS events",
+    "DROP TABLE IF EXISTS meta",
+    "CREATE TABLE blobs (hash TEXT PRIMARY KEY, data BLOB NOT NULL)",
+    "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "kind TEXT NOT NULL, a TEXT NOT NULL, b TEXT NOT NULL)",
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+)
 
 
 @dataclass
@@ -282,85 +336,79 @@ class Tape:
         return tape
 
     def save(self, path: str) -> None:
+        """Replace the tape at ``path`` in one transaction: a failed save leaves
+        the previous tape intact, and a concurrent `load` sees one or the other."""
         con = open_sqlite(path)
         try:
-            con.executescript("""
-                DROP TABLE IF EXISTS blobs;
-                DROP TABLE IF EXISTS events;
-                DROP TABLE IF EXISTS meta;
-                CREATE TABLE blobs (hash TEXT PRIMARY KEY, data BLOB NOT NULL);
-                CREATE TABLE events (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    kind TEXT NOT NULL, a TEXT NOT NULL, b TEXT NOT NULL
-                );
-                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            """)
             con.execute("BEGIN IMMEDIATE")
-            for kind, value in self.draws:
-                con.execute("INSERT INTO events (kind, a, b) VALUES ('draw', ?, ?)", (kind, value))
-            for req, resp in self.exchanges:
-                rh, sh = sha256_hex(req), sha256_hex(resp)
-                con.execute(
-                    "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                    (rh, _ZCTX.compress(req)),
-                )
-                con.execute(
-                    "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                    (sh, _ZCTX.compress(resp)),
-                )
-                con.execute("INSERT INTO events (kind, a, b) VALUES ('exchange', ?, ?)", (rh, sh))
-            for req, resp in self.tool_exchanges:
-                rh, sh = sha256_hex(req), sha256_hex(resp)
-                con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (rh, _ZCTX.compress(req)))
-                con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (sh, _ZCTX.compress(resp)))
-                con.execute(
-                    "INSERT INTO events (kind, a, b) VALUES ('tool_exchange', ?, ?)", (rh, sh)
-                )
-            con.execute("INSERT INTO meta VALUES ('boundary', ?)", (self.boundary,))
-            con.execute("INSERT INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
-            con.execute("INSERT INTO meta VALUES ('schema_version', '3')")
-            con.execute(
-                "INSERT INTO meta VALUES ('content_redacted', ?)",
-                (str(int(self.content_redacted)),),
-            )
-            # Concurrency-batch log as a JSON meta value (structural, not an event
-            # stream). Absent on legacy DBs -> loads as empty (see `load`).
-            con.execute(
-                "INSERT INTO meta VALUES ('async_batches', ?)",
-                (json.dumps(self.async_batches),),
-            )
-            # Provenance witness block (v5), request-URL witness log (v6), and
-            # response status/content-type witness logs (v7), persisted as
-            # JSON meta values for the same reason `async_batches` is:
-            # structural, not an event stream. Absent on legacy DBs (written
-            # before each field existed) -> loads as `{}` / `[""] *
-            # len(exchanges)` / `[200] * len(exchanges)` / `["application/
-            # json"] * len(exchanges)`, same upcast discipline as
-            # `to_bytes`/`from_bytes` (see `load`). None of these fields feed
-            # `digest()` — this is metadata persistence only.
-            con.execute(
-                "INSERT INTO meta VALUES ('provenance', ?)",
-                (json.dumps(self.provenance),),
-            )
-            con.execute(
-                "INSERT INTO meta VALUES ('request_urls', ?)",
-                (json.dumps(self.request_urls),),
-            )
-            con.execute(
-                "INSERT INTO meta VALUES ('response_status', ?)",
-                (json.dumps(self.response_status),),
-            )
-            con.execute(
-                "INSERT INTO meta VALUES ('response_content_type', ?)",
-                (json.dumps(self.response_content_type),),
-            )
-            con.execute(
-                "INSERT INTO meta VALUES ('arrival_order', ?)",
-                (json.dumps(self.arrival_order),),
-            )
+            self._write_tables(con)
             con.execute("COMMIT")
         finally:
             con.close()
+
+    def _write_tables(self, con: sqlite3.Connection) -> None:
+        for statement in _TAPE_SCHEMA:
+            con.execute(statement)
+        for kind, value in self.draws:
+            con.execute("INSERT INTO events (kind, a, b) VALUES ('draw', ?, ?)", (kind, value))
+        for req, resp in self.exchanges:
+            rh, sh = sha256_hex(req), sha256_hex(resp)
+            con.execute(
+                "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
+                (rh, _ZSTD.compress(req)),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
+                (sh, _ZSTD.compress(resp)),
+            )
+            con.execute("INSERT INTO events (kind, a, b) VALUES ('exchange', ?, ?)", (rh, sh))
+        for req, resp in self.tool_exchanges:
+            rh, sh = sha256_hex(req), sha256_hex(resp)
+            con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (rh, _ZSTD.compress(req)))
+            con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (sh, _ZSTD.compress(resp)))
+            con.execute("INSERT INTO events (kind, a, b) VALUES ('tool_exchange', ?, ?)", (rh, sh))
+        con.execute("INSERT INTO meta VALUES ('boundary', ?)", (self.boundary,))
+        con.execute("INSERT INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
+        con.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+        con.execute(
+            "INSERT INTO meta VALUES ('content_redacted', ?)",
+            (str(int(self.content_redacted)),),
+        )
+        # Concurrency-batch log as a JSON meta value (structural, not an event
+        # stream). Absent on legacy DBs -> loads as empty (see `load`).
+        con.execute(
+            "INSERT INTO meta VALUES ('async_batches', ?)",
+            (json.dumps(self.async_batches),),
+        )
+        # Provenance witness block (v5), request-URL witness log (v6), and
+        # response status/content-type witness logs (v7), persisted as
+        # JSON meta values for the same reason `async_batches` is:
+        # structural, not an event stream. Absent on legacy DBs (written
+        # before each field existed) -> loads as `{}` / `[""] *
+        # len(exchanges)` / `[200] * len(exchanges)` / `["application/
+        # json"] * len(exchanges)`, same upcast discipline as
+        # `to_bytes`/`from_bytes` (see `load`). None of these fields feed
+        # `digest()` — this is metadata persistence only.
+        con.execute(
+            "INSERT INTO meta VALUES ('provenance', ?)",
+            (json.dumps(self.provenance),),
+        )
+        con.execute(
+            "INSERT INTO meta VALUES ('request_urls', ?)",
+            (json.dumps(self.request_urls),),
+        )
+        con.execute(
+            "INSERT INTO meta VALUES ('response_status', ?)",
+            (json.dumps(self.response_status),),
+        )
+        con.execute(
+            "INSERT INTO meta VALUES ('response_content_type', ?)",
+            (json.dumps(self.response_content_type),),
+        )
+        con.execute(
+            "INSERT INTO meta VALUES ('arrival_order', ?)",
+            (json.dumps(self.arrival_order),),
+        )
 
     @classmethod
     def load(cls, path: str) -> Tape:
@@ -372,8 +420,9 @@ class Tape:
             raise FileNotFoundError(f"no tape file at {path!r}")
         con = open_sqlite(path)
         try:
+            con.execute("BEGIN")  # one snapshot, so a concurrent save is all or nothing
             raw_blobs = dict(con.execute("SELECT hash, data FROM blobs").fetchall())
-            blobs = {k: _DCTX.decompress(bytes(v)) for k, v in raw_blobs.items()}
+            blobs = {k: _checked_blob(k, bytes(v)) for k, v in raw_blobs.items()}
             meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
             tape = cls(
                 boundary=meta.get("boundary", BOUNDARY_V1),
@@ -406,6 +455,10 @@ class Tape:
             else:
                 tape.arrival_order = [None] * len(tape.exchanges)
             return tape
+        except CorruptTapeError:
+            raise
+        except _DECODE_ERRORS as exc:
+            raise CorruptTapeError(f"tape does not decode ({type(exc).__name__}: {exc})") from exc
         finally:
             con.close()
 
@@ -467,7 +520,7 @@ def _encode_v8(tape: Tape) -> bytes:
         header_json,
     ]
     for h in order:
-        comp = _ZCTX.compress(seen[h])
+        comp = _ZSTD.compress(seen[h])
         parts.append(struct.pack(">I", len(comp)))
         parts.append(comp)
     return b"".join(parts)
@@ -497,7 +550,7 @@ def _read_blob_container(body: bytes) -> tuple[Any, dict[str, bytes]]:
     for h in header["blob_hashes"]:
         (blob_len,) = struct.unpack_from(">I", body, off)
         off += 4
-        blobs[h] = _DCTX.decompress(body[off : off + blob_len])
+        blobs[h] = _checked_blob(h, body[off : off + blob_len])
         off += blob_len
     return header, blobs
 
@@ -705,10 +758,19 @@ def _read_envelope(data: bytes) -> tuple[int, bytes]:
 
 
 def _decode(data: bytes) -> _Fields:
+    try:
+        return _decode_envelope(data)
+    except CorruptTapeError:
+        raise
+    except _DECODE_ERRORS as exc:
+        raise CorruptTapeError(f"tape does not decode ({type(exc).__name__}: {exc})") from exc
+
+
+def _decode_envelope(data: bytes) -> _Fields:
     version, body = _read_envelope(data)
     decoder = _DECODERS.get(version)
     if decoder is None:
-        raise ValueError(
+        raise CorruptTapeError(
             f"unsupported tape format version {version} "
             f"(this build reads up to {TAPE_FORMAT_VERSION})"
         )

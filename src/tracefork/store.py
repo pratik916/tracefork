@@ -473,9 +473,13 @@ class TapeStore:
         # fork write fan-out so two threads never open a transaction at once.
         self._con = open_sqlite(db_path)
         self._write_lock = threading.Lock()
-        self._con.executescript(_DDL)
-        self._migrate_branch_metadata_columns()
-        self._migrate_spawn_edge_columns()
+        try:
+            self._con.executescript(_DDL)
+            self._migrate_branch_metadata_columns()
+            self._migrate_spawn_edge_columns()
+        except BaseException:
+            self._con.close()
+            raise
 
     def _migrate_branch_metadata_columns(self) -> None:
         """Guarded ``ALTER TABLE`` for a ``store.db`` built before
