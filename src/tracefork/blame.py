@@ -69,7 +69,13 @@ from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .observability import instrument
 from .plugins import ORACLE_GROUP, Registry
-from .providers import ProviderAdapter, default_adapter, get_adapter, registered_providers
+from .providers import (
+    ProviderAdapter,
+    default_adapter,
+    detect_provider,
+    get_adapter,
+    registered_providers,
+)
 from .tape import Tape
 
 __all__ = [
@@ -98,6 +104,8 @@ __all__ = [
     "ConfinementRisk",
     "BudgetExceededError",
     "BudgetGovernor",
+    "PricedExchange",
+    "priced_exchanges",
     "exchange_costs",
     "BlameEngine",
 ]
@@ -615,51 +623,117 @@ def _detect_model(tape: Tape) -> str:
     return SONNET
 
 
-def exchange_costs(tape: Tape, model: str | None = None) -> list[float]:
-    """USD to make each recorded call again, one figure per exchange, from the
-    usage its own response reported.
+@dataclass(frozen=True)
+class PricedExchange:
+    """One recorded exchange as priced: who served it, which model, the tokens
+    it reported (estimated when it reported none) and what they cost."""
 
-    Each exchange's model is the first of: ``model``; the one named by its
-    request body or URL; the one its response names; the tape's. A token count
-    the response never reported falls back to ~4 bytes per token (a recorded 0
-    stays 0). Cache reads and writes are priced as recorded.
+    provider: str | None
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    cache_cost_usd: float
+    cost_usd: float
+
+
+def priced_exchanges(
+    tape: Tape, model: str | None = None, *, provider: str | None = None
+) -> list[PricedExchange]:
+    """Price each recorded exchange by its own provider, model and usage.
+
+    The provider is ``provider``, else the one ``detect_provider`` reads. The
+    model is ``model`` if given; else the first candidate with a listed rate
+    (or, failing that, the first) among the one named by the request body or
+    URL, then by the response; else a model another exchange of the same
+    provider resolved; else a default that never names another vendor's model.
+    A token count the response never reported falls back to ~4 bytes per token
+    (a recorded 0 stays 0). Cache reads and writes are priced as recorded.
     """
+    if provider is not None:
+        get_adapter(provider)  # an unknown name raises before any work
     adapters = _adapters()
-    tape_model: str | None = None
-    costs: list[float] = []
+    rows: list[tuple[str | None, str | None, pricing.RecordedUsage, int, int]] = []
     for i, (req, resp) in enumerate(tape.exchanges):
+        url = tape.request_urls[i] if i < len(tape.request_urls) else None
+        served_by = provider or detect_provider(req, resp, url)
+        ordered = sorted(adapters, key=lambda a: a.name != served_by)  # stable
         usage = pricing.parse_usage(resp)
         in_tok, out_tok = usage.input_tokens, usage.output_tokens
-        resolved = model or next((m for a in adapters if (m := _request_model(tape, i, a))), None)
-        if resolved is None or in_tok is None or out_tok is None:
+        resolved = model
+        if resolved is None:
+            named: list[Any] = [_request_model(tape, i, a) for a in ordered]
+            named.append(pricing.parse_response_model(resp))
+            candidates = [m for m in named if isinstance(m, str) and m]
+        else:
+            candidates = [resolved]
+        if not candidates or in_tok is None or out_tok is None:
             # Adapters read what `parse_usage` does not know (plugin formats).
-            response_model: str | None = None
-            for adapter in adapters:
+            for adapter in ordered:
                 try:
                     norm = adapter.parse_response(resp)
                 except Exception:
                     continue
-                response_model = response_model or norm.model
+                if isinstance(norm.model, str) and norm.model:
+                    candidates.append(norm.model)
                 in_tok = norm.input_tokens if in_tok is None else in_tok
                 out_tok = norm.output_tokens if out_tok is None else out_tok
-            resolved = resolved or response_model
-        if resolved is None:
-            tape_model = tape_model or _detect_model(tape)
-            resolved = tape_model
+        if resolved is None and candidates:
+            listed = (m for m in candidates if not pricing.is_fallback_model(m))
+            resolved = next(listed, candidates[0])
         in_tok = max(1, len(req) // 4) if in_tok is None else in_tok
         out_tok = max(1, len(resp) // 4) if out_tok is None else out_tok
+        rows.append((served_by, resolved, usage, in_tok, out_tok))
+
+    by_provider: dict[str | None, str] = {}
+    for served_by, resolved, *_ in rows:
+        if resolved is not None:
+            by_provider.setdefault(served_by, resolved)
+
+    priced: list[PricedExchange] = []
+    for served_by, resolved, usage, in_tok, out_tok in rows:
+        resolved = resolved or by_provider.get(served_by)
+        if resolved is None:
+            if served_by is None:
+                resolved = _detect_model(tape)
+            else:
+                resolved = SONNET if served_by == default_adapter().name else "unknown"
 
         in_rate, out_rate = pricing.get_rates(resolved)
         read_rate, write_rate = pricing.get_cache_rates(resolved)
         one_hour = usage.cache_write_1h_tokens
-        costs.append(
+        cost = (
             in_tok * in_rate
             + out_tok * out_rate
             + usage.cache_read_tokens * read_rate
             + (usage.cache_write_tokens - one_hour) * write_rate
             + one_hour * in_rate * pricing.CACHE_WRITE_MULTIPLIER_1H
         )
-    return costs
+        cache_cost = (
+            usage.cache_read_tokens * read_rate
+            + (usage.cache_write_tokens - one_hour) * write_rate
+            + one_hour * in_rate * pricing.CACHE_WRITE_MULTIPLIER_1H
+        )
+        priced.append(
+            PricedExchange(
+                provider=served_by,
+                model=resolved,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                cache_cost_usd=cache_cost,
+                cost_usd=cost,
+            )
+        )
+    return priced
+
+
+def exchange_costs(tape: Tape, model: str | None = None) -> list[float]:
+    """USD to make each recorded call again, one figure per exchange -- see
+    ``priced_exchanges`` for how the model and tokens are resolved."""
+    return [p.cost_usd for p in priced_exchanges(tape, model)]
 
 
 def _pass_costs(costs: list[float], blocks: list[list[int]]) -> tuple[float, float]:

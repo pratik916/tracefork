@@ -32,6 +32,7 @@ from .base import (
     registered_capabilities,
     registered_providers,
 )
+from .detect import detect_provider
 
 __all__ = [
     "ContentPart",
@@ -39,6 +40,7 @@ __all__ = [
     "ProviderAdapter",
     "ProviderCapabilities",
     "default_adapter",
+    "detect_provider",
     "get_adapter",
     "get_capabilities",
     "load_provider_entry_points",
