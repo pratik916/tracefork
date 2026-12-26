@@ -33,13 +33,22 @@ Only the run's DIRECT branches are exported — the branch DAG's next
 generation (a branch promoted to its own tape via
 ``save_tape(delta_tape, run_id=branch_id)``) is a separate run and gets its
 own bundle if wanted. Offline/$0: pure local file I/O, no network.
+
+``export_bundle`` never overwrites: the output must be missing, zero bytes, or
+already hold exactly this bundle. It builds in a temporary directory beside the
+output and renames into place, so a failure leaves no partial file.
 """
 
 from __future__ import annotations
 
+import os
+import shutil
+import sqlite3
+import stat
+import tempfile
 from dataclasses import dataclass, field
 
-from .store import TapeStore
+from .store import _BRANCH_COLUMNS, TapeConflictError, TapeStore, _BranchRow
 
 __all__ = ["BundleExportResult", "BundleImportResult", "export_bundle", "import_bundle"]
 
@@ -71,25 +80,107 @@ def export_bundle(store: TapeStore, run_id: str, output_path: str) -> BundleExpo
     Raw blob copy, byte-for-byte: never decodes/re-encodes tape content (see
     module docstring). Raises ``KeyError`` if ``run_id`` isn't found in
     ``store``.
+
+    ``output_path`` (a symlink is followed) must be missing, a zero-byte file,
+    or a bundle already holding exactly these rows, which is left untouched.
+    Anything else raises :class:`~tracefork.store.TapeConflictError`. The
+    check is repeated just before the rename, which narrows but does not close
+    the window between two simultaneous exports to one path.
     """
     tape_row = store.raw_tape_row(run_id)
     if tape_row is None:
         raise KeyError(f"run_id {run_id!r} not found")
     branch_rows = store.raw_branch_rows(run_id)
-
-    bundle = TapeStore(output_path)
-    try:
-        bundle.install_raw_tape_row(tape_row)
-        for row in branch_rows:
-            bundle.install_raw_branch_row(row)
-    finally:
-        bundle.close()
-
-    return BundleExportResult(
+    result = BundleExportResult(
         run_id=run_id,
         branch_ids=[row[0] for row in branch_rows],
         output_path=output_path,
     )
+
+    target = os.path.realpath(output_path)
+    if _already_exported(target, output_path, tape_row, branch_rows):
+        return result
+    parent = os.path.dirname(target)
+    if not os.path.isdir(parent):
+        raise FileNotFoundError(f"output directory for {output_path!r} does not exist")
+
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".bundle-") as staging:
+        staged = os.path.join(staging, "bundle.db")
+        bundle = TapeStore(staged)
+        try:
+            bundle.install_raw_tape_row(tape_row)
+            for row in branch_rows:
+                bundle.install_raw_branch_row(row)
+        finally:
+            bundle.close()  # checkpoints the WAL: the file is now complete
+        if os.path.exists(target):
+            shutil.copymode(target, staged)  # prompts may be private
+        if not _already_exported(target, output_path, tape_row, branch_rows):
+            os.replace(staged, target)
+    return result
+
+
+def _already_exported(
+    target: str,
+    output_path: str,
+    tape_row: tuple[str, str, bytes, str],
+    branch_rows: list[_BranchRow],
+) -> bool:
+    """``False`` if ``target`` is free to write, ``True`` if it already holds
+    exactly this bundle; otherwise raise :class:`TapeConflictError`."""
+    try:
+        info = os.stat(target)
+    except FileNotFoundError:
+        info = None
+    if info is None or stat.S_ISREG(info.st_mode):
+        # SQLite would replay a leftover sidecar into whatever sits beside it.
+        for suffix in ("-wal", "-journal"):
+            sidecar = target + suffix
+            if os.path.exists(sidecar) and os.path.getsize(sidecar):
+                raise TapeConflictError(
+                    f"refusing to export to {output_path}: {sidecar} is not empty "
+                    "(the database is in use or was not closed cleanly)"
+                )
+        if info is None or info.st_size == 0:
+            return False
+        if _holds_exactly(target, tape_row, branch_rows):
+            return True
+    raise TapeConflictError(
+        f"refusing to overwrite {output_path}: it exists and is not this bundle; "
+        "choose another path or remove it"
+    )
+
+
+def _holds_exactly(
+    path: str, tape_row: tuple[str, str, bytes, str], branch_rows: list[_BranchRow]
+) -> bool:
+    """Whether the database at ``path`` holds these rows and nothing else.
+    Plain ``sqlite3``, not ``TapeStore``, which would migrate the user's file.
+    """
+    con = sqlite3.connect(path)
+    try:
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND substr(name, 1, 7) != 'sqlite_'"
+            )
+        }
+        if not {"tapes", "branches"} <= tables:
+            return False
+        for table in tables - {"tapes", "branches"}:
+            quoted = table.replace('"', '""')
+            if con.execute(f'SELECT 1 FROM "{quoted}" LIMIT 1').fetchone():
+                return False
+        tapes = con.execute("SELECT run_id, agent_name, tape_bytes, created_at FROM tapes")
+        branches = con.execute(f"SELECT {_BRANCH_COLUMNS} FROM branches ORDER BY branch_id")
+        return tapes.fetchall() == [tape_row] and branches.fetchall() == sorted(
+            branch_rows, key=lambda row: row[0]
+        )
+    except sqlite3.Error:
+        return False
+    finally:
+        con.close()
 
 
 def import_bundle(target: TapeStore, bundle_path: str) -> BundleImportResult:

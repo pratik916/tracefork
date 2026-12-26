@@ -440,7 +440,14 @@ The product lives in `src/tracefork/`:
   and deleted from the live `tapes` table — the order the live `branches` ->
   `tapes` foreign key requires — all inside one `BEGIN IMMEDIATE`/
   `_write_lock` transaction. `dry_run=True` computes the candidate set with
-  zero writes. Archived rows are never deleted by anything; `vacuum()` (surfaced as
+  zero writes: dry and real runs share one planning step inside the transaction. A tape that
+  belongs to a session (root or either end of a spawn edge) is never pruned, so a session can't
+  silently lose members; `PruneReport.skipped` (run_id -> reason, also unknown or
+  already-archived explicit ids) reports it, and no command deletes a session. The archive
+  tables have no primary key: a re-imported and re-pruned id keeps every distinct version
+  (compared on every stored column but `archived_at`, never `Tape.digest()`), and an older
+  keyed schema is rebuilt inside `prune()`'s write transaction, not on open. Archived rows are
+  never deleted by anything; `vacuum()` (surfaced as
   `tracefork prune --vacuum`, mutually exclusive with `--dry-run`) only compacts the free pages
   the live-table deletes left behind and returns `(size_before, size_after)`. `StorageBackend` is
   deliberately NOT extended with `prune` (kept `TapeStore`-only for now); the
@@ -490,9 +497,9 @@ The product lives in `src/tracefork/`:
   (write) are four more small `TapeStore`-only helpers, for `bundle.py`'s
   byte-for-byte export: the read pair returns a stored row's raw BLOB column
   exactly as stored (zero `Tape.from_bytes`/`to_bytes` decode-reencode); the
-  write pair is a plain `INSERT OR REPLACE` with no CAS guard, deliberately
-  not general-purpose (unlike `save_tape`/`save_branch`) — safe only because
-  `export_bundle` always points it at a fresh bundle file, never a live store.
+  write pair is a plain `INSERT` with no digest check, deliberately not
+  general-purpose (unlike `save_tape`/`save_branch`): `export_bundle` only
+  points it at a fresh bundle file, never a live store.
   The `branches` table also carries `fork.py`'s content-addressed
   `branch_digest` (a column + index; Branch/store-level metadata only, never
   fed into `Tape.digest()`), migrated onto a pre-existing `store.db` via a
@@ -617,7 +624,10 @@ The product lives in `src/tracefork/`:
   format. `export_bundle(store, run_id, output_path)` copies `run_id` and its
   DIRECT branches (every column) byte-for-byte via `store.py`'s four raw-row
   helpers above — never a `Tape` decode/re-encode round trip, so the bundle's
-  bytes are identical to the source store's, not merely digest-equal.
+  bytes are identical to the source store's, not merely digest-equal. It never
+  overwrites: the output must be missing, zero bytes, or a database already holding exactly
+  these rows (left untouched), else `TapeConflictError`; it builds in a temporary directory
+  beside the output and renames into place, so a failure leaves no partial file.
   `import_bundle(target, bundle_path)` goes the other way through the
   EXISTING CAS-guarded `save_tape`/`save_branch` write path (never a raw
   `INSERT`), preserving each branch's id via `save_branch`'s new `branch_id=`

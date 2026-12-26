@@ -8,9 +8,8 @@ Schema:
            branch_digest TEXT, parent_tape_digest TEXT,
            divergence_exchange_digest TEXT, intervened_steps_json TEXT,
            confinement_tier TEXT)
-  tapes_archived   (tapes + archived_at TEXT) — `prune()`'s soft-archive target
-  branches_archived(every branches column + archived_at TEXT; no FK, see
-           `prune()`)
+  tapes_archived   (tapes + archived_at TEXT; no key) — `prune()`'s target
+  branches_archived(every branches column + archived_at TEXT; no key, no FK)
   sessions / spawn_edges — see the orchestration-lineage paragraph below
   causal_edges(edge_id TEXT PK, run_id TEXT, step_index INT, method TEXT,
                flip_rate REAL, ci_lo/ci_hi REAL, ci_method TEXT,
@@ -22,6 +21,16 @@ mark-and-sweep-with-soft-archive discipline): a pruned row moves from a live
 table to its ``_archived`` twin and stays queryable there forever. Nothing in
 this module ever deletes an archived row; ``vacuum()`` only compacts the free
 pages left by the live-table deletes ``prune()`` performs.
+
+The archive tables have NO primary key: a ``run_id``/``branch_id`` can be pruned,
+re-imported and pruned again, and each distinct version keeps its own row, told
+apart by content and ``archived_at``. A row identical in every other column to
+one already archived is not added twice. A ``store.db`` whose archive tables
+still key on the id is rebuilt by ``prune()``, inside its own transaction, the
+first time it has something to archive — never on open.
+
+A tape that belongs to a session (as its root, or as either end of a spawn
+edge) is never pruned: ``PruneReport.skipped`` names it and the sessions.
 
 ``branch_digest`` is ``fork.py``'s content-addressed ``Branch.branch_digest``
 (Merkle-DAG identity: parent tape digest + delta tape digest + intervened
@@ -298,7 +307,54 @@ _BRANCH_COLUMNS = ", ".join(
     ]
 )
 
-_DDL = """
+_TAPE_COLUMNS = "run_id, agent_name, tape_bytes, created_at"
+
+# Shared by `_DDL` and the old-schema rebuild in `prune()`, so they can't drift.
+_TAPES_ARCHIVED_DDL = """
+CREATE TABLE IF NOT EXISTS tapes_archived (
+    run_id       TEXT NOT NULL,
+    agent_name   TEXT NOT NULL,
+    tape_bytes   BLOB NOT NULL,
+    created_at   TEXT NOT NULL,
+    archived_at  TEXT NOT NULL
+)"""
+
+_BRANCHES_ARCHIVED_DDL = """
+CREATE TABLE IF NOT EXISTS branches_archived (
+    branch_id         TEXT NOT NULL,
+    parent_run_id     TEXT NOT NULL,
+    divergence_step   INTEGER NOT NULL,
+    delta_tape_bytes  BLOB NOT NULL,
+    mutation_desc     TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    archived_at       TEXT NOT NULL,
+    branch_digest     TEXT NOT NULL DEFAULT '',
+    parent_tape_digest          TEXT NOT NULL DEFAULT '',
+    divergence_exchange_digest  TEXT NOT NULL DEFAULT '',
+    intervened_steps_json       TEXT NOT NULL DEFAULT '[]',
+    confinement_tier            TEXT NOT NULL DEFAULT ''
+)"""
+
+# (table, DDL, columns, index) — the index is created by `prune()`, after any
+# rebuild: an index follows its renamed table and would be dropped with it.
+_ARCHIVE_TABLES = (
+    (
+        "tapes_archived",
+        _TAPES_ARCHIVED_DDL,
+        f"{_TAPE_COLUMNS}, archived_at",
+        "CREATE INDEX IF NOT EXISTS idx_tapes_archived_run_id ON tapes_archived(run_id)",
+    ),
+    (
+        "branches_archived",
+        _BRANCHES_ARCHIVED_DDL,
+        f"{_BRANCH_COLUMNS}, archived_at",
+        "CREATE INDEX IF NOT EXISTS idx_branches_archived_parent "
+        "ON branches_archived(parent_run_id)",
+    ),
+)
+
+_DDL = (
+    """
 CREATE TABLE IF NOT EXISTS tapes (
     run_id       TEXT PRIMARY KEY,
     agent_name   TEXT NOT NULL,
@@ -342,29 +398,9 @@ CREATE INDEX IF NOT EXISTS idx_branches_parent_run_id
 -- soft-archive discipline). No FOREIGN KEY back to the live tables: an
 -- archived row must stay queryable even after its live counterpart, and any
 -- of its own live relations, are long gone.
-CREATE TABLE IF NOT EXISTS tapes_archived (
-    run_id       TEXT PRIMARY KEY,
-    agent_name   TEXT NOT NULL,
-    tape_bytes   BLOB NOT NULL,
-    created_at   TEXT NOT NULL,
-    archived_at  TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS branches_archived (
-    branch_id         TEXT PRIMARY KEY,
-    parent_run_id     TEXT NOT NULL,
-    divergence_step   INTEGER NOT NULL,
-    delta_tape_bytes  BLOB NOT NULL,
-    mutation_desc     TEXT NOT NULL DEFAULT '',
-    created_at        TEXT NOT NULL,
-    archived_at       TEXT NOT NULL,
-    branch_digest     TEXT NOT NULL DEFAULT '',
-    parent_tape_digest          TEXT NOT NULL DEFAULT '',
-    divergence_exchange_digest  TEXT NOT NULL DEFAULT '',
-    intervened_steps_json       TEXT NOT NULL DEFAULT '[]',
-    confinement_tier            TEXT NOT NULL DEFAULT ''
-);
-
+"""
+    + f"{_TAPES_ARCHIVED_DDL};\n{_BRANCHES_ARCHIVED_DDL};\n"
+    + """
 -- Persistent causal graph: one row per (run_id, step_index, method) blame or
 -- Shapley result. No FOREIGN KEY to `tapes` — see module docstring.
 CREATE TABLE IF NOT EXISTS causal_edges (
@@ -414,6 +450,7 @@ CREATE INDEX IF NOT EXISTS idx_spawn_edges_session ON spawn_edges(session_id);
 CREATE INDEX IF NOT EXISTS idx_spawn_edges_parent ON spawn_edges(parent_run_id);
 CREATE INDEX IF NOT EXISTS idx_spawn_edges_child ON spawn_edges(child_run_id);
 """
+)
 
 _EDGE_COLUMNS = (
     "edge_id, run_id, step_index, method, flip_rate, ci_lo, ci_hi, ci_method, "
@@ -454,12 +491,15 @@ class PruneReport:
     ``tapes_archived``/``branches_archived`` are the run_ids/branch_ids that
     matched the prune filters — populated identically whether or not
     ``dry_run`` was set, so a caller can preview the exact candidate set
-    before committing to it.
+    before committing to it. ``skipped`` maps each run_id that matched but is
+    not archived (a session member, or an explicit id that is not live) to the
+    reason.
     """
 
     dry_run: bool
     tapes_archived: list[str] = field(default_factory=list)
     branches_archived: list[str] = field(default_factory=list)
+    skipped: dict[str, str] = field(default_factory=dict)
 
 
 class TapeStore:
@@ -998,7 +1038,8 @@ class TapeStore:
 
     def install_raw_tape_row(self, row: tuple[str, str, bytes, str]) -> None:
         """Write a raw ``tapes`` row (as returned by :meth:`raw_tape_row`)
-        verbatim — ``INSERT OR REPLACE``, no digest check, no CAS guard.
+        verbatim — a plain ``INSERT``, no digest check; an existing ``run_id``
+        raises ``sqlite3.IntegrityError``.
 
         For ``bundle.py``'s ``export_bundle`` writing into a FRESH bundle
         file only, where no prior content can exist to collide with; this is
@@ -1010,8 +1051,7 @@ class TapeStore:
             self._con.execute("BEGIN IMMEDIATE")
             try:
                 self._con.execute(
-                    "INSERT OR REPLACE INTO tapes(run_id, agent_name, tape_bytes, created_at) "
-                    "VALUES(?,?,?,?)",
+                    f"INSERT INTO tapes({_TAPE_COLUMNS}) VALUES(?,?,?,?)",
                     row,
                 )
                 self._con.execute("COMMIT")
@@ -1021,14 +1061,13 @@ class TapeStore:
 
     def install_raw_branch_row(self, row: _BranchRow) -> None:
         """Write a raw ``branches`` row (as returned by :meth:`raw_branch_rows`)
-        verbatim — ``INSERT OR REPLACE``, no digest check, no CAS guard. Same
-        fresh-bundle-file-only caveat as :meth:`install_raw_tape_row`."""
+        verbatim — a plain ``INSERT``, no digest check. Same fresh-bundle-file-
+        only caveat as :meth:`install_raw_tape_row`."""
         with self._write_lock:
             self._con.execute("BEGIN IMMEDIATE")
             try:
                 self._con.execute(
-                    f"INSERT OR REPLACE INTO branches({_BRANCH_COLUMNS}) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    f"INSERT INTO branches({_BRANCH_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     row,
                 )
                 self._con.execute("COMMIT")
@@ -1201,74 +1240,133 @@ class TapeStore:
         ``run_ids``. Passing neither filter matches nothing — pruning is
         opt-in per call, never "everything" by accident.
 
-        For each qualifying tape, inside one ``BEGIN IMMEDIATE`` transaction,
+        A tape that belongs to any session — its root, or either end of a spawn
+        edge — is skipped, branches and all, and reported in
+        ``PruneReport.skipped``: archiving it would leave ``session_tapes()``
+        naming a tape that no longer loads. No command deletes a session, so
+        its members stay live indefinitely. An explicit ``run_ids`` entry that
+        is not live is reported there too.
+
+        For each remaining tape, inside one ``BEGIN IMMEDIATE`` transaction,
         its branches (every column) are copied into ``branches_archived`` and
         deleted from the live ``branches`` table FIRST, then the tape row is copied into
         ``tapes_archived`` and deleted from the live ``tapes`` table — the
         order ``branches`` live-table's ``FOREIGN KEY(parent_run_id)
-        REFERENCES tapes(run_id)`` requires under ``foreign_keys=ON``.
-        Archived rows are never deleted by this method or any other: they
-        stay queryable in ``tapes_archived``/``branches_archived``
+        REFERENCES tapes(run_id)`` requires under ``foreign_keys=ON``. A row
+        identical (every column but ``archived_at``) to one already archived
+        is not copied again; any difference adds a second row, so no version
+        is lost. Archived rows are never deleted by this method or any other:
+        they stay queryable in ``tapes_archived``/``branches_archived``
         indefinitely (reclaiming that space is a distinct, higher-risk,
         deliberately out-of-scope step — see the module docstring's git
         gc / borg prune comparison; :meth:`vacuum` only compacts free pages).
 
-        ``dry_run=True`` computes the exact candidate set and returns it
-        without opening a write transaction — zero mutation, safe to call
-        speculatively. ``save_tape``/``save_branch``/``load_tape``/
-        ``load_branch``/``list_runs``/``list_branches`` are all unaffected by
-        this method's existence: a pruned ``run_id`` simply stops appearing
-        in ``list_runs()``, and ``load_tape``/``load_branch`` raise the same
+        ``dry_run=True`` runs the same planning step in a read transaction and
+        returns it — zero mutation, safe to call speculatively.
+        ``save_tape``/``save_branch``/``load_tape``/``load_branch``/
+        ``list_runs``/``list_branches`` are all unaffected by this method's
+        existence: a pruned ``run_id`` simply stops appearing in
+        ``list_runs()``, and ``load_tape``/``load_branch`` raise the same
         ``KeyError`` they already raise for any unknown id.
         """
-        run_id_filter = set(run_ids or [])
-        rows = self._con.execute("SELECT run_id, created_at FROM tapes").fetchall()
-        candidates = [
-            run_id
-            for run_id, created_at in rows
-            if (older_than_iso is not None and created_at < older_than_iso)
-            or run_id in run_id_filter
-        ]
-
-        branch_ids: list[str] = []
-        for run_id in candidates:
-            branch_ids.extend(
-                row[0]
-                for row in self._con.execute(
-                    "SELECT branch_id FROM branches WHERE parent_run_id=?", (run_id,)
-                ).fetchall()
-            )
-
-        if dry_run or not candidates:
-            return PruneReport(
-                dry_run=dry_run, tapes_archived=candidates, branches_archived=branch_ids
-            )
-
-        archived_at = datetime.now(UTC).isoformat()
         with self._write_lock:
-            self._con.execute("BEGIN IMMEDIATE")
+            self._con.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
             try:
-                for run_id in candidates:
-                    self._con.execute(
-                        f"INSERT INTO branches_archived({_BRANCH_COLUMNS}, archived_at) "
-                        f"SELECT {_BRANCH_COLUMNS}, ? FROM branches WHERE parent_run_id=?",
-                        (archived_at, run_id),
-                    )
-                    self._con.execute("DELETE FROM branches WHERE parent_run_id=?", (run_id,))
-                    self._con.execute(
-                        """INSERT INTO tapes_archived
-                           (run_id, agent_name, tape_bytes, created_at, archived_at)
-                           SELECT run_id, agent_name, tape_bytes, created_at, ?
-                           FROM tapes WHERE run_id=?""",
-                        (archived_at, run_id),
-                    )
-                    self._con.execute("DELETE FROM tapes WHERE run_id=?", (run_id,))
+                candidates, branch_ids, skipped = self._plan_prune(older_than_iso, run_ids)
+                if candidates and not dry_run:
+                    self._archive(candidates)
                 self._con.execute("COMMIT")
             except BaseException:
                 self._con.execute("ROLLBACK")
                 raise
 
-        return PruneReport(dry_run=False, tapes_archived=candidates, branches_archived=branch_ids)
+        return PruneReport(
+            dry_run=dry_run,
+            tapes_archived=candidates,
+            branches_archived=branch_ids,
+            skipped=skipped,
+        )
+
+    def _plan_prune(
+        self, older_than_iso: str | None, run_ids: list[str] | None
+    ) -> tuple[list[str], list[str], dict[str, str]]:
+        """``(run_ids, branch_ids, skipped)`` for :meth:`prune`. Read-only; the
+        caller holds the transaction, so dry and real runs decide alike."""
+        explicit = dict.fromkeys(run_ids or [])
+        rows = self._con.execute("SELECT run_id, created_at FROM tapes").fetchall()
+        matched = [
+            run_id
+            for run_id, created_at in rows
+            if (older_than_iso is not None and created_at < older_than_iso) or run_id in explicit
+        ]
+
+        # Every edge, not `session_tapes()`: an edge unreachable from the root
+        # still holds the foreign key.
+        sessions: dict[str, list[str]] = {}
+        for run_id, session_id in self._con.execute(
+            """SELECT root_run_id, session_id FROM sessions
+               UNION SELECT parent_run_id, session_id FROM spawn_edges
+               UNION SELECT child_run_id, session_id FROM spawn_edges"""
+        ):
+            sessions.setdefault(run_id, []).append(session_id)
+
+        live = {row[0] for row in rows}
+        skipped: dict[str, str] = {}
+        for run_id in explicit:
+            if run_id not in live:
+                archived = self._con.execute(
+                    "SELECT 1 FROM tapes_archived WHERE run_id=?", (run_id,)
+                ).fetchone()
+                skipped[run_id] = "already archived" if archived else "not found"
+
+        candidates: list[str] = []
+        branch_ids: list[str] = []
+        for run_id in matched:
+            if run_id in sessions:
+                skipped[run_id] = f"member of session {', '.join(sorted(sessions[run_id]))}"
+                continue
+            candidates.append(run_id)
+            branch_ids.extend(
+                row[0]
+                for row in self._con.execute(
+                    "SELECT branch_id FROM branches WHERE parent_run_id=?", (run_id,)
+                )
+            )
+        return candidates, branch_ids, skipped
+
+    def _archive(self, run_ids: list[str]) -> None:
+        """Move ``run_ids`` and their branches to the archive tables, inside the
+        caller's write transaction."""
+        self._prepare_archive_tables()
+        archived_at = datetime.now(UTC).isoformat()
+        for run_id in run_ids:
+            for table, archive, columns, key in (
+                ("branches", "branches_archived", _BRANCH_COLUMNS, "parent_run_id"),
+                ("tapes", "tapes_archived", _TAPE_COLUMNS, "run_id"),
+            ):
+                # EXCEPT: a byte-identical row already archived is not re-added.
+                self._con.execute(
+                    f"INSERT INTO {archive}({columns}, archived_at) SELECT *, ? FROM ("
+                    f"SELECT {columns} FROM {table} WHERE {key}=? "
+                    f"EXCEPT SELECT {columns} FROM {archive} WHERE {key}=?)",
+                    (archived_at, run_id, run_id),
+                )
+                self._con.execute(f"DELETE FROM {table} WHERE {key}=?", (run_id,))
+
+    def _prepare_archive_tables(self) -> None:
+        """Rebuild an archive table that still has a primary key (an older
+        store.db), then index both. Runs inside the caller's write transaction,
+        so single ``execute`` calls only: ``executescript`` would commit it."""
+        for table, ddl, columns, index in _ARCHIVE_TABLES:
+            info = self._con.execute(f"PRAGMA table_info({table})").fetchall()
+            if any(row[5] for row in info):
+                self._con.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
+                self._con.execute(ddl)
+                self._con.execute(
+                    f"INSERT INTO {table}({columns}) SELECT {columns} FROM {table}_legacy"
+                )
+                self._con.execute(f"DROP TABLE {table}_legacy")
+            self._con.execute(index)
 
     # ── sessions / spawn_edges (orchestration spawn-lineage graph) ──────────
 

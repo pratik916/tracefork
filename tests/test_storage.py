@@ -5,6 +5,7 @@ concurrent writers). All offline and $0."""
 
 import json
 import pathlib
+import sqlite3
 import struct
 import threading
 
@@ -1362,3 +1363,299 @@ def test_index_on_branches_parent_run_id_measures_speedup(tmp_path):
         )
     finally:
         store.close()
+
+
+# ── prune: session members are skipped, never lost ──────────────────────────
+
+
+def _table_rows(db_path, table: str) -> list[tuple]:
+    con = sqlite3.connect(str(db_path))
+    try:
+        return sorted(con.execute(f"SELECT * FROM {table}").fetchall(), key=repr)
+    finally:
+        con.close()
+
+
+def _old_run(store: TapeStore, run_id: str, tag: bytes | None = None) -> None:
+    store.save_tape(
+        _small_tape(tag or run_id.encode()),
+        run_id=run_id,
+        created_at="2020-01-01T00:00:00+00:00",
+    )
+
+
+def test_prune_skips_session_members_and_archives_the_rest(tmp_path):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    try:
+        for rid in ("root", "parent", "child", "stray-a", "stray-b", "old"):
+            _old_run(store, rid)
+        sid = store.create_session(root_run_id="root")
+        store.add_spawn_edge(session_id=sid, parent_run_id="root", child_run_id="parent")
+        store.add_spawn_edge(session_id=sid, parent_run_id="parent", child_run_id="child")
+        # Unreachable from the root, but it still holds the foreign keys.
+        store.add_spawn_edge(session_id=sid, parent_run_id="stray-a", child_run_id="stray-b")
+        member_branch = store.save_branch(
+            parent_run_id="child", divergence_step=0, delta_tape=_small_tape(b"kept")
+        )
+
+        report = store.prune(older_than_iso="2025-01-01")
+
+        assert report.tapes_archived == ["old"]
+        assert report.branches_archived == []
+        members = ("root", "parent", "child", "stray-a", "stray-b")
+        assert report.skipped == dict.fromkeys(members, f"member of session {sid}")
+        assert store.session_tapes(sid) == ["root", "parent", "child"]
+        for rid in store.session_tapes(sid):
+            store.load_tape(rid)
+        assert [b["branch_id"] for b in store.list_branches("child")] == [member_branch]
+    finally:
+        store.close()
+
+
+def test_prune_skip_reason_names_every_session_of_a_run(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        _old_run(store, "shared")
+        store.create_session(root_run_id="shared", session_id="s-b")
+        store.create_session(root_run_id="shared", session_id="s-a")
+
+        report = store.prune(run_ids=["shared"])
+
+        assert report.tapes_archived == []
+        assert report.skipped == {"shared": "member of session s-a, s-b"}
+    finally:
+        store.close()
+
+
+def test_prune_reports_unknown_and_already_archived_run_ids(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        _old_run(store, "gone")
+        store.prune(run_ids=["gone"])
+
+        report = store.prune(run_ids=["gone", "typo"])
+
+        assert report.tapes_archived == []
+        assert report.skipped == {"gone": "already archived", "typo": "not found"}
+    finally:
+        store.close()
+
+
+def test_prune_dry_run_predicts_the_real_run(tmp_path):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    try:
+        for rid in ("member", "old", "twice"):
+            _old_run(store, rid)
+        store.create_session(root_run_id="member")
+        for parent in ("member", "old"):
+            store.save_branch(parent_run_id=parent, divergence_step=0, delta_tape=_small_tape(b"d"))
+        store.prune(run_ids=["twice"])
+        _old_run(store, "twice", b"changed")
+        tables = ("tapes", "branches", "tapes_archived", "branches_archived")
+        before = {t: _table_rows(db, t) for t in tables}
+        kwargs = {"older_than_iso": "2025-01-01", "run_ids": ["nope"]}
+
+        dry = store.prune(dry_run=True, **kwargs)
+        assert {t: _table_rows(db, t) for t in tables} == before
+        real = store.prune(**kwargs)
+
+        assert dry.tapes_archived == real.tapes_archived == ["old", "twice"]
+        assert dry.branches_archived == real.branches_archived
+        assert dry.skipped == real.skipped
+        assert set(real.skipped) == {"member", "nope"}
+    finally:
+        store.close()
+
+
+# ── prune: re-archiving a run or branch keeps every distinct version ─────────
+
+
+def test_prune_of_an_identical_reimport_keeps_one_row_and_the_first_archived_at(tmp_path):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    try:
+        for _ in range(2):
+            _old_run(store, "run-a")
+            store.save_branch(
+                parent_run_id="run-a",
+                divergence_step=0,
+                delta_tape=_small_tape(b"d"),
+                branch_id="br",
+            )
+            report = store.prune(run_ids=["run-a"])
+            assert report.tapes_archived == ["run-a"]
+            assert report.branches_archived == ["br"]
+            if _ == 0:
+                first = _table_rows(db, "tapes_archived"), _table_rows(db, "branches_archived")
+        assert store.list_runs() == []
+        assert (_table_rows(db, "tapes_archived"), _table_rows(db, "branches_archived")) == first
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("tape_tag", "delta_tag", "desc", "tape_versions", "branch_versions"),
+    [
+        (b"changed", b"d", "m", 2, 1),
+        (b"t", b"changed", "m", 1, 2),
+        (b"t", b"d", "changed", 1, 2),
+    ],
+    ids=["tape-content", "delta-content", "branch-metadata"],
+)
+def test_prune_keeps_both_versions_of_a_reused_id(
+    tmp_path, tape_tag, delta_tag, desc, tape_versions, branch_versions
+):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    blobs = []
+    try:
+
+        def install(t: bytes, d: bytes, m: str) -> None:
+            _old_run(store, "run-a", t)
+            store.save_branch(
+                parent_run_id="run-a",
+                divergence_step=0,
+                delta_tape=_small_tape(d),
+                mutation_desc=m,
+                branch_id="br",
+            )
+            row = store.raw_tape_row("run-a")
+            assert row is not None
+            blobs.append((row[2], store.raw_branch_rows("run-a")[0][3]))
+
+        install(b"t", b"d", "m")
+        store.prune(run_ids=["run-a"])
+        install(tape_tag, delta_tag, desc)
+        store.prune(run_ids=["run-a"])
+
+        tapes = _table_rows(db, "tapes_archived")
+        branches = _table_rows(db, "branches_archived")
+        assert len(tapes) == tape_versions
+        assert len(branches) == branch_versions
+        assert {r[2] for r in tapes} == {b[0] for b in blobs}
+        assert {r[3] for r in branches} == {b[1] for b in blobs}
+
+        # Matching either stored version again adds nothing.
+        install(b"t", b"d", "m")
+        store.prune(run_ids=["run-a"])
+        assert _table_rows(db, "tapes_archived") == tapes
+        assert _table_rows(db, "branches_archived") == branches
+    finally:
+        store.close()
+
+
+_OLD_TAPES_ARCHIVED = """CREATE TABLE tapes_archived (
+    run_id TEXT PRIMARY KEY, agent_name TEXT NOT NULL, tape_bytes BLOB NOT NULL,
+    created_at TEXT NOT NULL, archived_at TEXT NOT NULL)"""
+_OLD_BRANCHES_ARCHIVED = """CREATE TABLE branches_archived (
+    branch_id TEXT PRIMARY KEY, parent_run_id TEXT NOT NULL,
+    divergence_step INTEGER NOT NULL, delta_tape_bytes BLOB NOT NULL,
+    mutation_desc TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL{extra})"""
+_OLD_METADATA = """, branch_digest TEXT NOT NULL DEFAULT '',
+    parent_tape_digest TEXT NOT NULL DEFAULT '',
+    divergence_exchange_digest TEXT NOT NULL DEFAULT '',
+    intervened_steps_json TEXT NOT NULL DEFAULT '[]',
+    confinement_tier TEXT NOT NULL DEFAULT ''"""
+
+
+def _old_schema_store(db, extra: str) -> None:
+    """A store.db whose archive tables still key on the live id, holding one
+    archived run + branch, plus a live run + branch reusing both ids."""
+    con = sqlite3.connect(str(db))
+    con.execute(_OLD_TAPES_ARCHIVED)
+    con.execute(_OLD_BRANCHES_ARCHIVED.format(extra=extra))
+    con.execute(
+        "INSERT INTO tapes_archived VALUES('run-a', 'old-agent', ?, '2019', '2021')",
+        (b"old-tape",),
+    )
+    con.execute(
+        "INSERT INTO branches_archived(branch_id, parent_run_id, divergence_step, "
+        "delta_tape_bytes, mutation_desc, created_at, archived_at) "
+        "VALUES('br', 'run-a', 3, ?, 'old', '2019', '2021')",
+        (b"old-delta",),
+    )
+    con.commit()
+    con.close()
+    store = TapeStore(str(db))
+    _old_run(store, "run-a")
+    store.save_branch(
+        parent_run_id="run-a", divergence_step=0, delta_tape=_small_tape(b"d"), branch_id="br"
+    )
+    store.close()
+
+
+def _schema(db) -> list[tuple]:
+    con = sqlite3.connect(str(db))
+    try:
+        return con.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE tbl_name LIKE '%_archived%' "
+            "ORDER BY name"
+        ).fetchall()
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("extra", [_OLD_METADATA, ""], ids=["with-metadata", "pre-metadata"])
+def test_prune_migrates_primary_keyed_archive_tables_without_losing_rows(tmp_path, extra):
+    db = tmp_path / "store.db"
+    _old_schema_store(db, extra)
+    old_tapes = _table_rows(db, "tapes_archived")
+    old_branches = _table_rows(db, "branches_archived")
+
+    store = TapeStore(str(db))
+    try:
+        report = store.prune(run_ids=["run-a"])
+    finally:
+        store.close()
+
+    assert report.tapes_archived == ["run-a"]
+    tapes = _table_rows(db, "tapes_archived")
+    branches = _table_rows(db, "branches_archived")
+    assert len(tapes) == 2 and old_tapes[0] in tapes
+    assert len(branches) == 2 and old_branches[0] in branches
+    names = {name for _, name, _ in _schema(db)}
+    assert names == {
+        "tapes_archived",
+        "branches_archived",
+        "idx_tapes_archived_run_id",
+        "idx_branches_archived_parent",
+    }
+
+
+def test_prune_dry_run_leaves_an_old_archive_schema_unchanged(tmp_path):
+    db = tmp_path / "store.db"
+    _old_schema_store(db, _OLD_METADATA)
+    before = _schema(db)
+
+    store = TapeStore(str(db))
+    try:
+        assert store.prune(run_ids=["run-a"], dry_run=True).tapes_archived == ["run-a"]
+    finally:
+        store.close()
+
+    assert _schema(db) == before
+
+
+def test_failed_prune_rolls_back_rows_and_the_schema_migration(tmp_path):
+    db = tmp_path / "store.db"
+    _old_schema_store(db, _OLD_METADATA)
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TRIGGER boom BEFORE DELETE ON tapes BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    con.commit()
+    con.close()
+    tables = ("tapes", "branches", "tapes_archived", "branches_archived")
+    before = {t: _table_rows(db, t) for t in tables}
+    schema = _schema(db)
+
+    store = TapeStore(str(db))
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="boom"):
+            store.prune(run_ids=["run-a"])
+    finally:
+        store.close()
+
+    assert {t: _table_rows(db, t) for t in tables} == before
+    assert _schema(db) == schema
