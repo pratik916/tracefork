@@ -14,12 +14,17 @@ uv sync --extra dev
 This installs the runtime deps (`anthropic`, `zstandard`, `typer`, `fastapi`, `uvicorn`)
 plus the dev toolchain (`pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `mypy`).
 
+The packaging tests (`tests/test_pyproject_packaging.py`) need **uv 0.9.6 or newer**, the
+first release with `uv build --clear`. With an older or missing uv they skip under plain
+`pytest`, but `scripts/e2e.sh` and CI treat those skips as failures. `uv self update`
+upgrades a standalone install.
+
 ## Running everything locally
 
 All of the following are offline and **$0** — no `ANTHROPIC_API_KEY`, no network:
 
 ```bash
-uv run pytest -q                        # full offline suite (1641 tests, $0, no key)
+uv run pytest -q                        # full offline suite (1650 tests, $0, no key)
 uv run tracefork validate               # self-validation: blame vs injected, known faults
 uv run tracefork validate --check       # regression-gate vs experiments/validation_report_committed.json
 uv run ruff check .                     # lint

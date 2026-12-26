@@ -13,6 +13,8 @@ from scripts.check_executed_evidence import (
     parse_required_manifest,
 )
 
+from tests.uv_support import require_uv_build
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_MANIFEST = REPO_ROOT / "tests" / "required_test_ids.txt"
 
@@ -112,6 +114,9 @@ def test_real_e2e_pytest_run_against_the_seeded_manifest_passes_today(tmp_path: 
     manifest (not a synthetic fixture) and asserts the checker accepts the
     resulting junit.xml -- proving the seeded manifest itself is not already
     rotten (a stale/renamed required id would fail this test today)."""
+    # The manifest includes uv-dependent packaging tests, which the sentinel
+    # rightly rejects when skipped, so this needs a usable uv too.
+    require_uv_build()
     required_ids = parse_required_manifest(REQUIRED_MANIFEST)
     node_ids = [_nodeid_from_required_id(required_id) for required_id in required_ids]
     junit_path = tmp_path / "junit.xml"
