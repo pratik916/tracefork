@@ -17,6 +17,7 @@ import pytest
 from tracefork.adapters.crewai import (
     CrewAIAdapter,
     TraceforkCrewEventCore,
+    _EventPairer,
     crewai_available,
     make_event_listener,
     require_crewai,
@@ -193,6 +194,79 @@ def test_event_core_end_without_start_is_none():
     assert core.end("missing") is None
 
 
+# ── pairing real event-bus start and end events ─────────────────────────────────
+#
+# SimpleNamespace events carry the fields the real ones do: event_id on every
+# event, started_event_id on an end event, call_id on LLM events, and a task or
+# agent object only on task and agent events.
+
+_ns = types.SimpleNamespace
+
+
+def _outputs(pairer):
+    return [(s.kind, s.outputs) for s in pairer.core.dag]
+
+
+def test_llm_events_pair_on_call_id():
+    pairer = _EventPairer(TraceforkCrewEventCore())
+    pairer.start("llm", _ns(event_id="e1", call_id="c1"), model="gpt-4o")
+    pairer.end("llm", _ns(event_id="e2", call_id="c1", started_event_id="other"), "yo")
+    assert _outputs(pairer) == [("llm", "yo")]
+
+
+def test_tool_events_pair_on_started_event_id():
+    pairer = _EventPairer(TraceforkCrewEventCore())
+    pairer.start("tool", _ns(event_id="e1"), name="search")
+    pairer.end("tool", _ns(event_id="e2", started_event_id="e1"), "OUT")
+    assert _outputs(pairer) == [("tool", "OUT")]
+
+
+def test_agent_step_does_not_overwrite_the_task_step():
+    task, agent = _ns(id="t-1"), _ns(id="a-1")
+    pairer = _EventPairer(TraceforkCrewEventCore())
+    pairer.start("task", _ns(event_id="e1", task=task))
+    pairer.start("agent", _ns(event_id="e2", task=task, agent=agent))
+    pairer.end("agent", _ns(started_event_id="e2", task=task, agent=agent), "a")
+    pairer.end("task", _ns(started_event_id="e1", task=task), "t")
+    assert _outputs(pairer) == [("task", "t"), ("agent", "a")]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        # no event ids at all
+        (_ns(task=_ns(id="t-1")), _ns(task=_ns(id="t-1"))),
+        # an empty scope stack: the end event carries no started_event_id
+        (_ns(event_id="e1", task=_ns(id="t-1")), _ns(task=_ns(id="t-1"))),
+    ],
+    ids=["no-ids", "no-started-event-id"],
+)
+def test_events_without_ids_fall_back_to_the_object_id(start, end):
+    pairer = _EventPairer(TraceforkCrewEventCore())
+    pairer.start("task", start)
+    pairer.end("task", end, "done")
+    assert _outputs(pairer) == [("task", "done")]
+
+
+def test_an_end_handled_before_its_start_is_applied_when_the_start_arrives():
+    pairer = _EventPairer(TraceforkCrewEventCore())
+    pairer.end("llm", _ns(call_id="c1"), "yo")
+    pairer.end("tool", _ns(started_event_id="e1"), "OUT")
+    pairer.start("llm", _ns(event_id="e0", call_id="c1"))
+    pairer.start("tool", _ns(event_id="e1"))
+    assert _outputs(pairer) == [("llm", "yo"), ("tool", "OUT")]
+
+
+def test_an_end_does_not_close_a_step_of_another_kind():
+    """A mismatched bus scope can hand an end event another step's id."""
+    pairer = _EventPairer(TraceforkCrewEventCore())
+    pairer.start("task", _ns(event_id="e1"))
+    pairer.end("tool", _ns(started_event_id="e1"), "OUT")
+    pairer.end("agent", _ns(started_event_id="e2"), "agent output")
+    pairer.start("tool", _ns(event_id="e2"))
+    assert _outputs(pairer) == [("task", None), ("tool", None)]
+
+
 # ── availability guards ─────────────────────────────────────────────────────────
 
 
@@ -221,3 +295,36 @@ def test_event_listener_registers_with_real_crewai():
     pytest.importorskip("crewai")  # pragma: no cover - needs crewai extra
     listener = make_event_listener()  # pragma: no cover
     assert hasattr(listener, "setup_listeners")  # pragma: no cover
+
+
+def test_real_listener_records_llm_and_tool_outputs():
+    pytest.importorskip("crewai")
+    import datetime
+
+    from crewai.events import (
+        LLMCallCompletedEvent,
+        LLMCallStartedEvent,
+        ToolUsageFinishedEvent,
+        ToolUsageStartedEvent,
+        crewai_event_bus,
+    )
+    from crewai.events.types.llm_events import LLMCallType
+
+    now = datetime.datetime.now()
+    tool = {"tool_name": "t", "tool_args": {}, "agent_key": "k", "agent_role": "r"}
+    with crewai_event_bus.scoped_handlers():
+        listener = make_event_listener()
+        for event in (
+            LLMCallStartedEvent(model="gpt-4o", messages="hi", call_id="c1"),
+            LLMCallCompletedEvent(
+                model="gpt-4o", response="yo", call_type=LLMCallType.LLM_CALL, call_id="c1"
+            ),
+            ToolUsageStartedEvent(**tool, tool_class="X"),
+            ToolUsageFinishedEvent(
+                **tool, tool_class="X", started_at=now, finished_at=now, output="OUT"
+            ),
+        ):
+            future = crewai_event_bus.emit(None, event)
+            if future is not None:
+                future.result(timeout=10)
+    assert [(s.kind, s.outputs) for s in listener.dag] == [("llm", "yo"), ("tool", "OUT")]

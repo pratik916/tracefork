@@ -19,19 +19,11 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   bus is OBSERVER-ONLY here — it feeds the step-DAG, never a second capture
   path (the design invariant in ``adapters/base.py``).
 
-Honesty note: CrewAI's event payloads (``TaskStartedEvent``,
-``AgentExecutionStartedEvent``, ...) do not carry an explicit
-run_id/parent_run_id pair the way LangChain's callbacks do, so
-``make_event_listener``'s real-event id/parent extraction is best-effort (falls
-back to the ``.id`` of the event's ``task``/``agent`` sub-object when present
-(else python ``id()`` of the event), and leaves steps unparented — a flat structure, not a
-verified tree). The framework-neutral core (``TraceforkCrewEventCore``) and its
-``on_step`` dict dispatch are fully offline-tested against explicit
-``id``/``parent_id`` events — the DAG-building logic itself is proven; only the
-real-event-to-dict mapping inside the guarded factory is unverified without the
-real package installed (import-guarded, ``pytest.importorskip`` in the test
-suite). Honesty over coverage: this is a synthetic-interface validation of the
-binding logic, not a live-framework integration test.
+Honesty note: CrewAI's event payloads carry no run_id/parent_run_id pair the way
+LangChain's callbacks do, so the real listener leaves steps unparented (a flat
+structure, not a verified tree) and does not handle error events. Start and end
+events are paired by ``_EventPairer``; ``TraceforkCrewEventCore`` and its
+``on_step`` dict dispatch take explicit ``id``/``parent_id`` events instead.
 
 ``crewai`` is OPTIONAL (the ``crewai`` extra, which pulls in ``litellm``
 transitively). Nothing here imports it at module load: the availability guard
@@ -42,6 +34,7 @@ installed.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -184,14 +177,81 @@ class _EventCore(TraceforkCrewEventCore):
         )
 
 
+# ── pairing real start and end events (framework-free) ─────────────────────────
+
+
+def _object_key(kind: str, event: Any) -> str | None:
+    """``agent:<id>`` / ``task:<id>`` from the event's sub-object, when it has one.
+
+    The kind prefix keeps apart an agent step and the task step it runs under:
+    agent events carry both objects.
+    """
+    ident = getattr(getattr(event, kind, None), "id", None)
+    return f"{kind}:{ident}" if ident is not None else None
+
+
+def _call_key(kind: str, event: Any) -> str | None:
+    call_id = getattr(event, "call_id", None)
+    return f"llm:{call_id}" if kind == "llm" and call_id else None
+
+
+class _EventPairer:
+    """Match each end event to the step its start event opened.
+
+    An LLM call pairs on ``call_id``; everything else on the end event's
+    ``started_event_id``, which the bus sets to the start event's ``event_id``.
+    Events without those (older releases, or an empty scope stack) pair on the
+    agent/task object id; a tool event without them stays unpaired. The bus runs
+    sync handlers in a thread pool, so an end can be handled before its start:
+    its output is held until the start arrives.
+    """
+
+    def __init__(self, core: TraceforkCrewEventCore) -> None:
+        self.core = core
+        self._lock = threading.Lock()
+        self._step_ids: dict[str, str] = {}
+        self._pending: dict[str, tuple[str, Any]] = {}
+
+    def start(self, kind: str, event: Any, **fields: Any) -> None:
+        primary = _call_key(kind, event) or getattr(event, "event_id", None)
+        keys = [str(k) for k in (primary, _object_key(kind, event)) if k]
+        step_id = keys[0] if keys else str(id(event))
+        with self._lock:
+            step = self.core.start(kind, step_id, **fields)
+            for key in keys:
+                self._step_ids[key] = step_id
+                pending = self._pending.pop(key, None)
+                if pending is not None and pending[0] == kind:
+                    step.outputs = pending[1]
+
+    def end(self, kind: str, event: Any, outputs: Any) -> None:
+        # One key only: falling back after a primary miss would close an earlier
+        # run of the same agent or task while this run's start is still queued.
+        key = (
+            _call_key(kind, event)
+            or getattr(event, "started_event_id", None)
+            or _object_key(kind, event)
+        )
+        if not key:
+            return
+        with self._lock:
+            step_id = self._step_ids.get(str(key))
+            if step_id is None:
+                self._pending[str(key)] = (kind, outputs)
+                return
+            step = self.core.dag.by_id(step_id)
+            # A mismatched bus scope can hand back another step's event id.
+            if step is not None and step.kind == kind:
+                step.outputs = outputs
+
+
 def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
     """Build a real ``BaseEventListener`` that forwards ``crewai_event_bus`` events.
 
     Guarded: raises ``ImportError`` (install hint) if ``crewai`` is missing. The
     returned listener carries ``.core``/``.dag`` for inspection. Registers a
     representative set of crew/agent/task/tool/LLM-call boundary events
-    (``crewai.events``); id/parent extraction is best-effort — see the module
-    docstring.
+    (``crewai.events``). Steps are left unparented — see the module docstring.
     """
     require_crewai()
     from crewai.events import (
@@ -210,13 +270,7 @@ def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
 
     the_core = core if core is not None else TraceforkCrewEventCore()
 
-    def _id(event: Any) -> str:
-        for attr in ("task", "agent"):
-            obj = getattr(event, attr, None)
-            ident = getattr(obj, "id", None)
-            if ident is not None:
-                return f"{attr}:{ident}"
-        return str(id(event))
+    pairer = _EventPairer(the_core)
 
     class TraceforkEventListener(BaseEventListener):  # pragma: no cover - needs crewai
         """Thin CrewAI adapter: every handler forwards to the neutral core."""
@@ -229,46 +283,47 @@ def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
         def setup_listeners(self, event_bus: Any) -> None:
             @event_bus.on(CrewKickoffStartedEvent)
             def _crew_started(source: Any, event: Any) -> None:
-                self.core.start("crew", _id(event), name=str(getattr(event, "crew_name", "") or ""))
+                name = str(getattr(event, "crew_name", "") or "")
+                pairer.start("crew", event, name=name)
 
             @event_bus.on(CrewKickoffCompletedEvent)
             def _crew_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("crew", event, getattr(event, "output", None))
 
             @event_bus.on(AgentExecutionStartedEvent)
             def _agent_started(source: Any, event: Any) -> None:
                 agent = getattr(event, "agent", None)
-                self.core.start("agent", _id(event), name=str(getattr(agent, "role", "") or ""))
+                pairer.start("agent", event, name=str(getattr(agent, "role", "") or ""))
 
             @event_bus.on(AgentExecutionCompletedEvent)
             def _agent_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("agent", event, getattr(event, "output", None))
 
             @event_bus.on(TaskStartedEvent)
             def _task_started(source: Any, event: Any) -> None:
                 task = getattr(event, "task", None)
                 description = str(getattr(task, "description", "") or "")
-                self.core.start("task", _id(event), name=description)
+                pairer.start("task", event, name=description)
 
             @event_bus.on(TaskCompletedEvent)
             def _task_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("task", event, getattr(event, "output", None))
 
             @event_bus.on(ToolUsageStartedEvent)
             def _tool_started(source: Any, event: Any) -> None:
-                self.core.start("tool", _id(event), name=str(getattr(event, "tool_name", "") or ""))
+                pairer.start("tool", event, name=str(getattr(event, "tool_name", "") or ""))
 
             @event_bus.on(ToolUsageFinishedEvent)
             def _tool_finished(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("tool", event, getattr(event, "output", None))
 
             @event_bus.on(LLMCallStartedEvent)
             def _llm_started(source: Any, event: Any) -> None:
-                self.core.start("llm", _id(event), model=getattr(event, "model", None))
+                pairer.start("llm", event, model=getattr(event, "model", None))
 
             @event_bus.on(LLMCallCompletedEvent)
             def _llm_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "response", None))
+                pairer.end("llm", event, getattr(event, "response", None))
 
     return TraceforkEventListener()
 
