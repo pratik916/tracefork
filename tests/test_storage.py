@@ -1012,6 +1012,79 @@ def test_prune_archives_branches_with_their_tape_atomically_no_fk_violation(tmp_
         store.close()
 
 
+_ARCHIVED_METADATA_SQL = (
+    "SELECT branch_digest, parent_tape_digest, divergence_exchange_digest, "
+    "intervened_steps_json, confinement_tier FROM branches_archived WHERE branch_id=?"
+)
+
+
+def test_prune_archives_every_branches_column(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        run_id = store.save_tape(_small_tape(b"parent"), run_id="parent-run")
+        branch_id = store.save_branch(
+            parent_run_id=run_id,
+            divergence_step=0,
+            delta_tape=_small_tape(b"branch"),
+            branch_digest="b" * 64,
+            parent_tape_digest="p" * 64,
+            divergence_exchange_digest="d" * 64,
+            intervened_steps=(0, 2),
+            confinement_tier="declared",
+        )
+        store.prune(run_ids=[run_id])
+        row = store._con.execute(_ARCHIVED_METADATA_SQL, (branch_id,)).fetchone()
+        assert row == ("b" * 64, "p" * 64, "d" * 64, "[0, 2]", "declared")
+
+        # A column added to `branches` later must reach the archive too.
+        def columns(table: str) -> set[str]:
+            return {r[1] for r in store._con.execute(f"PRAGMA table_info({table})")}
+
+        assert columns("branches_archived") - {"archived_at"} == columns("branches")
+    finally:
+        store.close()
+
+
+def test_archived_branch_metadata_migration_keeps_old_rows_and_prunes(tmp_path):
+    """A store.db whose `branches_archived` predates the metadata columns keeps
+    its archived rows (with defaults) and can archive new branches fully."""
+    db = str(tmp_path / "store.db")
+    store = TapeStore(db)
+    store._con.execute("DROP TABLE branches_archived")
+    store._con.execute(
+        """CREATE TABLE branches_archived (
+            branch_id TEXT PRIMARY KEY, parent_run_id TEXT NOT NULL,
+            divergence_step INTEGER NOT NULL, delta_tape_bytes BLOB NOT NULL,
+            mutation_desc TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+            archived_at TEXT NOT NULL)"""
+    )
+    store._con.execute(
+        "INSERT INTO branches_archived VALUES ('old', 'gone', 0, x'00', 'm', 'c', 'a')"
+    )
+    store.close()
+
+    store = TapeStore(db)
+    try:
+        old = store._con.execute(_ARCHIVED_METADATA_SQL, ("old",)).fetchone()
+        assert old == ("", "", "", "[]", "")
+        run_id = store.save_tape(_small_tape(b"parent"), run_id="parent-run")
+        branch_id = store.save_branch(
+            parent_run_id=run_id,
+            divergence_step=0,
+            delta_tape=_small_tape(b"branch"),
+            branch_digest="b" * 64,
+        )
+        store.prune(run_ids=[run_id])
+        new = store._con.execute(
+            "SELECT branch_digest, archived_at FROM branches_archived WHERE branch_id=?",
+            (branch_id,),
+        ).fetchone()
+        assert new[0] == "b" * 64
+        assert new[1]
+    finally:
+        store.close()
+
+
 def test_prune_dry_run_computes_candidates_with_zero_mutation(tmp_path):
     store = TapeStore(str(tmp_path / "store.db"))
     try:

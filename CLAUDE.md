@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1669 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(1674 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1669 tests)
+uv run pytest -q                     # full offline suite (1674 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -539,7 +539,7 @@ The product lives in `src/tracefork/`:
   `Tape.to_bytes()` envelope) — `git bundle`'s model, a scoped-down valid
   store any `TapeStore` can open directly rather than a bespoke archive
   format. `export_bundle(store, run_id, output_path)` copies `run_id` and its
-  DIRECT branches' BLOB columns byte-for-byte via `store.py`'s four raw-row
+  DIRECT branches (every column) byte-for-byte via `store.py`'s four raw-row
   helpers above — never a `Tape` decode/re-encode round trip, so the bundle's
   bytes are identical to the source store's, not merely digest-equal.
   `import_bundle(target, bundle_path)` goes the other way through the
@@ -547,8 +547,9 @@ The product lives in `src/tracefork/`:
   `INSERT`), preserving each branch's id via `save_branch`'s new `branch_id=`
   parameter — a genuine content collision on an existing `run_id`/`branch_id`
   raises `TapeConflictError` instead of silently clobbering; reusing the same
-  ids with byte-identical content is an idempotent no-op. `tracefork
-  bundle-export <run_id> [-o bundle.db] [--store store.db]` / `tracefork
+  ids with byte-identical content is an idempotent no-op. The bundle is read in
+  full first, so a drifted fork point raises `ForkPointDriftError` before any
+  write. `tracefork bundle-export <run_id> [-o bundle.db] [--store store.db]` / `tracefork
   bundle-import <bundle.db> [--store store.db]` are the CLI surface,
   distinct from the lossy OTel/OpenInference `export`/`ingest` commands
   (`interop.py`) — a bundle is bit-exact replayable, an OTel/OpenInference

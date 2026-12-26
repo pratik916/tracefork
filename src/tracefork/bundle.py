@@ -7,13 +7,11 @@ open directly with no new reader code path — a scoped-down valid ``store.db``
 IS the bundle, rather than a bespoke archive format (it is NOT a transitive
 closure: see the direct-branches-only note below).
 
-Scope of "lossless": the tape BLOBs are copied exactly, but a branch row is
-copied/imported with only its base columns (``branch_id``/``parent_run_id``/
-``divergence_step``/``delta_tape_bytes``/``mutation_desc``/``created_at``).
-The newer branch metadata (``branch_digest``, ``parent_tape_digest``,
-``divergence_exchange_digest``, ``intervened_steps_json``,
-``confinement_tier``) is NOT carried into a bundle and is not passed to
-``save_branch`` on import, so imported branches get those columns' defaults.
+"Lossless" covers the tape BLOBs and every ``branches`` column, including
+``branch_digest``/``parent_tape_digest``/``divergence_exchange_digest``/
+``intervened_steps_json``/``confinement_tier``. A bundle written before those
+were carried has their defaults, and re-importing over an existing identical
+branch is a no-op that does not backfill them.
 
 ``export_bundle`` copies a run's ``tapes``/``branches`` BLOB columns
 byte-for-byte (via :meth:`TapeStore.raw_tape_row`/``raw_branch_rows`` /
@@ -102,30 +100,28 @@ def import_bundle(target: TapeStore, bundle_path: str) -> BundleImportResult:
     :class:`~tracefork.store.TapeConflictError` instead of silently
     overwriting; reusing the same ids with byte-identical content is an
     idempotent no-op (see module docstring).
+
+    The whole bundle is read first, so a branch whose cited parent tape has
+    drifted raises :class:`~tracefork.store.ForkPointDriftError` before
+    anything is written to ``target``.
     """
     bundle = TapeStore(bundle_path)
     try:
-        imported_run_ids: list[str] = []
-        imported_branch_ids: list[str] = []
-        for run in bundle.list_runs():
-            run_id = run["run_id"]
-            tape = bundle.load_tape(run_id)
-            target.save_tape(tape, run_id=run_id, created_at=run["created_at"])
-            imported_run_ids.append(run_id)
-
-            for branch_meta in bundle.list_branches(run_id):
-                branch_id = branch_meta["branch_id"]
-                branch = bundle.load_branch(branch_id)
-                target.save_branch(
-                    parent_run_id=run_id,
-                    divergence_step=branch["divergence_step"],
-                    delta_tape=branch["delta_tape"],
-                    mutation_desc=branch["mutation_desc"],
-                    created_at=branch["created_at"],
-                    branch_id=branch_id,
-                )
-                imported_branch_ids.append(branch_id)
+        runs = [
+            (
+                run,
+                bundle.load_tape(run["run_id"]),
+                [bundle.load_branch(b["branch_id"]) for b in bundle.list_branches(run["run_id"])],
+            )
+            for run in bundle.list_runs()
+        ]
     finally:
         bundle.close()
 
-    return BundleImportResult(run_ids=imported_run_ids, branch_ids=imported_branch_ids)
+    result = BundleImportResult()
+    for run, tape, branches in runs:
+        target.save_tape(tape, run_id=run["run_id"], created_at=run["created_at"])
+        result.run_ids.append(run["run_id"])
+        for branch in branches:
+            result.branch_ids.append(target.save_branch(**branch))
+    return result

@@ -9,9 +9,8 @@ Schema:
            divergence_exchange_digest TEXT, intervened_steps_json TEXT,
            confinement_tier TEXT)
   tapes_archived   (tapes + archived_at TEXT) — `prune()`'s soft-archive target
-  branches_archived(only the base branches columns through created_at, plus
-           archived_at TEXT; the branch_digest/parent_tape_digest/... metadata
-           columns are NOT carried over — no FK, see `prune()`)
+  branches_archived(every branches column + archived_at TEXT; no FK, see
+           `prune()`)
   sessions / spawn_edges — see the orchestration-lineage paragraph below
   causal_edges(edge_id TEXT PK, run_id TEXT, step_index INT, method TEXT,
                flip_rate REAL, ci_lo/ci_hi REAL, ci_method TEXT,
@@ -277,6 +276,28 @@ class SessionStore(Protocol):
     def spawn_edges_for_session(self, session_id: str) -> list[dict[str, Any]]: ...
 
 
+# Raw `branches` rows as copied verbatim by `bundle.py` and `prune()`. One list,
+# so a new column can't reach the live table but be dropped by a copy.
+_BranchRow = tuple[str, str, int, bytes, str, str, str, str, str, str, str]
+_BRANCH_METADATA_DEFAULTS = {
+    "branch_digest": "''",
+    "parent_tape_digest": "''",
+    "divergence_exchange_digest": "''",
+    "intervened_steps_json": "'[]'",
+    "confinement_tier": "''",
+}
+_BRANCH_COLUMNS = ", ".join(
+    [
+        "branch_id",
+        "parent_run_id",
+        "divergence_step",
+        "delta_tape_bytes",
+        "mutation_desc",
+        "created_at",
+        *_BRANCH_METADATA_DEFAULTS,
+    ]
+)
+
 _DDL = """
 CREATE TABLE IF NOT EXISTS tapes (
     run_id       TEXT PRIMARY KEY,
@@ -336,7 +357,12 @@ CREATE TABLE IF NOT EXISTS branches_archived (
     delta_tape_bytes  BLOB NOT NULL,
     mutation_desc     TEXT NOT NULL DEFAULT '',
     created_at        TEXT NOT NULL,
-    archived_at       TEXT NOT NULL
+    archived_at       TEXT NOT NULL,
+    branch_digest     TEXT NOT NULL DEFAULT '',
+    parent_tape_digest          TEXT NOT NULL DEFAULT '',
+    divergence_exchange_digest  TEXT NOT NULL DEFAULT '',
+    intervened_steps_json       TEXT NOT NULL DEFAULT '[]',
+    confinement_tier            TEXT NOT NULL DEFAULT ''
 );
 
 -- Persistent causal graph: one row per (run_id, step_index, method) blame or
@@ -455,13 +481,13 @@ class TapeStore:
         """Guarded ``ALTER TABLE`` for a ``store.db`` built before
         ``branch_digest``/``parent_tape_digest``/``divergence_exchange_digest``/
         ``intervened_steps_json``/``confinement_tier`` existed on the
-        ``branches`` table.
+        ``branches`` table, or on ``branches_archived`` (which gained them later).
 
         ``CREATE TABLE IF NOT EXISTS`` (in ``_DDL``, above) only ever creates
         these columns on a BRAND NEW database — it is a no-op against an
         existing ``branches`` table, so a pre-existing store.db needs
         explicit ``ADD COLUMN``s here. All five columns share ONE
-        ``PRAGMA table_info`` read (not five separate migration passes) so
+        ``PRAGMA table_info`` read per table (not five separate passes) so
         an old database is altered once, atomically enough for SQLite's
         autocommit DDL, with each ``ADD COLUMN`` independently guarded —
         never destructive: no row is touched, only new columns with a
@@ -471,28 +497,13 @@ class TapeStore:
         INDEX`` on a column that doesn't exist yet would raise on a
         genuinely old database.
         """
-        cols = {row[1] for row in self._con.execute("PRAGMA table_info(branches)").fetchall()}
-        if "branch_digest" not in cols:
-            self._con.execute(
-                "ALTER TABLE branches ADD COLUMN branch_digest TEXT NOT NULL DEFAULT ''"
-            )
-        if "parent_tape_digest" not in cols:
-            self._con.execute(
-                "ALTER TABLE branches ADD COLUMN parent_tape_digest TEXT NOT NULL DEFAULT ''"
-            )
-        if "divergence_exchange_digest" not in cols:
-            self._con.execute(
-                "ALTER TABLE branches ADD COLUMN divergence_exchange_digest "
-                "TEXT NOT NULL DEFAULT ''"
-            )
-        if "intervened_steps_json" not in cols:
-            self._con.execute(
-                "ALTER TABLE branches ADD COLUMN intervened_steps_json TEXT NOT NULL DEFAULT '[]'"
-            )
-        if "confinement_tier" not in cols:
-            self._con.execute(
-                "ALTER TABLE branches ADD COLUMN confinement_tier TEXT NOT NULL DEFAULT ''"
-            )
+        for table in ("branches", "branches_archived"):
+            cols = {row[1] for row in self._con.execute(f"PRAGMA table_info({table})").fetchall()}
+            for column, default in _BRANCH_METADATA_DEFAULTS.items():
+                if column not in cols:
+                    self._con.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT {default}"
+                    )
         self._con.execute(
             "CREATE INDEX IF NOT EXISTS idx_branches_branch_digest ON branches(branch_digest)"
         )
@@ -969,18 +980,17 @@ class TapeStore:
         ).fetchone()
         return None if row is None else (row[0], row[1], bytes(row[2]), row[3])
 
-    def raw_branch_rows(self, parent_run_id: str) -> list[tuple[str, str, int, bytes, str, str]]:
+    def raw_branch_rows(self, parent_run_id: str) -> list[_BranchRow]:
         """The raw ``branches`` rows for every branch under ``parent_run_id``
-        — ``(branch_id, parent_run_id, divergence_step, delta_tape_bytes,
-        mutation_desc, created_at)`` — exactly as stored, with zero decode or
-        re-encode. Powers ``bundle.py``'s byte-for-byte ``export_bundle``."""
+        — every column, in ``_BRANCH_COLUMNS`` order — exactly as stored, with
+        zero decode or re-encode. Powers ``bundle.py``'s byte-for-byte ``export_bundle``."""
         rows = self._con.execute(
-            """SELECT branch_id, parent_run_id, divergence_step, delta_tape_bytes,
-                      mutation_desc, created_at
-               FROM branches WHERE parent_run_id=?""",
+            f"SELECT {_BRANCH_COLUMNS} FROM branches WHERE parent_run_id=?",
             (parent_run_id,),
         ).fetchall()
-        return [(r[0], r[1], r[2], bytes(r[3]), r[4], r[5]) for r in rows]
+        return [
+            (r[0], r[1], r[2], bytes(r[3]), r[4], r[5], r[6], r[7], r[8], r[9], r[10]) for r in rows
+        ]
 
     def install_raw_tape_row(self, row: tuple[str, str, bytes, str]) -> None:
         """Write a raw ``tapes`` row (as returned by :meth:`raw_tape_row`)
@@ -1005,7 +1015,7 @@ class TapeStore:
                 self._con.execute("ROLLBACK")
                 raise
 
-    def install_raw_branch_row(self, row: tuple[str, str, int, bytes, str, str]) -> None:
+    def install_raw_branch_row(self, row: _BranchRow) -> None:
         """Write a raw ``branches`` row (as returned by :meth:`raw_branch_rows`)
         verbatim — ``INSERT OR REPLACE``, no digest check, no CAS guard. Same
         fresh-bundle-file-only caveat as :meth:`install_raw_tape_row`."""
@@ -1013,10 +1023,8 @@ class TapeStore:
             self._con.execute("BEGIN IMMEDIATE")
             try:
                 self._con.execute(
-                    """INSERT OR REPLACE INTO branches
-                       (branch_id, parent_run_id, divergence_step, delta_tape_bytes,
-                        mutation_desc, created_at)
-                       VALUES(?,?,?,?,?,?)""",
+                    f"INSERT OR REPLACE INTO branches({_BRANCH_COLUMNS}) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     row,
                 )
                 self._con.execute("COMMIT")
@@ -1190,8 +1198,7 @@ class TapeStore:
         opt-in per call, never "everything" by accident.
 
         For each qualifying tape, inside one ``BEGIN IMMEDIATE`` transaction,
-        its branches (base columns only — the digest/confinement metadata
-        columns are not copied) are copied into ``branches_archived`` and
+        its branches (every column) are copied into ``branches_archived`` and
         deleted from the live ``branches`` table FIRST, then the tape row is copied into
         ``tapes_archived`` and deleted from the live ``tapes`` table — the
         order ``branches`` live-table's ``FOREIGN KEY(parent_run_id)
@@ -1239,12 +1246,8 @@ class TapeStore:
             try:
                 for run_id in candidates:
                     self._con.execute(
-                        """INSERT INTO branches_archived
-                           (branch_id, parent_run_id, divergence_step, delta_tape_bytes,
-                            mutation_desc, created_at, archived_at)
-                           SELECT branch_id, parent_run_id, divergence_step, delta_tape_bytes,
-                                  mutation_desc, created_at, ?
-                           FROM branches WHERE parent_run_id=?""",
+                        f"INSERT INTO branches_archived({_BRANCH_COLUMNS}, archived_at) "
+                        f"SELECT {_BRANCH_COLUMNS}, ? FROM branches WHERE parent_run_id=?",
                         (archived_at, run_id),
                     )
                     self._con.execute("DELETE FROM branches WHERE parent_run_id=?", (run_id,))

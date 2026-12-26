@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The packaging tests now skip with a clear reason, instead of failing, when uv is missing
   or older than 0.9.6 (#47).
+- Bundle export/import and `prune()` now keep all branch metadata (`branch_digest`,
+  `parent_tape_digest`, `divergence_exchange_digest`, intervened steps, `confinement_tier`)
+  instead of resetting it; an existing `store.db` is migrated when opened. As a result,
+  `bundle-import` now refuses a branch whose recorded parent tape has since changed, before
+  writing anything. Metadata already lost in an earlier import or prune is not recovered. (#67)
 
 ## [1.0.0] - 2026-09-04
 

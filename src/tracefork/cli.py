@@ -1860,7 +1860,7 @@ def bundle_import(
     bundle-export` for the reverse direction.
     """
     from tracefork.bundle import import_bundle
-    from tracefork.store import TapeConflictError, TapeStore
+    from tracefork.store import ForkPointDriftError, TapeConflictError, TapeStore
 
     if not bundle_path.exists():
         _err(f"No bundle found at {bundle_path}")
@@ -1869,7 +1869,7 @@ def bundle_import(
     db = TapeStore(str(store))
     try:
         result = import_bundle(db, str(bundle_path))
-    except TapeConflictError as exc:
+    except (TapeConflictError, ForkPointDriftError) as exc:
         typer.echo(str(exc))
         raise typer.Exit(1) from exc
     finally:

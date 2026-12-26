@@ -10,10 +10,12 @@ from __future__ import annotations
 import sqlite3
 
 import pytest
+from typer.testing import CliRunner
 
 from tracefork.bundle import export_bundle, import_bundle
+from tracefork.cli import app
 from tracefork.replay import ReplayVerifier
-from tracefork.store import TapeConflictError, TapeStore
+from tracefork.store import ForkPointDriftError, TapeConflictError, TapeStore
 from tracefork.tape import Tape
 from tracefork.validate import _record_clean_tape, synthetic_agent
 
@@ -203,3 +205,79 @@ def test_bundle_round_trip_then_replay_verifier_is_bit_exact(tmp_path):
 
     result = ReplayVerifier(imported_tape, synthetic_agent).verify()
     assert result.bit_exact is True
+
+
+_BRANCH_METADATA = {
+    "branch_digest": "b" * 64,
+    "divergence_exchange_digest": "d" * 64,
+    "intervened_steps": (0, 2),
+    "confinement_tier": "declared",
+}
+
+
+def _store_with_metadata_branch(tmp_path) -> tuple[TapeStore, str, str, dict]:
+    store = TapeStore(str(tmp_path / "store.db"))
+    parent = _tape("run")
+    run_id = store.save_tape(parent, run_id="run-a")
+    metadata = {**_BRANCH_METADATA, "parent_tape_digest": parent.digest()}
+    branch_id = store.save_branch(
+        parent_run_id=run_id, divergence_step=0, delta_tape=_tape("branch"), **metadata
+    )
+    return store, run_id, branch_id, metadata
+
+
+def test_bundle_round_trip_preserves_all_branch_metadata(tmp_path):
+    store, run_id, branch_id, metadata = _store_with_metadata_branch(tmp_path)
+    bundle_path = tmp_path / "bundle.db"
+    target = TapeStore(str(tmp_path / "target.db"))
+    try:
+        export_bundle(store, run_id, str(bundle_path))
+        bundle = TapeStore(str(bundle_path))
+        try:
+            exported = bundle.load_branch(branch_id)
+        finally:
+            bundle.close()
+        import_bundle(target, str(bundle_path))
+        imported = target.load_branch(branch_id)
+        found = target.find_branch_by_digest(metadata["branch_digest"])
+    finally:
+        store.close()
+        target.close()
+
+    assert {k: exported[k] for k in metadata} == metadata
+    assert {k: imported[k] for k in metadata} == metadata
+    assert found is not None and found["branch_id"] == branch_id
+
+
+def test_import_bundle_with_drifted_fork_point_raises_and_writes_nothing(tmp_path):
+    """The parent was overwritten after the fork: import must report the drift
+    instead of accepting the branch, and must not leave a half-imported run."""
+    store, run_id, _branch_id, _metadata = _store_with_metadata_branch(tmp_path)
+    bundle_path = tmp_path / "bundle.db"
+    target = TapeStore(str(tmp_path / "target.db"))
+    try:
+        store.save_tape(_tape("rewritten"), run_id=run_id, overwrite=True)
+        export_bundle(store, run_id, str(bundle_path))
+        with pytest.raises(ForkPointDriftError):
+            import_bundle(target, str(bundle_path))
+        assert target.list_runs() == []
+    finally:
+        store.close()
+        target.close()
+
+
+def test_bundle_import_cli_reports_drift_cleanly(tmp_path):
+    store, run_id, _branch_id, _metadata = _store_with_metadata_branch(tmp_path)
+    bundle_path = tmp_path / "bundle.db"
+    try:
+        store.save_tape(_tape("rewritten"), run_id=run_id, overwrite=True)
+        export_bundle(store, run_id, str(bundle_path))
+    finally:
+        store.close()
+
+    result = CliRunner().invoke(
+        app, ["bundle-import", str(bundle_path), "--store", str(tmp_path / "target.db")]
+    )
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "drifted" in result.output
