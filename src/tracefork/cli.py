@@ -2466,7 +2466,11 @@ def _serve_recording(record_app: Any, tape_path: Path, port: int) -> None:
         for sig in signals:  # a second signal must not cut the save short
             signal.signal(sig, signal.SIG_IGN)
         try:
-            _save_recording(record_app.state.proxy, tape_path)
+            try:
+                _save_recording(record_app.state.proxy, tape_path)
+            except BaseException:
+                terminated = False  # exit with the failure, not by the signal
+                raise
             asyncio.run(record_app.state.proxy.aclose())
         finally:
             for sig, handler in previous.items():

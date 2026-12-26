@@ -5,6 +5,7 @@ no key, no network."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import socket
@@ -219,3 +220,31 @@ def test_append_to_file_refuses_a_file_it_did_not_write(tmp_path, damage):
     with pytest.raises(TapeChangedError):
         tape.append_to_file(path, 1)
     assert os.path.exists(path) == (damage == "replaced")
+
+
+@_needs_signals
+def test_a_failed_save_on_sigterm_exits_1_not_by_the_signal(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from tracefork.cli import app
+
+    path = tmp_path / "t.tape.sqlite"
+    raised = []
+    real_raise = signal.raise_signal
+
+    def serve(record_app, **kwargs):
+        record_app.state.proxy.tape.append_exchange(b"mine", b"resp")
+        other = Tape()
+        other.append_exchange(b"theirs", b"resp")
+        other.save(str(path))
+        with contextlib.suppress(KeyboardInterrupt):  # as `uvicorn.run` does
+            real_raise(signal.SIGTERM)
+
+    monkeypatch.setattr("uvicorn.run", serve)
+    monkeypatch.setattr("signal.raise_signal", raised.append)
+    result = CliRunner().invoke(
+        app, ["proxy", "record", "--tape", str(path), "--upstream", "http://127.0.0.1:9"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert raised == []
