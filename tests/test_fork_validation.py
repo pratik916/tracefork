@@ -1,0 +1,89 @@
+"""Fork-endpoint input validation (tracefork-68m.53)."""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tests.test_fork_credentials import AGENT, _record
+from tracefork.server import app as fastapi_app
+from tracefork.server import init_fork_allowlist, init_store
+from tracefork.store import TapeStore
+from tracefork.tape import Tape
+from tracefork.wire import make_text_response
+
+GOOD_B64 = base64.b64encode(make_text_response("FAIL changed")).decode()
+
+
+@pytest.fixture(autouse=True)
+def _allowlist():
+    init_fork_allowlist({"a": AGENT})
+    yield
+    init_fork_allowlist({})
+
+
+@pytest.fixture
+def db(tmp_path):
+    path = tmp_path / "store.db"
+    store = TapeStore(str(path))
+    store.save_tape(_record(), run_id="run1")
+    store.close()
+    init_store(str(path))
+    return path
+
+
+def _post(suffix: str, step: int = 2, b64: str = GOOD_B64, agent: str = "a", run: str = "run1"):
+    return TestClient(fastapi_app, raise_server_exceptions=False).post(
+        f"/api/run/{run}/fork{suffix}",
+        json={"agent_name": agent, "step": step, "mutated_response_b64": b64, "confirm": True},
+    )
+
+
+def _branches(db) -> list:
+    store = TapeStore(str(db))
+    try:
+        return store.list_branches("run1")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("suffix", ["/estimate", ""])
+@pytest.mark.parametrize("step", [-1, 3, 999])
+def test_out_of_range_step_is_400(db, suffix, step):
+    resp = _post(suffix, step=step)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == f"step {step} is out of range; this run has steps 0 to 2"
+    assert _branches(db) == []
+
+
+@pytest.mark.parametrize("suffix", ["/estimate", ""])
+@pytest.mark.parametrize("b64", ["a", "!!!!", "é"])
+def test_bad_base64_is_400(db, suffix, b64):
+    resp = _post(suffix, b64=b64)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "mutated_response_b64 is not valid base64"
+    assert _branches(db) == []
+
+
+@pytest.mark.parametrize("suffix", ["/estimate", ""])
+def test_line_wrapped_base64_is_accepted(db, suffix):
+    wrapped = "\n".join(GOOD_B64[i : i + 20] for i in range(0, len(GOOD_B64), 20)) + "\n"
+    resp = _post(suffix, b64=wrapped)
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize("suffix", ["/estimate", ""])
+def test_empty_tape_is_400(db, suffix):
+    store = TapeStore(str(db))
+    store.save_tape(Tape(), run_id="empty")
+    store.close()
+    resp = _post(suffix, step=0, run="empty")
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "run has no exchanges to fork"
+
+
+@pytest.mark.parametrize("suffix", ["/estimate", ""])
+def test_unallowlisted_agent_with_bad_input_is_still_403(db, suffix):
+    assert _post(suffix, step=999, b64="a", agent="nope").status_code == 403

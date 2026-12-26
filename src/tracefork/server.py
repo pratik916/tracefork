@@ -164,6 +164,27 @@ class ForkRequest(BaseModel):
     max_usd: float = 5.0
 
 
+def _fork_input(tape: Tape, step: int, mutated_response_b64: str) -> bytes:
+    """The decoded mutated response, or HTTP 400 for a step or encoding no fork
+    could use."""
+    n = len(tape.exchanges)
+    if n == 0:
+        raise HTTPException(status_code=400, detail="run has no exchanges to fork")
+    if not 0 <= step < n:
+        raise HTTPException(
+            status_code=400,
+            detail=f"step {step} is out of range; this run has steps 0 to {n - 1}",
+        )
+    try:
+        # Whitespace is dropped first so line-wrapped base64 still decodes;
+        # validate=True rejects what the default silently discards.
+        return base64.b64decode("".join(mutated_response_b64.split()), validate=True)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail="mutated_response_b64 is not valid base64"
+        ) from None
+
+
 @app.post("/api/run/{run_id}/fork/estimate")
 async def estimate_fork(run_id: str, body: ForkEstimateRequest) -> JSONResponse:
     """Price ONE targeted fork at `body.step` with no side effects (no fork
@@ -177,7 +198,7 @@ async def estimate_fork(run_id: str, body: ForkEstimateRequest) -> JSONResponse:
         resolve_agent_fn(body.agent_name, _fork_allowlist)
     except AgentNotAllowlistedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
-    base64.b64decode(body.mutated_response_b64)  # validate the encoding up front
+    _fork_input(tape, body.step, body.mutated_response_b64)
     est_usd = estimate_single_fork_usd(tape, body.step)
     return JSONResponse({"agent_name": body.agent_name, "step": body.step, "est_usd": est_usd})
 
@@ -235,6 +256,7 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
         raise HTTPException(status_code=403, detail=str(exc)) from None
     if not body.confirm:
         raise HTTPException(status_code=400, detail="confirm must be true to execute a real fork")
+    mutated_response = _fork_input(tape, body.step, body.mutated_response_b64)
 
     est_usd = estimate_single_fork_usd(tape, body.step)
     if est_usd > body.max_usd:
@@ -244,7 +266,6 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
         )
 
     matcher = _fork_matcher(tape)
-    mutated_response = base64.b64decode(body.mutated_response_b64)
     spec = BranchSpec(
         divergence_step=body.step,
         mutated_response=mutated_response,
