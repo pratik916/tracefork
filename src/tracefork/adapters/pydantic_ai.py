@@ -19,7 +19,10 @@ Two seams, both reusing tracefork's *existing* byte capture -- never a second on
   ``openai_client``, ``_openai_client``, ``anthropic_client``,
   ``_anthropic_client``), skipping read-only properties (every real
   ``Model``/``Provider`` exposes ``client`` as one; the writable slot is
-  ``Provider._client``) -- the same defensive-search style
+  ``Provider._client``) and names a wrapper only forwards
+  (``WrapperModel``/``InstrumentedModel.__getattr__``), then checks that the
+  model's ``client`` is the injected one (a replay ``bind`` raises
+  ``BindError`` otherwise) -- the same defensive-search style
   ``adapters/base.py``'s ``inject_sdk_clients`` and ``adapters/adk.py``'s
   candidate-path walk already use, for exactly the same "not a frozen public
   API" reason. Pydantic AI's model/provider clients are async-first, so
@@ -49,6 +52,10 @@ NOT installed. ``bind``'s candidate-path/candidate-attr injection is duck-
 typed and offline-testable with synthetic doubles;
 ``tests/test_adapters_real_packages.py`` also runs it against the installed
 package (skipped when absent), with fake transports and no network.
+
+Known upstream incompatibility, seen without tracefork: ``pydantic-ai`` 2.8.0
+with ``anthropic`` 2.25.0 cannot run an ``AnthropicModel`` at all
+(``TypeError: Cannot instantiate typing.Union``).
 """
 
 from __future__ import annotations
@@ -64,7 +71,9 @@ from .base import (
     BindResult,
     Step,
     build_http_clients,
+    owns_attr,
     register_framework_adapter,
+    require_injection,
 )
 
 PYDANTIC_AI_IMPORT_HINT = (
@@ -189,7 +198,9 @@ def _find_client_attr(target: Any) -> tuple[Any, tuple[str, ...], str] | None:
 
     "Client-shaped" means it exposes ``.copy`` (the ``openai``/``anthropic``
     SDK client contract every ``.copy(http_client=...)`` injection in this
-    codebase relies on) and can be reassigned.
+    codebase relies on) and can be reassigned on the object that owns it. A name a wrapper only
+    forwards (``WrapperModel.__getattr__``) is skipped, and the walk goes on
+    to the wrapped model's provider.
     """
     for path in _HOLDER_PATHS:
         holder = _resolve_holder(target, path)
@@ -197,7 +208,12 @@ def _find_client_attr(target: Any) -> tuple[Any, tuple[str, ...], str] | None:
             continue
         for name in _CLIENT_ATTRS:
             current = getattr(holder, name, None)
-            if current is not None and hasattr(current, "copy") and not _read_only(holder, name):
+            if (
+                current is not None
+                and hasattr(current, "copy")
+                and owns_attr(holder, name)
+                and not _read_only(holder, name)
+            ):
                 return holder, path, name
     return None
 
@@ -213,8 +229,20 @@ def _inject(target: Any, async_client: Any) -> list[str]:
     if found is None:
         return []
     holder, path, name = found
-    _set_attr(holder, name, getattr(holder, name).copy(http_client=async_client))
+    replacement = getattr(holder, name).copy(http_client=async_client)
+    _set_attr(holder, name, replacement)
+    if getattr(holder, name) is not replacement or not _is_effective(target, replacement):
+        return []
     return [".".join((*path, name)) if path else name]
+
+
+def _is_effective(target: Any, client: Any) -> bool:
+    """Whether the model's public ``client``, the one it sends with, is ``client``."""
+    for obj in (target, getattr(target, "model", None)):
+        current = getattr(obj, "client", None)
+        if current is not None and hasattr(current, "copy") and current is not client:
+            return False
+    return True
 
 
 def _keep_injected(target: Any, mode: str, transport: Any) -> None:
@@ -327,6 +355,7 @@ class PydanticAIAdapter(BaseFrameworkAdapter):
             client_lib="httpx2" if family == "anthropic" else "httpx",
         )
         injected = _inject(target, async_client)
+        require_injection(injected, mode, target)
         _keep_injected(target, mode, async_t)
 
         active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)

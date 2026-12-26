@@ -45,7 +45,9 @@ from .base import (
     Step,
     StepDAG,
     build_http_clients,
+    owns_attr,
     register_framework_adapter,
+    require_injection,
 )
 
 FRAMEWORKS_IMPORT_HINT = (
@@ -559,13 +561,13 @@ class LangChainAdapter(BaseFrameworkAdapter):
         calls) at the copies."""
         injected: list[str] = []
         root = getattr(model, "root_client", None)
-        if root is not None and hasattr(root, "copy"):
+        if root is not None and hasattr(root, "copy") and owns_attr(model, "root_client"):
             new_root = root.copy(http_client=sync_client)
             _set_attr(model, "root_client", new_root)
             _set_attr(model, "client", new_root.chat.completions)
             injected += ["root_client", "client"]
         aroot = getattr(model, "root_async_client", None)
-        if aroot is not None and hasattr(aroot, "copy"):
+        if aroot is not None and hasattr(aroot, "copy") and owns_attr(model, "root_async_client"):
             new_aroot = aroot.copy(http_client=async_client)
             _set_attr(model, "root_async_client", new_aroot)
             _set_attr(model, "async_client", new_aroot.chat.completions)
@@ -587,6 +589,11 @@ class LangChainAdapter(BaseFrameworkAdapter):
         so this import always succeeds.
         """
         import anthropic
+
+        # Another client layout (e.g. `ChatAnthropicVertex`): seeding these
+        # names would not move its requests.
+        if not owns_attr(model, "_client"):
+            return []
 
         if mode == "replay":
             new_sync: Any = anthropic.Anthropic(
@@ -660,6 +667,7 @@ class LangChainAdapter(BaseFrameworkAdapter):
             injected = self._inject_anthropic(target, sync_client, async_client, mode)
         else:
             injected = []
+        require_injection(injected, mode, target)
 
         active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 

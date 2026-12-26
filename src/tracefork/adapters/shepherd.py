@@ -52,6 +52,7 @@ from .base import (
     build_http_clients,
     inject_sdk_clients,
     register_framework_adapter,
+    require_injection,
     sdk_transports,
 )
 
@@ -191,6 +192,7 @@ class ShepherdAdapter(BaseFrameworkAdapter):
         injected = inject_sdk_clients(
             target, sync_client, async_client, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS
         )
+        require_injection(injected, mode, target, _SCOPE_NOTE)
 
         active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 

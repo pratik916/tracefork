@@ -13,8 +13,9 @@ import pytest
 
 from tracefork.adapters.adk import AdkAdapter
 from tracefork.adapters.autogen import AutoGenAdapter
-from tracefork.adapters.base import BaseFrameworkAdapter, build_http_clients
+from tracefork.adapters.base import BaseFrameworkAdapter, BindError, build_http_clients
 from tracefork.adapters.crewai import CrewAIAdapter
+from tracefork.adapters.langchain import LangChainAdapter
 from tracefork.adapters.openai_agents import OpenAIAgentsAdapter
 from tracefork.adapters.pydantic_ai import PydanticAIAdapter
 from tracefork.adapters.shepherd import ShepherdAdapter
@@ -381,3 +382,139 @@ def test_package_uuid4_reaches_a_recorder_already_logging_the_tape(fake_framewor
         assert fake_framework.uuid4 is _REAL_UUID4
     finally:
         outer.restore()
+
+
+# ── delegating wrappers and targets nothing can be injected into ────────────
+
+
+class _Delegating:
+    """``WrapperModel`` / ``RunnableBinding``-shaped: unknown attributes come
+    from the wrapped object, so writing one only shadows it on the wrapper."""
+
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+
+    def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+
+class _WrapperModel(_Delegating):
+    @property
+    def provider(self):
+        return self.wrapped.provider
+
+
+class _WrapperAgent:
+    def __init__(self):
+        self.model = _WrapperModel(_Model())
+
+
+@pytest.mark.parametrize(
+    ("target_cls", "path"),
+    [
+        (lambda: _WrapperModel(_Model()), "provider._client"),
+        (_WrapperAgent, "model.provider._client"),
+    ],
+)
+async def test_pydantic_bind_reaches_through_a_delegating_wrapper(target_cls, path):
+    target, adapter = target_cls(), PydanticAIAdapter()
+    result = adapter.bind(target, Tape(), mode="replay")
+    try:
+        assert result.injected_fields == (path,)
+        client = getattr(target, "model", target).client
+        assert client._client is result.http_async_client
+        with pytest.raises(DivergenceError):
+            await client.call(b"q")
+    finally:
+        adapter.teardown()
+
+
+class _StaleModel(_Model):
+    """Keeps its own reference to the client it was built with."""
+
+    def __init__(self):
+        super().__init__()
+        self._cached = self._provider.client
+
+    @property
+    def client(self):
+        return self._cached
+
+
+def test_pydantic_replay_bind_checks_the_client_the_model_really_uses():
+    with pytest.raises(BindError):
+        PydanticAIAdapter().bind(_StaleModel(), Tape(), mode="replay")
+    assert uuid.uuid4 is _REAL_UUID4
+
+
+class _Unrecognized:
+    def __init__(self):
+        self.hidden = _AsyncSDK()
+
+
+class _LangChainModel:
+    def __init__(self):
+        self.root_client = _SyncSDK()
+        self.root_async_client = _AsyncSDK()
+
+
+@pytest.mark.parametrize(
+    ("adapter_cls", "target_cls"),
+    [(cls, _Unrecognized) for cls in [*_ADAPTERS, PydanticAIAdapter, LangChainAdapter]]
+    + [(cls, lambda: _Delegating(_Holder(_AsyncSDK()))) for cls in _ADAPTERS]
+    + [(LangChainAdapter, lambda: _Delegating(_LangChainModel()))],
+)
+def test_replay_bind_raises_when_the_original_client_stays_in_use(adapter_cls, target_cls):
+    tape = Tape()
+    tape.provenance[SDK_IDS_PROVENANCE_KEY] = "true"
+    target, adapter = target_cls(), adapter_cls()
+    try:
+        with pytest.raises(BindError, match="original client"):
+            adapter.bind(target, tape, mode="replay")
+        assert uuid.uuid4 is _REAL_UUID4
+    finally:
+        adapter.teardown()
+
+
+class _ChatAnthropicElsewhere:
+    """``ChatAnthropicVertex``-shaped: the class name says anthropic, but the
+    clients are ``client``/``async_client``, not ``_client``."""
+
+    def __init__(self):
+        self.client = _SyncSDK()
+        self.async_client = _AsyncSDK()
+
+
+def test_langchain_replay_refuses_an_anthropic_model_with_another_client_layout():
+    target = _ChatAnthropicElsewhere()
+    with pytest.raises(BindError):
+        LangChainAdapter().bind(target, Tape(), mode="replay")
+    assert not hasattr(target, "_client")
+
+
+class _WebsocketProvider(_Holder):
+    _responses_transport = "websocket"
+
+
+class OpenAIResponsesWSModel(_Holder):
+    """Named like the Agents SDK model that talks over a websocket."""
+
+
+@pytest.mark.parametrize("target_cls", [_WebsocketProvider, OpenAIResponsesWSModel])
+def test_agents_bind_refuses_the_websocket_transport(target_cls):
+    with pytest.raises(BindError, match="websocket"):
+        OpenAIAgentsAdapter().bind(target_cls(_AsyncSDK()), Tape(), mode="replay")
+
+
+@pytest.mark.parametrize("sdk", [_SyncSDK, _AsyncSDK])
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+async def test_rebinding_for_record_does_not_nest_the_previous_tape(adapter_cls, sdk):
+    holder, tapes = _Holder(sdk()), [Tape(), Tape()]
+    for tape in tapes:
+        adapter = adapter_cls()
+        adapter.bind(holder, tape, mode="record")
+        try:
+            assert await _run(holder) == b'{"ok":true}'
+        finally:
+            adapter.teardown()
+    assert [len(t.exchanges) for t in tapes] == [1, 1]
