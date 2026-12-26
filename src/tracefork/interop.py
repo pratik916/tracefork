@@ -26,6 +26,18 @@ only when the span/example carries OpenInference's `output.value`, the
 completion text — plain `gen_ai.*` spans carry none, so their response text
 is empty).
 
+**Providers.** A tape does not record which provider served an exchange, and
+may mix several, so export reads it per exchange (`providers.detect_provider`;
+`"unknown"` if nothing identifies it) unless `provider` names one for all.
+Ingest reads each span's `gen_ai.provider.name` (or example's `llm.provider`):
+a registered adapter name, or a semantic-convention spelling of one. Any other
+value, or none, is synthesized in the default (Anthropic) wire shape.
+
+**Bad input** raises `IngestError`, and so does a non-empty trace or dataset
+with no LLM step in it, rather than returning an empty tape. Spans are read
+from `scopeSpans` only; the older `instrumentationLibrarySpans` and the
+snake_case `scope_spans` are refused when a resource has no `scopeSpans`.
+
 IMPORTANT — an ingested tape supports blame-by-re-execution, NOT $0
 bit-exact replay:
 
@@ -55,16 +67,20 @@ bit-exact replay:
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import httpx2
 
+from . import pricing
 from .blame import BlameReport, CIMethod, FlipRateResult, benjamini_hochberg
 from .constants import GENAI_SEMCONV_VERSION, OTEL_INGESTED_BOUNDARY
 from .errors import TraceforkError
-from .providers import get_adapter
-from .providers.base import NormalizedResponse
+from .providers import detect_provider, get_adapter, registered_providers
+from .providers.base import DEFAULT_PROVIDER, NormalizedResponse
+from .providers.bedrock import ANTHROPIC_VERSION
 from .store import TapeStore
 from .tape import Tape, sha256_hex
 
@@ -104,6 +120,7 @@ __all__ = [
     "build_openinference_dataset",
     "ingest_otel_trace",
     "ingest_openinference_dataset",
+    "IngestError",
 ]
 
 
@@ -230,8 +247,74 @@ def _normalize_exchange(
     try:
         normalized = adapter.parse_response(response_bytes)
     except Exception:
-        normalized = NormalizedResponse(model=request_model)
+        normalized = NormalizedResponse(
+            model=pricing.parse_response_model(response_bytes) or request_model
+        )
+    # `parse_usage` also reads streams, which adapters' `parse_response` rejects.
+    usage = pricing.parse_usage(response_bytes)
+    normalized = replace(
+        normalized,
+        model=normalized.model or pricing.parse_response_model(response_bytes),
+        input_tokens=(
+            normalized.input_tokens if usage.input_tokens is None else usage.input_tokens
+        ),
+        output_tokens=(
+            normalized.output_tokens if usage.output_tokens is None else usage.output_tokens
+        ),
+    )
     return request_model, normalized
+
+
+def _exchange_view(
+    tape: Tape, i: int, provider: str | None
+) -> tuple[str, str | None, NormalizedResponse]:
+    """``(provider label, request model, normalized response)`` for exchange
+    ``i``. An unidentified provider is parsed with the default adapter but
+    labelled ``"unknown"``."""
+    req, resp = tape.exchanges[i]
+    request_url = tape.request_urls[i] if i < len(tape.request_urls) else None
+    name = provider or detect_provider(req, resp, request_url)
+    request_model, normalized = _normalize_exchange(
+        name or DEFAULT_PROVIDER, req, resp, request_url
+    )
+    return name or "unknown", request_model, normalized
+
+
+def _completion_text(response_bytes: bytes) -> str:
+    """Text of the first completion in a stream or an OpenAI Responses body,
+    which the adapters' `parse_response` does not read; ``""`` if there is none."""
+    deltas: list[str] = []
+    whole: list[str] = []
+    for event in pricing._objects(response_bytes):
+        try:
+            kind = event.get("type")
+            if kind == "response.output_text.delta":
+                deltas.append(event["delta"])
+            elif "choices" in event:  # Chat Completions chunk
+                deltas += [
+                    c["delta"].get("content") or ""
+                    for c in event["choices"]
+                    if c.get("index", 0) == 0 and "delta" in c
+                ]
+            elif "candidates" in event:  # Gemini chunk
+                parts = event["candidates"][0]["content"]["parts"]
+                deltas += [p["text"] for p in parts if "text" in p and not p.get("thought")]
+            elif "delta" in event:  # Anthropic and Bedrock Converse streams
+                deltas.append(event["delta"].get("text") or "")
+            else:  # Responses body, bare or inside `response.completed`
+                body = event.get("response", event)
+                whole += [
+                    block["text"]
+                    for item in body.get("output") or []
+                    for block in item.get("content") or []
+                    if block.get("type") == "output_text"
+                ]
+        except (AttributeError, KeyError, IndexError, TypeError):
+            continue
+    try:
+        return "".join(deltas or whole)
+    except TypeError:
+        return ""
 
 
 def blame_report_from_json(data: Mapping[str, Any]) -> BlameReport:
@@ -346,7 +429,7 @@ def _hex_id(seed: str, nbytes: int) -> str:
 def build_otel_trace(
     tape: Tape,
     *,
-    provider: str = "anthropic",
+    provider: str | None = None,
     blame: BlameReport | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
@@ -365,10 +448,12 @@ def build_otel_trace(
     session; pass `store.py`'s orchestration `session_id` when the tape
     belongs to one.
 
+    `provider` (default `None`, detected per exchange) labels and parses every
+    exchange as that one provider.
+
     A plain JSON-serializable dict — no `opentelemetry-sdk` install required
     to produce or consume it (see the module docstring).
     """
-    adapter_name = provider
     trace_id = _hex_id(tape.digest() or "tracefork-empty-tape", 16)
     root_span_id = _hex_id(f"{trace_id}:root", 8)
     blame_by_step = {r.step_index: r for r in (blame.results if blame else [])}
@@ -397,11 +482,10 @@ def build_otel_trace(
         }
     ]
 
-    for i, (req, resp) in enumerate(tape.exchanges):
-        request_url = tape.request_urls[i] if i < len(tape.request_urls) else None
-        request_model, normalized = _normalize_exchange(adapter_name, req, resp, request_url)
+    for i in range(n_exchanges):
+        name, request_model, normalized = _exchange_view(tape, i, provider)
         attrs = normalized_to_genai_attributes(
-            normalized, provider=provider, request_model=request_model
+            normalized, provider=name, request_model=request_model
         )
         attrs[ATTR_STEP_INDEX] = i
         if session_id:
@@ -574,7 +658,7 @@ def locate_span_step(tape: Tape, trace_id: str, span_id: str) -> int | None:
 def build_openinference_dataset(
     tape: Tape,
     *,
-    provider: str = "anthropic",
+    provider: str | None = None,
     blame: BlameReport | None = None,
 ) -> dict[str, Any]:
     """Build an OpenInference-shaped dataset (`examples[]` with `llm.*`
@@ -588,10 +672,9 @@ def build_openinference_dataset(
     examples: list[dict[str, Any]] = []
 
     for i, (req, resp) in enumerate(tape.exchanges):
-        request_url = tape.request_urls[i] if i < len(tape.request_urls) else None
-        request_model, normalized = _normalize_exchange(provider, req, resp, request_url)
+        name, request_model, normalized = _exchange_view(tape, i, provider)
         model = normalized.model or request_model
-        metadata: dict[str, Any] = {OI_SPAN_KIND: "LLM", OI_PROVIDER: provider}
+        metadata: dict[str, Any] = {OI_SPAN_KIND: "LLM", OI_PROVIDER: name}
         if model:
             metadata[OI_MODEL_NAME] = model
         if normalized.input_tokens is not None:
@@ -607,7 +690,11 @@ def build_openinference_dataset(
             {
                 "id": _hex_id(f"{tape.digest() or 'tracefork-empty-tape'}:{i}", 8),
                 OI_INPUT_VALUE: req.decode(errors="replace"),
-                OI_OUTPUT_VALUE: normalized.first_text() or resp.decode(errors="replace"),
+                OI_OUTPUT_VALUE: (
+                    normalized.first_text()
+                    or _completion_text(resp)
+                    or resp.decode(errors="replace")
+                ),
                 "metadata": metadata,
             }
         )
@@ -627,9 +714,75 @@ def build_openinference_dataset(
 # ── ingest: OTel/OpenInference -> Tape step-structure (blame-only) ─────────
 
 
-def _iter_spans_sorted(export: Mapping[str, Any]) -> list[dict[str, Any]]:
+class IngestError(TraceforkError, ValueError):
+    """`ingest_otel_trace`/`ingest_openinference_dataset` cannot use the input:
+    wrong shape, malformed values, or no LLM step in a non-empty input."""
+
+
+#: Semantic-convention provider names -> the adapter that reads that wire shape.
+_PROVIDER_ALIASES = {
+    "aws.bedrock": "bedrock",
+    "aws": "bedrock",
+    "gcp.gemini": "gemini",
+    "gcp.gen_ai": "gemini",
+    "gcp.vertex_ai": "gemini",
+    "google": "gemini",
+    "vertexai": "gemini",
+    "azure.ai.openai": "openai",
+    "azure.ai.inference": "openai",
+    "azure": "openai",
+}
+
+
+def _ingest_provider(override: str | None, declared: Any) -> str:
+    if override is not None:
+        return override
+    if not isinstance(declared, str):
+        return DEFAULT_PROVIDER
+    if declared in registered_providers():
+        return declared
+    return _PROVIDER_ALIASES.get(declared, DEFAULT_PROVIDER)
+
+
+def _records(data: Any, key: str, other_key: str, other_flag: str) -> list[Any]:
+    """``data[key]``, which must be a list in a JSON object."""
+    if isinstance(data, Mapping) and isinstance(data.get(key), list):
+        return list(data[key])
+    hint = ""
+    if isinstance(data, Mapping) and other_key in data:
+        hint = f" (this input has {other_key!r}; did you mean {other_flag}?)"
+    raise IngestError(f"expected a JSON object with a {key!r} list{hint}")
+
+
+def _string(value: Any, what: str) -> str | None:
+    if value is None:
+        return value
+    if not isinstance(value, str):
+        raise IngestError(f"{what} must be a string, not {type(value).__name__}")
+    try:
+        value.encode()
+    except UnicodeEncodeError as exc:  # a lone surrogate, which no tape can store
+        raise IngestError(f"{what} is not valid UTF-8 text") from exc
+    return value
+
+
+@contextmanager
+def _malformed(what: str) -> Iterator[None]:
+    """Report whatever a wrongly-shaped value raised as one `IngestError`."""
+    try:
+        yield
+    except IngestError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise IngestError(f"malformed {what}: {type(exc).__name__}: {exc}") from exc
+
+
+def _iter_spans_sorted(resource_spans: list[Any]) -> list[dict[str, Any]]:
     spans: list[dict[str, Any]] = []
-    for rs in export.get("resourceSpans", []):
+    for rs in resource_spans:
+        unread = [k for k in ("instrumentationLibrarySpans", "scope_spans") if rs.get(k)]
+        if unread and not rs.get("scopeSpans"):
+            raise IngestError(f"spans under {unread[0]!r} are not read; expected 'scopeSpans'")
         for ss in rs.get("scopeSpans", []):
             spans.extend(ss.get("spans", []))
     spans.sort(key=lambda s: int(s.get("startTimeUnixNano", "0") or "0"))
@@ -651,11 +804,16 @@ def _synthesize_exchange(
     not recoverable from span attributes, so `messages` is deliberately empty.
     This is exactly the "not bit-exact" gap the module docstring documents.
     """
-    request_bytes = json.dumps({"model": model, "messages": []}, sort_keys=True).encode()
+    request: dict[str, Any] = {"model": model, "messages": []}
+    if provider == "bedrock":
+        # No request URL is synthesized, and the response is Anthropic-shaped:
+        # this is what lets `detect_provider` still say Bedrock.
+        request["anthropic_version"] = ANTHROPIC_VERSION
+    request_bytes = json.dumps(request, sort_keys=True).encode()
     adapter = get_adapter(provider)
     response_bytes = adapter.build_text_response(
         text,
-        model=model,
+        model=model or "unknown",  # never an adapter's own default model
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         message_id=message_id,
@@ -663,59 +821,87 @@ def _synthesize_exchange(
     return request_bytes, response_bytes
 
 
-def ingest_otel_trace(export: Mapping[str, Any], *, provider: str = "anthropic") -> Tape:
+def ingest_otel_trace(export: Mapping[str, Any], *, provider: str | None = None) -> Tape:
     """Build a `Tape`'s step structure from an OTLP/JSON trace export (as
     produced by `build_otel_trace`, or any collector emitting `gen_ai.*`
     spans) — blame-by-re-execution only, NOT bit-exact replayable. See the
     module docstring for the precise scope.
+
+    `provider` (default `None`, each span's `gen_ai.provider.name`) picks the
+    synthesized wire shape. Raises `IngestError`; see the module docstring.
     """
+    if provider is not None:
+        get_adapter(provider)  # a caller mistake, not malformed input
+    resource_spans = _records(export, "resourceSpans", "examples", "--openinference")
     tape = Tape(boundary=OTEL_INGESTED_BOUNDARY, agent_name="otel-ingested")
-    for span in _iter_spans_sorted(export):
-        attrs = _flatten_attrs(span.get("attributes", []))
-        if ATTR_REQUEST_MODEL not in attrs and ATTR_RESPONSE_MODEL not in attrs:
-            continue  # not a gen_ai span (e.g. this module's own root/internal span)
-        model = attrs.get(ATTR_RESPONSE_MODEL) or attrs.get(ATTR_REQUEST_MODEL)
-        # The stable gen_ai.* span attributes carry no completion text (message
-        # content capture is a separate, opt-in event-based mechanism in the
-        # real OTel GenAI spec) — an ingested OTel trace's response is text-less
-        # unless the exporter also stamped OpenInference's `output.value`.
-        text = attrs.get(OI_OUTPUT_VALUE, "") or ""
-        req_bytes, resp_bytes = _synthesize_exchange(
-            provider,
-            model=model,
-            text=text,
-            input_tokens=int(attrs.get(ATTR_USAGE_INPUT_TOKENS, 0) or 0),
-            output_tokens=int(attrs.get(ATTR_USAGE_OUTPUT_TOKENS, 0) or 0),
-            message_id=attrs.get(ATTR_RESPONSE_ID),
-        )
-        tape.append_exchange(req_bytes, resp_bytes)
+    with _malformed("OTel trace"):
+        spans = _iter_spans_sorted(resource_spans)
+        for span in spans:
+            attrs = _flatten_attrs(span.get("attributes", []))
+            if ATTR_REQUEST_MODEL not in attrs and ATTR_RESPONSE_MODEL not in attrs:
+                continue  # not a gen_ai span (e.g. this module's own root/internal span)
+            response_model = _string(attrs.get(ATTR_RESPONSE_MODEL), ATTR_RESPONSE_MODEL)
+            request_model = _string(attrs.get(ATTR_REQUEST_MODEL), ATTR_REQUEST_MODEL)
+            # The stable gen_ai.* span attributes carry no completion text (message
+            # content capture is a separate, opt-in event-based mechanism in the
+            # real OTel GenAI spec) — an ingested OTel trace's response is text-less
+            # unless the exporter also stamped OpenInference's `output.value`.
+            text = _string(attrs.get(OI_OUTPUT_VALUE), OI_OUTPUT_VALUE) or ""
+            req_bytes, resp_bytes = _synthesize_exchange(
+                _ingest_provider(provider, attrs.get(ATTR_PROVIDER_NAME)),
+                model=response_model or request_model,
+                text=text,
+                input_tokens=int(attrs.get(ATTR_USAGE_INPUT_TOKENS, 0) or 0),
+                output_tokens=int(attrs.get(ATTR_USAGE_OUTPUT_TOKENS, 0) or 0),
+                message_id=_string(attrs.get(ATTR_RESPONSE_ID), ATTR_RESPONSE_ID),
+            )
+            tape.append_exchange(req_bytes, resp_bytes)
+    if resource_spans and not tape.exchanges:
+        if not spans:
+            raise IngestError(
+                "no spans found under resourceSpans[].scopeSpans[]; nothing to ingest"
+            )
+        raise IngestError(f"none of the {len(spans)} span(s) names a model; nothing to ingest")
     return tape
 
 
 def ingest_openinference_dataset(
-    dataset: Mapping[str, Any], *, provider: str = "anthropic"
+    dataset: Mapping[str, Any], *, provider: str | None = None
 ) -> Tape:
     """Build a `Tape`'s step structure from an OpenInference-style dataset (as
     produced by `build_openinference_dataset`) — same blame-only, not
     bit-exact-replayable caveat as `ingest_otel_trace`; see the module
     docstring.
+
+    `provider` (default `None`, each example's `llm.provider`) picks the
+    synthesized wire shape. An example with no model, no `output.value` and no
+    `LLM` span kind is skipped. Raises `IngestError`; see the module docstring.
     """
-    tape = Tape(
-        boundary=OTEL_INGESTED_BOUNDARY,
-        agent_name=dataset.get("dataset_name", "otel-ingested"),
-    )
-    examples = sorted(
-        dataset.get("examples", []),
-        key=lambda e: e.get("metadata", {}).get(ATTR_STEP_INDEX, 0),
-    )
-    for example in examples:
-        metadata = example.get("metadata", {})
-        req_bytes, resp_bytes = _synthesize_exchange(
-            provider,
-            model=metadata.get(OI_MODEL_NAME),
-            text=example.get(OI_OUTPUT_VALUE, ""),
-            input_tokens=int(metadata.get(OI_TOKEN_PROMPT, 0) or 0),
-            output_tokens=int(metadata.get(OI_TOKEN_COMPLETION, 0) or 0),
+    if provider is not None:
+        get_adapter(provider)
+    records = _records(dataset, "examples", "resourceSpans", "--otel")
+    with _malformed("OpenInference dataset"):
+        tape = Tape(
+            boundary=OTEL_INGESTED_BOUNDARY,
+            agent_name=_string(dataset.get("dataset_name"), "dataset_name") or "otel-ingested",
         )
-        tape.append_exchange(req_bytes, resp_bytes)
+        examples = sorted(records, key=lambda e: e.get("metadata", {}).get(ATTR_STEP_INDEX, 0))
+        for example in examples:
+            metadata = example.get("metadata", {})
+            if (
+                OI_OUTPUT_VALUE not in example
+                and OI_MODEL_NAME not in metadata
+                and metadata.get(OI_SPAN_KIND) != "LLM"
+            ):
+                continue
+            req_bytes, resp_bytes = _synthesize_exchange(
+                _ingest_provider(provider, metadata.get(OI_PROVIDER)),
+                model=_string(metadata.get(OI_MODEL_NAME), OI_MODEL_NAME),
+                text=_string(example.get(OI_OUTPUT_VALUE), OI_OUTPUT_VALUE) or "",
+                input_tokens=int(metadata.get(OI_TOKEN_PROMPT, 0) or 0),
+                output_tokens=int(metadata.get(OI_TOKEN_COMPLETION, 0) or 0),
+            )
+            tape.append_exchange(req_bytes, resp_bytes)
+    if records and not tape.exchanges:
+        raise IngestError(f"none of the {len(records)} example(s) is an LLM call")
     return tape

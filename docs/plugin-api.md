@@ -47,7 +47,10 @@ Two groups store slightly different things: `ORACLE_REGISTRY` stores
 *classes* (`Oracle` implementations generally need constructor arguments —
 success/failure regexes — so there's no sensible zero-arg default instance),
 every other registry stores ready *instances*. `Registry.load_entry_points`
-handles both: `obj() if isinstance(obj, type) else obj`.
+follows that: an entry point naming a class is instantiated with no arguments,
+except in a registry built with `stores_classes=True` (the oracle one), which
+stores the class itself. Anything that is not a class (a factory function, a
+ready instance) is stored as is.
 
 ## The protocols
 
@@ -101,6 +104,16 @@ A package on `sys.path` that advertises a `tracefork.providers` (or
   `load_<thing>_entry_points(allow=..., allow_all=...)` wrappers);
 * or for operators, via the `TRACEFORK_ALLOW_PLUGINS` environment variable (a
   comma-separated list of entry-point names, or `*` for "load everything").
+
+**The CLI and library use.** Every `tracefork` command loads the names in
+`TRACEFORK_ALLOW_PLUGINS` at startup, across all five groups, so no flag or code
+is needed (for example `--matcher <name>` on `proxy` and `replay`; provider
+plugins also take part in pricing, export and ingest). An allowlisted name that
+no installed package advertises, or that fails to import or construct, ends the
+command with exit 1 and one line naming it. That includes `<command> --help`;
+`--version` and top-level `--help` still work. Entry points not listed are never
+imported. Library code loads nothing until it calls a `load_*_entry_points`
+function, which raises `PluginLoadError` for a broken plugin.
 
 Merely installing a dependency must never be enough, by itself, to inject
 code into tracefork's record/replay/fork/blame path — that would let any

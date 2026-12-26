@@ -20,17 +20,25 @@ concrete adapters (``adapters/langchain.py``, ``openai_agents.py``,
 
 from __future__ import annotations
 
+import inspect
 import uuid as _uuid_module
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 import httpx2
 
 from ..matcher import RequestMatcher
-from ..nondet import NondetSource, ReplayNondet, UuidPatch, replay_nondet
+from ..nondet import (
+    SDK_IDS_PROVENANCE_KEY,
+    NondetSource,
+    RecordingNondet,
+    ReplayNondet,
+    UuidPatch,
+    replay_nondet,
+)
 from ..plugins import ADAPTER_GROUP, Registry
-from ..redact import Redactor
+from ..redact import Redactor, capture_redactor
 from ..tape import Tape
 from ..transport import AsyncTraceforkTransport, TraceforkTransport
 
@@ -38,8 +46,14 @@ __all__ = [
     "LLM_STEP_KINDS",
     "Step",
     "StepDAG",
+    "BindError",
     "BindResult",
     "build_http_clients",
+    "sdk_transports",
+    "inject_sdk_clients",
+    "set_attr",
+    "owns_attr",
+    "require_injection",
     "FrameworkAdapter",
     "BaseFrameworkAdapter",
     "register_framework_adapter",
@@ -224,7 +238,9 @@ class BindResult:
     ``NondetSource`` the caller should hand the framework for its own clock/id
     draws (replay mode installs a ``ReplayNondet`` from the tape).
     ``injected_fields`` names what ``bind`` mutated, and ``notes`` records
-    anything the adapter could not fully wire (honest, not silent).
+    anything the adapter could not fully wire (honest, not silent). A replay
+    ``bind`` that injects nothing raises ``BindError`` instead, unless there is
+    no target to leak through (see ``require_injection``).
     """
 
     mode: str
@@ -235,6 +251,123 @@ class BindResult:
     nondet: NondetSource | None = None
     injected_fields: tuple[str, ...] = ()
     notes: str = ""
+
+
+class BindError(RuntimeError):
+    """``bind`` cannot promise that the target's requests go through tracefork."""
+
+
+class _MissingInner:
+    """Record-mode stand-in for the sync or async side a target does not have."""
+
+    def __init__(self, side: str) -> None:
+        self._side = side
+
+    def handle_request(self, request: Any) -> Any:
+        raise RuntimeError(
+            f"record mode: the bound target has no {self._side} client transport to record through"
+        )
+
+    async def handle_async_request(self, request: Any) -> Any:
+        return self.handle_request(request)
+
+
+def set_attr(obj: Any, name: str, value: Any) -> None:
+    """Assign ``obj.name = value``, falling back through pydantic's guardrails."""
+    try:
+        setattr(obj, name, value)
+    except Exception:  # pragma: no cover - pydantic-version dependent
+        object.__setattr__(obj, name, value)
+
+
+def owns_attr(obj: Any, name: str) -> bool:
+    """Whether ``obj`` declares ``name`` itself. A name reached only through
+    ``__getattr__`` belongs to a wrapped object: writing it on ``obj`` would
+    leave that object, which sends the requests, on its original client."""
+    missing = object()
+    if inspect.getattr_static(obj, name, missing) is not missing:
+        return True
+    # Pydantic private attributes live outside the instance dict.
+    return name in inspect.getattr_static(type(obj), "__private_attributes__", {})
+
+
+def require_injection(injected: Sequence[str], mode: str, target: Any, detail: str = "") -> None:
+    """Raise ``BindError`` when a replay ``bind`` replaced no client on
+    ``target``: its requests would still reach the real provider. ``None`` or a
+    bare ``object()`` holds no client, so it passes and the caller wires the
+    returned clients itself."""
+    if injected or mode != "replay" or target is None or type(target) is object:
+        return
+    raise BindError(
+        f"replay: nothing was injected into {type(target).__name__}, so its requests "
+        "would still go through the original client. Bind the model that holds the SDK "
+        "client, and give it an explicit client if it builds one lazily. " + detail
+    )
+
+
+def _sdk_clients(
+    target: Any, async_attrs: Sequence[str], sync_attrs: Sequence[str]
+) -> list[tuple[str, Any, bool]]:
+    """``(attribute, client, is_async)`` for the first SDK client under each
+    name list. The client's own HTTP client decides ``is_async``, since a sync
+    one may sit under an async-sounding name; the list is only the fallback."""
+    found: list[tuple[str, Any, bool]] = []
+    for names, listed_async in ((async_attrs, True), (sync_attrs, False)):
+        for name in names:
+            client = getattr(target, name, None)
+            if client is None or not hasattr(client, "copy") or not owns_attr(target, name):
+                continue
+            http = getattr(client, "_client", None)
+            if hasattr(http, "aclose"):
+                is_async = True
+            elif hasattr(http, "close"):
+                is_async = False
+            else:
+                is_async = listed_async
+            found.append((name, client, is_async))
+            break
+    return found
+
+
+def sdk_transports(
+    target: Any, async_attrs: Sequence[str], sync_attrs: Sequence[str]
+) -> tuple[Any, Any]:
+    """Best-effort ``(sync, async)`` inner transports of a target's SDK clients,
+    for record mode."""
+    transports: dict[bool, Any] = {False: None, True: None}
+    for _name, client, is_async in _sdk_clients(target, async_attrs, sync_attrs):
+        http = getattr(client, "_client", None)
+        transports[is_async] = transports[is_async] or getattr(http, "_transport", None)
+    return transports[False], transports[True]
+
+
+def inject_sdk_clients(
+    target: Any,
+    sync_client: Any,
+    async_client: Any,
+    async_attrs: Sequence[str],
+    sync_attrs: Sequence[str],
+) -> list[str]:
+    """Swap each found SDK client for a copy on the matching tracefork client;
+    returns the attribute names replaced."""
+    injected: list[str] = []
+    for name, client, is_async in _sdk_clients(target, async_attrs, sync_attrs):
+        http_client = async_client if is_async else sync_client
+        replacement = client.copy(http_client=http_client)
+        set_attr(target, name, replacement)
+        if getattr(target, name) is replacement:
+            injected.append(name)
+    return injected
+
+
+# Marks the transports built here, so a `Recorder`'s own transport is left alone.
+_ADAPTER_TRANSPORT = "_tracefork_adapter"
+
+
+def _below_adapter_transports(inner: Any) -> Any:
+    while getattr(inner, _ADAPTER_TRANSPORT, False) is True:
+        inner = inner.inner
+    return inner
 
 
 def build_http_clients(
@@ -254,7 +387,13 @@ def build_http_clients(
     mode/matcher/redactor contract ``transport.py`` already owns. ``replay`` mode
     needs no inner transport (an unrecorded request is a hard error, per
     ``transport.py``); ``record`` mode requires the framework client's current
-    transport as ``inner`` so live calls still reach the network.
+    transport as ``inner`` so live calls still reach the network. A target with
+    only a sync or only an async client may leave the other inner ``None``: that
+    side raises ``RuntimeError`` if it is ever used (both ``None`` still raises
+    ``ValueError`` here).
+
+    Recording an already-bound object again records through the transport
+    underneath the earlier bind, so the earlier tape stops growing.
 
     ``client_lib`` picks which transport library the returned clients are built
     from — ``"httpx2"`` (default, unchanged from before this parameter existed)
@@ -295,12 +434,28 @@ def build_http_clients(
             client_module = _httpx
             response_cls = _httpx.Response
 
+    if mode == "record":
+        had_client = inner is not None or async_inner is not None
+        inner = _below_adapter_transports(inner)
+        async_inner = _below_adapter_transports(async_inner)
+        if had_client and inner is None and async_inner is None:
+            raise BindError(
+                "record: the target is still bound for replay and its original client is "
+                "gone; record with a fresh model or client"
+            )
+
+    if mode == "record" and (inner is None) != (async_inner is None):
+        inner = inner or _MissingInner("sync")
+        async_inner = async_inner or _MissingInner("async")
+
     sync_transport = TraceforkTransport(
         mode, tape, inner, matcher=matcher, redactor=redactor, response_cls=response_cls
     )
     async_transport = AsyncTraceforkTransport(
         mode, tape, async_inner, matcher=matcher, redactor=redactor, response_cls=response_cls
     )
+    for transport in (sync_transport, async_transport):
+        setattr(transport, _ADAPTER_TRANSPORT, True)
     return (
         client_module.Client(transport=sync_transport),
         client_module.AsyncClient(transport=async_transport),
@@ -337,11 +492,18 @@ class BaseFrameworkAdapter:
 
     Subclasses implement ``bind`` (framework-specific injection) and ``on_step``
     (framework-specific event mapping); everything else — the ``StepDAG`` an
-    adapter accumulates, the optional replay uuid patch, and ``teardown`` — is
-    handled here so each concrete adapter stays small.
+    adapter accumulates, the optional uuid patch, and ``teardown`` — is handled
+    here so each concrete adapter stays small. Call ``teardown`` after record as
+    well as replay: both patch ``uuid.uuid4``. ``teardown`` leaves the bound
+    target on tracefork's clients; bind it again to move it to another tape. A
+    target bound for replay cannot be recorded afterwards: its original client is
+    gone, so use a fresh one.
     """
 
     name = "base"
+    #: Packages whose modules did ``from uuid import uuid4`` for ids that reach
+    #: a request body.
+    uuid_packages: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         self.dag = StepDAG()
@@ -350,9 +512,58 @@ class BaseFrameworkAdapter:
     def _replay_nondet(self, tape: Tape) -> ReplayNondet:
         return replay_nondet(tape.draws, tape.provenance)
 
-    def _install_uuid_patch(self, nondet: NondetSource) -> None:
-        self._uuid_patch = UuidPatch(nondet)
+    def _install_uuid_patch(self, nondet: NondetSource | None) -> None:
+        """Replace this adapter's uuid patch. A replay source whose tape never
+        logged uuids leaves ``uuid4`` real."""
+        if self._uuid_patch is not None:
+            self._uuid_patch.restore()
+            self._uuid_patch = None
+        if not getattr(nondet, "covers_uuids", True):
+            return
+        self._uuid_patch = UuidPatch(nondet, packages=self.uuid_packages)
         self._uuid_patch.install()
+
+    def _bind_nondet(
+        self,
+        tape: Tape,
+        mode: str,
+        nondet: NondetSource | None,
+        patch_uuid: bool,
+        matcher: RequestMatcher | None = None,
+        redactor: Redactor | None = None,
+    ) -> NondetSource | None:
+        """The ``NondetSource`` for ``BindResult``, with ``uuid4`` patched when
+        ``patch_uuid``: replay serves the tape's draws, record logs to them."""
+        if mode == "replay":
+            if nondet is None:
+                nondet = self._replay_nondet(tape)
+            if patch_uuid:
+                self._install_uuid_patch(nondet)
+            return nondet
+        if mode != "record" or not patch_uuid:
+            return nondet
+        if self._uuid_patch is not None:
+            self._uuid_patch.restore()
+            self._uuid_patch = None
+        # A caller's own source is used only when it writes to this tape.
+        if nondet is not None and getattr(nondet, "draws", None) is not tape.draws:
+            return nondet
+        if UuidPatch.logging_to(tape.draws):  # e.g. inside a `Recorder`
+            if self.uuid_packages:
+                self._install_uuid_patch(None)
+            return nondet
+        marked = tape.provenance.get(SDK_IDS_PROVENANCE_KEY) == "true"
+        # Never start partway through: the earlier uuids are already missing.
+        if not marked and (tape.exchanges or tape.draws):
+            return nondet
+        if nondet is None:
+            capture = capture_redactor(matcher, redactor)
+            nondet = RecordingNondet(redact_fn=capture.apply_request if capture else None)
+            nondet.draws = tape.draws
+        nondet.sdk_ids_excluded = True  # type: ignore[attr-defined]
+        tape.provenance[SDK_IDS_PROVENANCE_KEY] = "true"
+        self._install_uuid_patch(nondet)
+        return nondet
 
     def record_step(self, step: Step) -> Step:
         """Add ``step`` to this adapter's accumulated DAG (and return it)."""

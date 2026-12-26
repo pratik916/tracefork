@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (2294 tests, $0)
+uv run pytest -q                       # full offline suite (2604 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -183,6 +183,18 @@ Framework adapters are separate extras so one library's version churn can't bloc
 `frameworks` (LangChain/LangGraph), `openai-agents`, `crewai`, `autogen`, `adk`, `pydantic-ai`. Providers
 (`openai`, `google-genai`) come via `providers`; AWS via `bedrock`. Every framework import is
 guarded — `import tracefork` and the full test suite run with none of them installed.
+
+An adapter's `bind()` patches `uuid.uuid4` in record and replay mode (`patch_uuid=False` opts
+out), so call `teardown()` after either. Match the recording's settings on replay (tracing draws
+uuids too), and bind a tape once per replay. With the OpenAI Agents SDK's
+`bind_default_client`, pass `adapter=OpenAIAgentsAdapter()` so its random `prompt_cache_key`
+replays. Agents SDK tapes recorded before this do not hold that key and must be re-recorded.
+
+In replay mode the LangChain, Agents SDK, AutoGen, Shepherd and Pydantic AI adapters raise
+`BindError` when they cannot replace the target's client, for example on a wrapper such as
+`model.bind_tools(...)`: bind the model first, then wrap it. A bare `object()` target is
+accepted, and you wire the returned clients yourself. `teardown()` does not put the original
+client back. The Agents SDK websocket transport does not use httpx and is refused.
 
 > Single-quote bracketed installs — unquoted `[...]` is glob-expanded by zsh into `no matches found`.
 
@@ -378,7 +390,7 @@ that makes the intervention *provably* faithful rather than merely plausible —
 [How it works](#how-it-works).
 
 For interop rather than comparison: tracefork's OTel export (`interop.py`, `tracefork export
---format otel`) targets the
+--otel`) targets the
 [**OpenTelemetry GenAI semantic conventions**](https://opentelemetry.io/docs/specs/semconv/gen-ai/)
 (`gen_ai.*` spans/attributes) as the vendor-neutral wire format for handing a recorded run to
 other observability tooling — not a research citation, but the interop target these `gen_ai.*`
@@ -391,6 +403,13 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Framework adapters** — LangChain/LangGraph (incl. tape-backed LangGraph time-travel),
   OpenAI Agents SDK, CrewAI, AutoGen, Google ADK, Pydantic AI. Each keeps the byte seam at the httpx
   transport and uses the framework layer only for step structure.
+  Google ADK: `bind` covers a `Runner`, `App`, `Workflow` or agent with everything it holds,
+  including chat-completions `ApigeeLlm`, and raises if google-genai would send around httpx. In
+  replay it also raises when a model cannot be bound. Live (websocket) calls are not covered.
+  CrewAI: `bind` captures litellm's OpenAI and Azure paths only, so use
+  `LLM(model=..., is_litellm=True)`. Until `teardown`, a replay refuses recognised model-API
+  requests that go around them (native providers, other litellm providers). That is a check on the
+  URL path, not a sandbox: see `adapters/crewai.py` for what it cannot stop.
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
   canonicalization and a standalone event-stream codec).
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients
@@ -412,13 +431,15 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   nothing happened to be replaced forks as unredacted.
 - **OTel / OpenInference interop** (`interop.py`) — export a run as a `gen_ai.*` trace or
   OpenInference dataset; ingest an external trace's step structure (blame-by-re-execution, not
-  bit-exact replay).
+  bit-exact replay). The provider is read per exchange (and per span on ingest); `--provider`
+  overrides it.
 - **Trust receipt** (`tracefork receipt`) — an in-toto-shaped, JSON-safe evidence document +
   Shields.io badge, with absent evidence marked explicitly rather than defaulted to "verified."
 - **Prune / retention** (`tracefork prune`) — soft-archive-only tape retention (never a hard
   delete).
 - **Plugin API** — a `Registry` + entry-point loader for custom matchers/oracles/providers/
-  serializers/adapters; nothing loads without explicit opt-in. See
+  serializers/adapters; nothing loads without explicit opt-in (for the CLI, naming entry points
+  in `TRACEFORK_ALLOW_PLUGINS`). See
   [`docs/plugin-api.md`](https://github.com/pratik916/tracefork/blob/main/docs/plugin-api.md).
 
 ## Layout
@@ -438,14 +459,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                2294 offline tests ($0, no key)
+tests/                2604 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 2294 offline tests
+uv run pytest -q                       # all 2604 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

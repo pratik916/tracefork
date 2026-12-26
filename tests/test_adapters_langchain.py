@@ -9,6 +9,7 @@ event dispatch, the checkpoint store, and the availability guards — is driven
 here with synthetic objects and the ``anthropic`` SDK (a hard dependency).
 """
 
+import functools
 import types
 import uuid
 
@@ -57,9 +58,17 @@ class FakeChatAnthropic:
 
     The real ``ChatAnthropic`` has NO ``http_client`` field and builds ``_client``
     lazily as a cached_property; ``bind`` seeds a real ``anthropic.Anthropic`` (a
-    hard tracefork dependency) via ``object.__setattr__``. This fake deliberately
-    starts with NO ``_client`` — proving ``bind`` never probes the cached property
-    (which would demand an api key)."""
+    hard tracefork dependency) via ``object.__setattr__``. Reading this fake's
+    ``_client`` before ``bind`` fails — proving ``bind`` never probes the cached
+    property (which would demand an api key)."""
+
+    @functools.cached_property
+    def _client(self):
+        raise AssertionError("bind must not build the lazy client")
+
+    @functools.cached_property
+    def _async_client(self):
+        raise AssertionError("bind must not build the lazy client")
 
 
 # ── bind: injection into the underlying client ──────────────────────────────────

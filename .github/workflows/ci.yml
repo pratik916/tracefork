@@ -94,5 +94,13 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies (dev + real framework extra)
         run: uv sync --extra dev --extra "${{ matrix.extra }}"
+      # The real-framework tests skip when an import is missing, so check the
+      # client bind() targets explicitly.
+      - name: Check the extra installs the client the adapter binds
+        if: matrix.extra == 'crewai' || matrix.extra == 'autogen'
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+          CLIENT_MODULE: ${{ matrix.extra == 'crewai' && 'litellm' || 'autogen_ext.models.openai' }}
+        run: uv run python -c "import importlib, os; importlib.import_module(os.environ['CLIENT_MODULE'])"
       - name: Adapter tests against the real framework
         run: uv run pytest "${{ matrix.test_path }}" -q

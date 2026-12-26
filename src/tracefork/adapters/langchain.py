@@ -41,11 +41,14 @@ from ..nondet import NondetSource
 from ..tape import Tape
 from .base import (
     BaseFrameworkAdapter,
+    BindError,
     BindResult,
     Step,
     StepDAG,
     build_http_clients,
+    owns_attr,
     register_framework_adapter,
+    require_injection,
 )
 
 FRAMEWORKS_IMPORT_HINT = (
@@ -559,13 +562,13 @@ class LangChainAdapter(BaseFrameworkAdapter):
         calls) at the copies."""
         injected: list[str] = []
         root = getattr(model, "root_client", None)
-        if root is not None and hasattr(root, "copy"):
+        if root is not None and hasattr(root, "copy") and owns_attr(model, "root_client"):
             new_root = root.copy(http_client=sync_client)
             _set_attr(model, "root_client", new_root)
             _set_attr(model, "client", new_root.chat.completions)
             injected += ["root_client", "client"]
         aroot = getattr(model, "root_async_client", None)
-        if aroot is not None and hasattr(aroot, "copy"):
+        if aroot is not None and hasattr(aroot, "copy") and owns_attr(model, "root_async_client"):
             new_aroot = aroot.copy(http_client=async_client)
             _set_attr(model, "root_async_client", new_aroot)
             _set_attr(model, "async_client", new_aroot.chat.completions)
@@ -587,6 +590,11 @@ class LangChainAdapter(BaseFrameworkAdapter):
         so this import always succeeds.
         """
         import anthropic
+
+        # Another client layout (e.g. `ChatAnthropicVertex`): seeding these
+        # names would not move its requests.
+        if not owns_attr(model, "_client"):
+            return []
 
         if mode == "replay":
             new_sync: Any = anthropic.Anthropic(
@@ -628,11 +636,10 @@ class LangChainAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (a ``ChatOpenAI`` / ``ChatAnthropic``) through tracefork.
 
-        ``replay`` mode needs no inner transport and no live client; ``record``
-        mode reuses the model's current underlying httpx transport as the inner
-        so live calls still reach the network (that path needs the real SDK and
-        is not offline-testable). On replay, a ``ReplayNondet``-backed uuid patch
-        (``patch_uuid=True``) makes framework-generated ids match the tape.
+        ``replay`` mode needs no inner transport and no live client; ``record`` mode
+        reuses the model's current underlying httpx transport as the inner so live calls
+        still reach the network. With ``patch_uuid=True``, record logs ``uuid4`` draws
+        to the tape and replay serves them back, so call ``teardown`` after either.
         """
         family = self._family(target)
         inner = inner_async = None
@@ -661,16 +668,28 @@ class LangChainAdapter(BaseFrameworkAdapter):
             injected = self._inject_anthropic(target, sync_client, async_client, mode)
         else:
             injected = []
+        require_injection(injected, mode, target)
+        foreign = [
+            side
+            for side in ("client", "async_client")
+            if family == "openai"
+            and injected
+            and side not in injected
+            and getattr(target, side, None) is not None
+        ]
+        partial = (
+            f"the model was built with its own {' and '.join(map(repr, foreign))}, which "
+            "tracefork cannot replace; pass http_client=/http_async_client= instead"
+            if foreign
+            else ""
+        )
+        if partial and mode == "replay":
+            raise BindError(f"replay: {partial}, so those calls would still go out live")
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
-            ""
+            partial
             if injected
             else (
                 "no known LLM-client attribute found on target "

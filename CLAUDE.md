@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(2294 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(2604 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -30,7 +30,7 @@ live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (2294 tests)
+uv run pytest -q                     # full offline suite (2604 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -69,7 +69,10 @@ The product lives in `src/tracefork/`:
   `_idempotency_key` uuid real and unrecorded (a header, never matched or stored), so the log
   holds only the agent's draws. `replay_nondet(draws, provenance)` sets the flag from the
   tape's `sdk_ids_excluded` marker; unmarked (older) tapes keep the mixed log and its in-step
-  consumption, and cannot be read directly with `ReplayNondet`. `get_env(name,
+  consumption, and cannot be read directly with `ReplayNondet`. A tape that never logged
+  uuids (`covers_uuids` false: no marker, no uuid draw, not `Recorder`'s) is replayed by the
+  adapters with `uuid4` left real. `UuidPatch(packages=)` also rebinds a module-level
+  `from uuid import uuid4` under those packages, and restores safely out of order. `get_env(name,
   default=None)` logs a NUL-joined `"{flag}\0{name}\0{value}"` string so an unset variable
   round-trips distinctly from `""` and `ReplayNondet.get_env` can assert the replayed call
   names the SAME variable the tape recorded. `read_file(path)` pre-checks
@@ -217,6 +220,7 @@ The product lives in `src/tracefork/`:
   `parse_usage(response_bytes) -> RecordedUsage`, which never raises, reads only the usage
   objects (never message content) from a JSON body, JSON array, SSE stream or AWS event
   stream, and leaves a count `None` when the response never reported it.
+  `parse_response_model` reads the model the same way.
 - `providers/` — the `ProviderAdapter` protocol (`detect_model`/`parse_response`/build
   helpers) plus `AnthropicAdapter`/`OpenAIAdapter`/`GeminiAdapter`/`BedrockAdapter`,
   registered via `register_adapter`/`get_adapter`/`registered_providers`. `detect_model
@@ -229,7 +233,11 @@ The product lives in `src/tracefork/`:
   since nothing here needs third-party discovery) advertises `model_detectable`/
   `converse_response` per provider as advisory metadata, deliberately NOT part of the
   `ProviderAdapter` Protocol itself; an unregistered name gets a conservative all-`False`
-  default rather than a `KeyError`. `blame.py`'s `_detect_model` falls through every OTHER
+  default rather than a `KeyError`. `detect.py`'s `detect_provider(request_bytes,
+  response_bytes, request_url=None)` names one exchange's provider from the URL path,
+  Bedrock markers, response shape, request shape, then plugin adapters (`None` if nothing
+  matches; never raises) — a free function so the Protocol need not change.
+  `blame.py`'s `_detect_model` falls through every OTHER
   registered adapter (each tried with its exchange's `request_url`) when the default
   (Anthropic) adapter finds nothing on any exchange, so a Bedrock/Gemini tape auto-resolves
   its real model instead of silently defaulting to Sonnet pricing.
@@ -624,9 +632,12 @@ The product lives in `src/tracefork/`:
 - `blame.py` — `BlameEngine.rank()` forks each step `k` times, re-runs the agent, grades
   via an `Oracle`, counts flips vs. the parent outcome; `wilson_ci()` for intervals;
   `BudgetGovernor` estimates tail-call cost before spend and `rank()` raises
-  `BudgetExceededError` if the estimate exceeds `budget_usd`. `exchange_costs(tape, model=)`
-  is the one per-exchange pricing function (shared by the tournament, single-fork and evals
-  estimators): each recorded call is priced by its own model and its own recorded usage
+  `BudgetExceededError` if the estimate exceeds `budget_usd`. `priced_exchanges(tape,
+  model=, provider=)` is the one per-exchange pricing function (`exchange_costs`, its cost
+  column, is shared by the tournament, single-fork and evals estimators, and
+  `cost_profile.py` groups its rows): each recorded call is priced by its own detected
+  provider, its own model (a listed one preferred; never another vendor's default) and its
+  own recorded usage
   (`pricing.parse_usage`: Anthropic, OpenAI, Gemini and Bedrock, streamed or not, cache
   reads and 5-minute/1-hour writes included; ~4 bytes per token only where nothing was
   recorded), and each tail step is billed at that figure. The estimate leans high but is
@@ -795,16 +806,23 @@ The product lives in `src/tracefork/`:
   overstate a single fork's cost.
 - `cost_profile.py` — `compute_cost_profile(tape, provider=)` aggregates a tape's exchanges
   into per-model (`ModelCost`) and per-tool (`ToolCost`) cost rows for the report's cost
-  dashboard panel, built entirely on the existing `providers.get_adapter`/`pricing.get_rates`
-  seams `blame.BudgetGovernor.estimate` already uses — no new pricing logic.
-  `_normalize_exchange` reads one provider's whole-JSON usage only, unlike
-  `blame.exchange_costs` (adapter
-  `parse_response`, filling missing model/token fields via `detect_model`/`constants.SONNET`
-  and a ~4-bytes-per-token estimate on parse failure). Per-tool cost attribution is an honest
+  dashboard panel, grouping `blame.priced_exchanges` — no pricing logic of its own, so its
+  total matches `sum(exchange_costs(tape))`. `provider=None` (default) detects each
+  exchange's provider; tool names come from that provider's adapter. Per-tool cost attribution is an honest
   over-count for multi-tool exchanges: Anthropic bills per-exchange, not per-tool-call, so an
   exchange invoking more than one tool attributes its FULL modeled cost to each tool name it
   called — no token-level sub-split is invented. `cost_profile_to_dict()` is the JSON-safe
   view `cli.py`'s `report` command and `server.py`'s `GET /api/run/{id}` both embed.
+- `interop.py` — OTel GenAI / OpenInference export, ingest (step structure only, not
+  bit-exact) and OTLP push. Export labels and parses each exchange by
+  `detect_provider` (`"unknown"` if undetected), ingest reads `gen_ai.provider.name`/
+  `llm.provider` (semconv aliases mapped; unknown names get the Anthropic wire shape);
+  `provider=`/`--provider` overrides both. Unusable input, including a non-empty one with
+  no LLM step, raises `IngestError`, which `ingest` prints as one line.
+- `plugins.py` — the opt-in `Registry` behind the five plugin seams. A class entry point is
+  instantiated unless the registry has `stores_classes` (oracles); a broken allowlisted
+  one raises `PluginLoadError`. `cli.py`'s root callback loads the `TRACEFORK_ALLOW_PLUGINS`
+  names in all five groups (nothing when unset) and exits 1 on a missing or broken name.
 - `report.py` / `server.py` / `web/report.html` — the single-file, dependency-free
   four-panel UI; `report.py` injects tape JSON (HTML-escaped against `</script>`
   breakout), `server.py` is FastAPI same-origin (no CORS, binds 127.0.0.1).
@@ -978,18 +996,42 @@ The product lives in `src/tracefork/`:
 - `adapters/` — opt-in framework adapters (`bind()` routes a framework's LLM client
   through the *existing* `TraceforkTransport`/`NondetSource`; `on_step()` maps a
   framework callback/event to a neutral `Step`/`StepDAG` overlay — observer-only,
-  never a second capture path). `base.py` owns the protocol/registry;
+  never a second capture path). `base.py` owns the protocol/registry, the shared SDK-client
+  injection (`sdk_transports`/`inject_sdk_clients`: sync vs async is read from the client's own
+  HTTP client; in record mode a missing side raises only if used) and `_bind_nondet`: with
+  `patch_uuid=True` record logs `uuid4` draws (only on an empty or already-marked tape, never
+  twice inside a `Recorder`) and replay serves them, so `teardown()` follows either mode.
+  A replay `bind` that replaced no client raises (`BindError` via `require_injection`; a bare
+  `object()`/`None` target is exempt outside `adk.py`/`crewai.py`), and `owns_attr` skips names
+  a wrapper only forwards through `__getattr__`. `build_http_clients` records through the
+  transport underneath an earlier adapter bind, so re-binding never nests tapes. `_upstream.py`
+  lets `adk.py`/`crewai.py` record through one shared transport pair while each bound client
+  keeps its own proxy/TLS/transport settings. `openai_agents.py` refuses the websocket Responses
+  transport. Its `uuid_packages =
+  ("agents",)` covers the SDK's random `prompt_cache_key`, and `bind_default_client` needs
+  `adapter=` for it. `pydantic_ai.py` writes `Provider._client` (`client` is read-only) and
+  shadows `_set_http_client` so re-entering the agent cannot swap the injected client out;
   `langchain.py` (`ChatOpenAI`/`ChatAnthropic` + a tape-backed LangGraph
   checkpointer), `openai_agents.py` (defensive client-attribute injection +
   `agents.set_default_openai_client()` + a `TracingProcessor`),
-  `crewai.py` (LiteLLM's `client_session`/`aclient_session` — CrewAI's actual httpx
-  chokepoint — + a `crewai_event_bus` listener), `autogen.py` (defensive
+  `crewai.py` (LiteLLM's `client_session`/`aclient_session`, flushing LiteLLM's cached
+  clients at bind; only LiteLLM's OpenAI/Azure paths read them, and CrewAI's native providers
+  bypass LiteLLM unless the `LLM` has `is_litellm=True`; because the bind is global, replay
+  raises for a non-litellm target and, until `teardown`, refuses model-API paths leaving through
+  real httpx/httpx2/aiohttp/requests/botocore transports — path-based, not a sandbox — + a
+  `crewai_event_bus` listener), `autogen.py` (defensive
   client-attribute injection + an `InterventionHandler` message-level seam), and
   `adk.py` (Google ADK: candidate-path injection into the `google-genai`
   `BaseApiClient`'s private `_httpx_client`/`_async_httpx_client` — reached
   through the target itself, a `genai.Client`, an ADK `Gemini` model wrapper, or
-  an `LlmAgent` — + a `BasePlugin` registered once on the `Runner` for
-  agent/model/tool before/after boundaries) are the concrete adapters, each its
+  an `LlmAgent`/`Runner`/`App`/`Workflow` with everything it holds (sub-agents, agent tools,
+  graph nodes), string models
+  pinned to their resolved instance; it also sets google-genai's custom-transport option and
+  raises at bind if the SDK would still send around httpx (aiohttp, google-auth), since
+  replay must never reach the live API, and likewise raises in replay when a model cannot be
+  bound; a chat-completions `ApigeeLlm`'s own client is swapped too, and Vertex token refresh is
+  stubbed in replay; Live/websocket calls are not covered — + a
+  `BasePlugin` registered once on the `Runner` for agent/model/tool before/after boundaries) are the concrete adapters, each its
   own optional extra with every framework import guarded, so `import tracefork`
   and the whole offline suite work with none of them installed. Where a
   framework's exact internal attribute names/event shapes aren't a documented

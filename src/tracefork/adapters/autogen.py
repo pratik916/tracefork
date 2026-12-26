@@ -54,7 +54,10 @@ from .base import (
     Step,
     StepDAG,
     build_http_clients,
+    inject_sdk_clients,
     register_framework_adapter,
+    require_injection,
+    sdk_transports,
 )
 
 AUTOGEN_IMPORT_HINT = (
@@ -86,14 +89,6 @@ def require_autogen() -> None:
         import autogen_core  # noqa: F401
     except ImportError as exc:
         raise ImportError(AUTOGEN_IMPORT_HINT) from exc
-
-
-def _set_attr(obj: Any, name: str, value: Any) -> None:
-    """Assign ``obj.name = value``, falling back through pydantic's guardrails."""
-    try:
-        setattr(obj, name, value)
-    except Exception:  # pragma: no cover - pydantic-version dependent
-        object.__setattr__(obj, name, value)
 
 
 # ── framework-independent intervention core (fully offline-testable) ───────────
@@ -205,39 +200,6 @@ _ASYNC_CLIENT_ATTRS = ("_client", "client", "openai_client")
 _SYNC_CLIENT_ATTRS = ("_sync_client", "sync_client")
 
 
-def _inject(target: Any, sync_client: Any, async_client: Any) -> list[str]:
-    injected: list[str] = []
-    for name in _ASYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            _set_attr(target, name, current.copy(http_client=async_client))
-            injected.append(name)
-            break
-    for name in _SYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            _set_attr(target, name, current.copy(http_client=sync_client))
-            injected.append(name)
-            break
-    return injected
-
-
-def _underlying_transports(target: Any) -> tuple[Any, Any]:  # pragma: no cover - needs real SDK
-    """Best-effort (sync, async) inner httpx transports, for record mode only."""
-    inner = async_inner = None
-    for name in _SYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            inner = getattr(getattr(current, "_client", None), "_transport", None)
-            break
-    for name in _ASYNC_CLIENT_ATTRS:
-        current = getattr(target, name, None)
-        if current is not None and hasattr(current, "copy"):
-            async_inner = getattr(getattr(current, "_client", None), "_transport", None)
-            break
-    return inner, async_inner
-
-
 class AutoGenAdapter(BaseFrameworkAdapter):
     """Bind an AutoGen model client to tracefork's transport + annotate its run."""
 
@@ -257,15 +219,15 @@ class AutoGenAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (a model client holding an ``openai`` client) through tracefork.
 
-        ``replay`` mode needs no inner transport and no live client; ``record``
-        mode reuses the target's current underlying httpx transport as the inner
-        so live calls still reach the network (that path needs the real SDK and
-        is not offline-testable). On replay, a ``ReplayNondet``-backed uuid patch
-        (``patch_uuid=True``) makes framework-generated ids match the tape.
+        ``replay`` mode needs no inner transport and no live client; ``record`` mode
+        reuses the target's current underlying httpx transport as the inner so live
+        calls still reach the network. With ``patch_uuid=True``, record logs ``uuid4``
+        draws to the tape and replay serves them back, so call ``teardown`` after
+        either.
         """
         inner = inner_async = None
         if mode == "record":  # pragma: no cover - needs real SDK
-            inner, inner_async = _underlying_transports(target)
+            inner, inner_async = sdk_transports(target, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS)
 
         # Always the openai SDK (autogen-ext's OpenAIChatCompletionClient) --
         # still real-httpx-based, unlike anthropic>=1 (see build_http_clients's
@@ -279,14 +241,12 @@ class AutoGenAdapter(BaseFrameworkAdapter):
             redactor=redactor,
             client_lib="httpx",
         )
-        injected = _inject(target, sync_client, async_client)
+        injected = inject_sdk_clients(
+            target, sync_client, async_client, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS
+        )
+        require_injection(injected, mode, target)
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
             ""

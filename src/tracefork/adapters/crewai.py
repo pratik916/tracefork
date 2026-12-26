@@ -13,40 +13,53 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   module itself (or a duck-typed stand-in exposing ``completion``/
   ``acompletion`` — used only to confirm the target looks like litellm before
   mutating it — plus assignable ``client_session``/``aclient_session``
-  attributes); ``bind`` never imports ``litellm`` itself.
+  attributes); ``bind`` never imports ``litellm`` itself. It also flushes
+  litellm's client cache, so a client built before ``bind`` is not reused.
+
+  **Limits.** Only calls that go through litellm's OpenAI and Azure paths are
+  captured: those read ``client_session``/``aclient_session``. CrewAI 1.x sends
+  ``LLM(model="gpt-4o")`` through its own native provider class, which ``bind``
+  does not touch: construct the LLM with ``is_litellm=True``.
+
+  Because ``bind`` is global it cannot inspect the LLMs a crew will use. So from
+  a replay ``bind`` until ``teardown``, a model-API request leaving through a real
+  httpx, httpx2, aiohttp, requests or botocore transport (native providers, other
+  litellm providers) raises ``RuntimeError`` before anything is sent. Such a
+  request is recognised by its URL path (``_MODEL_API_PATH``). It is NOT blocked:
+  on other paths, over websockets or gRPC, from a subprocess, or after
+  ``teardown``. Record mode does not warn about uncaptured providers. For a hard
+  guarantee run the replay under ``BoundaryGuard(confinement=...)``.
 * **``on_step`` / ``make_event_listener``** turn ``crewai_event_bus`` events
   (crew/agent/task/tool/LLM-call boundaries) into neutral ``Step``s. The event
   bus is OBSERVER-ONLY here — it feeds the step-DAG, never a second capture
   path (the design invariant in ``adapters/base.py``).
 
-Honesty note: CrewAI's event payloads (``TaskStartedEvent``,
-``AgentExecutionStartedEvent``, ...) do not carry an explicit
-run_id/parent_run_id pair the way LangChain's callbacks do, so
-``make_event_listener``'s real-event id/parent extraction is best-effort (falls
-back to the ``.id`` of the event's ``task``/``agent`` sub-object when present
-(else python ``id()`` of the event), and leaves steps unparented — a flat structure, not a
-verified tree). The framework-neutral core (``TraceforkCrewEventCore``) and its
-``on_step`` dict dispatch are fully offline-tested against explicit
-``id``/``parent_id`` events — the DAG-building logic itself is proven; only the
-real-event-to-dict mapping inside the guarded factory is unverified without the
-real package installed (import-guarded, ``pytest.importorskip`` in the test
-suite). Honesty over coverage: this is a synthetic-interface validation of the
-binding logic, not a live-framework integration test.
+Honesty note: CrewAI's event payloads carry no run_id/parent_run_id pair the way
+LangChain's callbacks do, so the real listener leaves steps unparented (a flat
+structure, not a verified tree) and does not handle error events. Start and end
+events are paired by ``_EventPairer``; ``TraceforkCrewEventCore`` and its
+``on_step`` dict dispatch take explicit ``id``/``parent_id`` events instead.
 
-``crewai`` is OPTIONAL (the ``crewai`` extra, which pulls in ``litellm``
-transitively). Nothing here imports it at module load: the availability guard
-and ``make_event_listener`` are the only places a real import happens, so
-``import tracefork`` and the whole offline test suite run with it NOT
-installed.
+``crewai`` is OPTIONAL, and on its own does not install ``litellm``; tracefork's
+``crewai`` extra asks for ``crewai[litellm]``. Nothing here imports it at module
+load: the availability guard and ``make_event_listener`` are the only places a
+real import happens, so ``import tracefork`` and the whole offline test suite run
+with it NOT installed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import importlib
+import re
+import sys
+import threading
+from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..nondet import NondetSource
 from ..tape import Tape
+from ._upstream import UpstreamRouter, original_client, routed_client
 from .base import (
     BaseFrameworkAdapter,
     BindResult,
@@ -184,14 +197,81 @@ class _EventCore(TraceforkCrewEventCore):
         )
 
 
+# ── pairing real start and end events (framework-free) ─────────────────────────
+
+
+def _object_key(kind: str, event: Any) -> str | None:
+    """``agent:<id>`` / ``task:<id>`` from the event's sub-object, when it has one.
+
+    The kind prefix keeps apart an agent step and the task step it runs under:
+    agent events carry both objects.
+    """
+    ident = getattr(getattr(event, kind, None), "id", None)
+    return f"{kind}:{ident}" if ident is not None else None
+
+
+def _call_key(kind: str, event: Any) -> str | None:
+    call_id = getattr(event, "call_id", None)
+    return f"llm:{call_id}" if kind == "llm" and call_id else None
+
+
+class _EventPairer:
+    """Match each end event to the step its start event opened.
+
+    An LLM call pairs on ``call_id``; everything else on the end event's
+    ``started_event_id``, which the bus sets to the start event's ``event_id``.
+    Events without those (older releases, or an empty scope stack) pair on the
+    agent/task object id; a tool event without them stays unpaired. The bus runs
+    sync handlers in a thread pool, so an end can be handled before its start:
+    its output is held until the start arrives.
+    """
+
+    def __init__(self, core: TraceforkCrewEventCore) -> None:
+        self.core = core
+        self._lock = threading.Lock()
+        self._step_ids: dict[str, str] = {}
+        self._pending: dict[str, tuple[str, Any]] = {}
+
+    def start(self, kind: str, event: Any, **fields: Any) -> None:
+        primary = _call_key(kind, event) or getattr(event, "event_id", None)
+        keys = [str(k) for k in (primary, _object_key(kind, event)) if k]
+        step_id = keys[0] if keys else str(id(event))
+        with self._lock:
+            step = self.core.start(kind, step_id, **fields)
+            for key in keys:
+                self._step_ids[key] = step_id
+                pending = self._pending.pop(key, None)
+                if pending is not None and pending[0] == kind:
+                    step.outputs = pending[1]
+
+    def end(self, kind: str, event: Any, outputs: Any) -> None:
+        # One key only: falling back after a primary miss would close an earlier
+        # run of the same agent or task while this run's start is still queued.
+        key = (
+            _call_key(kind, event)
+            or getattr(event, "started_event_id", None)
+            or _object_key(kind, event)
+        )
+        if not key:
+            return
+        with self._lock:
+            step_id = self._step_ids.get(str(key))
+            if step_id is None:
+                self._pending[str(key)] = (kind, outputs)
+                return
+            step = self.core.dag.by_id(step_id)
+            # A mismatched bus scope can hand back another step's event id.
+            if step is not None and step.kind == kind:
+                step.outputs = outputs
+
+
 def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
     """Build a real ``BaseEventListener`` that forwards ``crewai_event_bus`` events.
 
     Guarded: raises ``ImportError`` (install hint) if ``crewai`` is missing. The
     returned listener carries ``.core``/``.dag`` for inspection. Registers a
     representative set of crew/agent/task/tool/LLM-call boundary events
-    (``crewai.events``); id/parent extraction is best-effort — see the module
-    docstring.
+    (``crewai.events``). Steps are left unparented — see the module docstring.
     """
     require_crewai()
     from crewai.events import (
@@ -210,13 +290,7 @@ def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
 
     the_core = core if core is not None else TraceforkCrewEventCore()
 
-    def _id(event: Any) -> str:
-        for attr in ("task", "agent"):
-            obj = getattr(event, attr, None)
-            ident = getattr(obj, "id", None)
-            if ident is not None:
-                return f"{attr}:{ident}"
-        return str(id(event))
+    pairer = _EventPairer(the_core)
 
     class TraceforkEventListener(BaseEventListener):  # pragma: no cover - needs crewai
         """Thin CrewAI adapter: every handler forwards to the neutral core."""
@@ -229,57 +303,206 @@ def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
         def setup_listeners(self, event_bus: Any) -> None:
             @event_bus.on(CrewKickoffStartedEvent)
             def _crew_started(source: Any, event: Any) -> None:
-                self.core.start("crew", _id(event), name=str(getattr(event, "crew_name", "") or ""))
+                name = str(getattr(event, "crew_name", "") or "")
+                pairer.start("crew", event, name=name)
 
             @event_bus.on(CrewKickoffCompletedEvent)
             def _crew_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("crew", event, getattr(event, "output", None))
 
             @event_bus.on(AgentExecutionStartedEvent)
             def _agent_started(source: Any, event: Any) -> None:
                 agent = getattr(event, "agent", None)
-                self.core.start("agent", _id(event), name=str(getattr(agent, "role", "") or ""))
+                pairer.start("agent", event, name=str(getattr(agent, "role", "") or ""))
 
             @event_bus.on(AgentExecutionCompletedEvent)
             def _agent_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("agent", event, getattr(event, "output", None))
 
             @event_bus.on(TaskStartedEvent)
             def _task_started(source: Any, event: Any) -> None:
                 task = getattr(event, "task", None)
                 description = str(getattr(task, "description", "") or "")
-                self.core.start("task", _id(event), name=description)
+                pairer.start("task", event, name=description)
 
             @event_bus.on(TaskCompletedEvent)
             def _task_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("task", event, getattr(event, "output", None))
 
             @event_bus.on(ToolUsageStartedEvent)
             def _tool_started(source: Any, event: Any) -> None:
-                self.core.start("tool", _id(event), name=str(getattr(event, "tool_name", "") or ""))
+                pairer.start("tool", event, name=str(getattr(event, "tool_name", "") or ""))
 
             @event_bus.on(ToolUsageFinishedEvent)
             def _tool_finished(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "output", None))
+                pairer.end("tool", event, getattr(event, "output", None))
 
             @event_bus.on(LLMCallStartedEvent)
             def _llm_started(source: Any, event: Any) -> None:
-                self.core.start("llm", _id(event), model=getattr(event, "model", None))
+                pairer.start("llm", event, model=getattr(event, "model", None))
 
             @event_bus.on(LLMCallCompletedEvent)
             def _llm_completed(source: Any, event: Any) -> None:
-                self.core.end(_id(event), getattr(event, "response", None))
+                pairer.end("llm", event, getattr(event, "response", None))
 
     return TraceforkEventListener()
 
 
+# ── replay: refuse model calls that bypass the bound sessions ──────────────────
+
+# Chat/completion/embedding endpoints of the providers crewai and litellm speak to.
+_MODEL_API_PATH = re.compile(
+    r"(/chat/completions|/completions|/responses|/embeddings|/v\d+(beta)?/messages"
+    r"|:(g|streamG)enerateContent|:(r|streamR)awPredict|/converse(-stream)?"
+    r"|/invoke(-with-response-stream)?|/api/(chat|generate)|/v\d+/chat"
+    r"|/text/(chat|generation)(_stream)?|:(p|serverStreamingP)redict"
+    r"|/invocations(-response-stream)?)$"
+)
+
+
+def _refuse_model_call(method: Any, url: Any) -> None:
+    parts = urlsplit(str(url))
+    if str(method).upper() == "POST" and _MODEL_API_PATH.search(parts.path):
+        raise RuntimeError(
+            f"tracefork replay: a model call to {parts.hostname}{parts.path} went around "
+            "litellm's client_session and was refused. Only litellm's OpenAI and Azure "
+            "paths replay; construct the LLM with is_litellm=True."
+        )
+
+
+def _from_request(request: Any, *_: Any, **__: Any) -> tuple[Any, Any]:
+    return request.method, request.url
+
+
+# (module, class, method, is_async, how to read (method, url) off the arguments)
+_REAL_TRANSPORTS: tuple[tuple[str, str, str, bool, Callable[..., tuple[Any, Any]]], ...] = (
+    ("httpx", "HTTPTransport", "handle_request", False, _from_request),
+    (
+        "httpx",
+        "AsyncHTTPTransport",
+        "handle_async_request",
+        True,
+        _from_request,
+    ),
+    ("httpx2", "HTTPTransport", "handle_request", False, _from_request),
+    (
+        "httpx2",
+        "AsyncHTTPTransport",
+        "handle_async_request",
+        True,
+        _from_request,
+    ),
+    ("aiohttp", "ClientSession", "_request", True, lambda method, url, *_, **__: (method, url)),
+    ("requests.adapters", "HTTPAdapter", "send", False, _from_request),
+    (
+        "botocore.httpsession",
+        "URLLib3Session",
+        "send",
+        False,
+        _from_request,
+    ),
+)
+
+
+def _guarded(original: Any, is_async: bool, read: Callable[..., tuple[Any, Any]]) -> Any:
+    if is_async:
+
+        async def send_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if send_async.live:  # type: ignore[attr-defined]
+                _refuse_model_call(*read(*args, **kwargs))
+            return await original(self, *args, **kwargs)
+
+        send_async.live = True  # type: ignore[attr-defined]
+        return send_async
+
+    def send(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if send.live:  # type: ignore[attr-defined]
+            _refuse_model_call(*read(*args, **kwargs))
+        return original(self, *args, **kwargs)
+
+    send.live = True  # type: ignore[attr-defined]
+    return send
+
+
+def _guard_real_transports() -> list[tuple[Any, str, Any, Any]]:
+    """Patch every installed real transport; returns what ``_unguard`` undoes."""
+    patched: list[tuple[Any, str, Any, Any]] = []
+    for module_name, class_name, method, is_async, read in _REAL_TRANSPORTS:
+        try:
+            cls = getattr(importlib.import_module(module_name), class_name)
+        except (ImportError, AttributeError):
+            continue
+        original = cls.__dict__[method]
+        wrapper = _guarded(original, is_async, read)
+        setattr(cls, method, wrapper)
+        patched.append((cls, method, original, wrapper))
+    return patched
+
+
+def _unguard(patched: list[tuple[Any, str, Any, Any]]) -> None:
+    for cls, method, original, wrapper in reversed(patched):
+        # A wrapper another guard has since wrapped stays in place, switched off.
+        wrapper.live = False
+        if cls.__dict__.get(method) is wrapper:
+            setattr(cls, method, original)
+
+
+def _litellm_default_client(target: Any, client_cls: Any, is_async: bool) -> Any:
+    """The client litellm would build when the session is unset."""
+    utils = sys.modules.get("litellm.llms.openai.common_utils")
+    litellm: Any = sys.modules.get("litellm")
+    if utils is not None and target is litellm:
+        factory = utils.BaseOpenAILLM
+        build = factory._get_async_http_client if is_async else factory._get_sync_http_client
+        # The factories return the current session when one is set, which after an
+        # earlier bind is a tracefork client still recording to that bind's tape.
+        sessions = target.client_session, target.aclient_session
+        target.client_session = target.aclient_session = None
+        try:
+            return build()
+        finally:
+            target.client_session, target.aclient_session = sessions
+    return client_cls(follow_redirects=True)
+
+
 # ── the adapter ────────────────────────────────────────────────────────────────
+
+
+def _flush_client_cache(target: Any) -> None:
+    """litellm caches its provider clients under a key that ignores
+    ``client_session``: one built earlier would keep being used."""
+    cache = getattr(target, "in_memory_llm_clients_cache", None)
+    if cache is not None:
+        cache.flush_cache()
 
 
 class CrewAIAdapter(BaseFrameworkAdapter):
     """Bind CrewAI's LiteLLM httpx chokepoint to tracefork + annotate its run."""
 
     name = "crewai"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._guard: list[tuple[Any, str, Any, Any]] = []
+        self._recording: tuple[Any, dict[str, tuple[Any, Any]]] | None = None
+
+    def _end_recording(self) -> None:
+        """Give litellm its own sessions back: it is global, so calls made after
+        a recording ends would otherwise keep landing on the finished tape."""
+        if self._recording is None:
+            return
+        target, sessions = self._recording
+        self._recording = None
+        for name, (ours, original) in sessions.items():
+            if getattr(target, name, None) is ours:
+                setattr(target, name, original)
+        _flush_client_cache(target)
+
+    def teardown(self) -> None:
+        self._end_recording()
+        _unguard(self._guard)
+        self._guard = []
+        super().teardown()
 
     def bind(
         self,
@@ -295,17 +518,24 @@ class CrewAIAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (the ``litellm`` module, or a duck-typed stand-in) through tracefork.
 
-        ``replay`` mode needs no inner transport; ``record`` mode reuses
-        ``target``'s current ``client_session``/``aclient_session`` (if any) as
-        the inner so live calls still reach the network — that path needs a
-        real litellm install + live key and is not offline-testable.
+        ``replay`` mode needs no inner transport, raises ``RuntimeError`` for any
+        other target (a ``Crew``, ``Agent`` or ``LLM``), and refuses model calls
+        that bypass the sessions until ``teardown`` (see the module docstring).
+        ``record`` mode sends each call out through the session ``target`` held,
+        or litellm's default client when it held none. With ``patch_uuid=True``,
+        ``uuid.uuid4`` draws are logged to the tape in record mode and served from
+        it in replay.
         """
+        self._end_recording()
         looks_like_litellm = all(hasattr(target, attr) for attr in _LITELLM_SIGNATURE_ATTRS)
+        if mode == "replay" and not looks_like_litellm:
+            raise RuntimeError(
+                f"tracefork cannot bind {type(target).__name__}: CrewAI is bound globally, "
+                "so pass the litellm module. Otherwise its calls would reach the live API "
+                "during replay."
+            )
 
-        inner = inner_async = None
-        if mode == "record":  # pragma: no cover - needs real litellm + live key
-            inner = getattr(getattr(target, "client_session", None), "_transport", None)
-            inner_async = getattr(getattr(target, "aclient_session", None), "_transport", None)
+        router = UpstreamRouter() if mode == "record" and looks_like_litellm else None
 
         # litellm.client_session/aclient_session are documented (see this
         # method's own docstring above) as real httpx.Client/AsyncClient --
@@ -315,8 +545,8 @@ class CrewAIAdapter(BaseFrameworkAdapter):
         sync_client, async_client, sync_t, async_t = build_http_clients(
             tape,
             mode,
-            inner=inner,
-            async_inner=inner_async,
+            inner=router,
+            async_inner=router,
             matcher=matcher,
             redactor=redactor,
             client_lib="httpx",
@@ -324,16 +554,39 @@ class CrewAIAdapter(BaseFrameworkAdapter):
 
         injected: list[str] = []
         if looks_like_litellm:
+            if router is not None:
+                upstream, async_upstream = (
+                    original_client(target, name, getattr(target, name, None))
+                    or _litellm_default_client(target, type(client), is_async)
+                    for name, client, is_async in (
+                        ("client_session", sync_client, False),
+                        ("aclient_session", async_client, True),
+                    )
+                )
+                sync_client = routed_client(type(sync_client), sync_t, upstream)
+                async_client = routed_client(type(async_client), async_t, async_upstream)
+            else:
+                for name in ("client_session", "aclient_session"):
+                    original_client(target, name, getattr(target, name, None))
+            _flush_client_cache(target)
+            if router is not None:
+                self._recording = (
+                    target,
+                    {
+                        name: (ours, original_client(target, name, getattr(target, name, None)))
+                        for name, ours in (
+                            ("client_session", sync_client),
+                            ("aclient_session", async_client),
+                        )
+                    },
+                )
             target.client_session = sync_client
             target.aclient_session = async_client
             injected = ["client_session", "aclient_session"]
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        _unguard(self._guard)
+        self._guard = _guard_real_transports() if mode == "replay" else []
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
             ""

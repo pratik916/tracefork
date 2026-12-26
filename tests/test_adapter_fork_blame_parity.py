@@ -28,17 +28,21 @@ Offline, $0, no framework installed — reuses ``ScriptedFakeLLM``/
 
 from __future__ import annotations
 
+import importlib
+import pkgutil
+from types import SimpleNamespace
+
 import anthropic
 import httpx2
 import pytest
 
+import tracefork.adapters
 from tests.fakes import ScriptedFakeLLM, make_text_response
-from tracefork.adapters.adk import AdkAdapter
-from tracefork.adapters.autogen import AutoGenAdapter
-from tracefork.adapters.base import BaseFrameworkAdapter
-from tracefork.adapters.crewai import CrewAIAdapter
-from tracefork.adapters.langchain import LangChainAdapter
-from tracefork.adapters.openai_agents import OpenAIAgentsAdapter
+from tracefork.adapters.base import (
+    BaseFrameworkAdapter,
+    get_framework_adapter,
+    registered_framework_adapters,
+)
 from tracefork.blame import BlameEngine, BlameReport, StringMatchOracle
 from tracefork.fork import Branch, BranchSpec, ForkEngine
 from tracefork.tape import Tape
@@ -50,13 +54,23 @@ RESP_FAIL = make_text_response("FAIL — no flights available")
 
 REPLAY_URL = "https://api.anthropic.com/v1/messages"
 
-ADAPTER_CLASSES: list[type[BaseFrameworkAdapter]] = [
-    LangChainAdapter,
-    OpenAIAgentsAdapter,
-    CrewAIAdapter,
-    AutoGenAdapter,
-    AdkAdapter,
-]
+# Derived from the registry so a new built-in adapter cannot be left out. Third-party
+# entry-point adapters (other modules) are excluded. Instances are not reused:
+# registry entries are shared, so each test builds its own from the class.
+ADAPTER_CLASSES: dict[str, type[BaseFrameworkAdapter]] = {
+    name: type(get_framework_adapter(name))
+    for name in registered_framework_adapters()
+    if type(get_framework_adapter(name)).__module__.startswith("tracefork.adapters.")
+}
+
+
+def _bindable(name: str) -> object:
+    """A minimal target: ADK and CrewAI refuse to replay one they cannot bind."""
+    if name == "adk":
+        return SimpleNamespace(_httpx_client=None, _async_httpx_client=None)
+    if name == "crewai":
+        return SimpleNamespace(completion=None, acompletion=None)
+    return object()
 
 
 def _agent(client: anthropic.Anthropic) -> str:
@@ -120,10 +134,28 @@ def _run_fork_and_blame(tape: Tape) -> tuple[Branch, BlameReport]:
     return branch, report
 
 
+def test_parity_matrix_covers_every_adapter_in_the_package() -> None:
+    """A module that was written but never imported or registered would be
+    invisible to the registry, so walk the package itself and compare."""
+    defined: set[type[BaseFrameworkAdapter]] = set()
+    for info in pkgutil.iter_modules(tracefork.adapters.__path__):
+        if info.name == "base":
+            continue
+        module = importlib.import_module(f"tracefork.adapters.{info.name}")
+        defined.update(
+            obj
+            for obj in vars(module).values()
+            if isinstance(obj, type)
+            and issubclass(obj, BaseFrameworkAdapter)
+            and obj.__module__ == module.__name__
+        )
+    assert defined == set(ADAPTER_CLASSES.values())
+
+
 @pytest.mark.parametrize(
     "adapter_cls",
-    ADAPTER_CLASSES,
-    ids=[cls.__name__ for cls in ADAPTER_CLASSES],
+    ADAPTER_CLASSES.values(),
+    ids=ADAPTER_CLASSES.keys(),
 )
 def test_adapter_replay_pass_through_and_fork_blame_parity(
     adapter_cls: type[BaseFrameworkAdapter],
@@ -141,7 +173,7 @@ def test_adapter_replay_pass_through_and_fork_blame_parity(
     # a bare TraceforkTransport replay of the SAME tape, for every exchange.
     bare_client = httpx2.Client(transport=TraceforkTransport("replay", tape))
     adapter = adapter_cls()
-    bind_result = adapter.bind(object(), tape, mode="replay", patch_uuid=False)
+    bind_result = adapter.bind(_bindable(adapter.name), tape, mode="replay", patch_uuid=False)
     try:
         assert bind_result.http_client is not None
         for request_body, response_body in tape.exchanges:

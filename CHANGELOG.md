@@ -44,6 +44,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Framework adapters no longer let a replay reach a live provider unnoticed. A replay `bind`
+  that cannot take over the target's client raises `BindError` or `RuntimeError` instead of
+  leaving a note. That covers wrapped models, LangChain models built with their own client, the
+  Agents SDK websocket transport, ADK models that would use aiohttp, and Apigee models.
+- ADK: `bind` covers sub-agents, agent tools, `Runner`, `App` and `Workflow`; each client records
+  through its own proxy and TLS settings; replay never refreshes Vertex credentials.
+- CrewAI: replay refuses recognised model calls that bypass litellm's OpenAI and Azure sessions;
+  recording works with default sessions, gives litellm its own sessions back at `teardown`, and
+  steps now carry LLM and tool outputs. The `crewai` and `autogen` extras install the clients
+  their adapters need.
+- Pydantic AI: `bind` works on real models, providers and agents.
+- Adapter recordings replay with default arguments: record mode logs `uuid4` draws (call
+  `teardown()` after recording too), and works with only a sync or only an async client.
+- `export` and `ingest` detect each exchange's provider and accept `--provider`. Ingesting a
+  non-empty input with no LLM step is now an error, and bad input is reported in one line.
+- The cost profile prices each exchange by its own provider, model and recorded usage.
+- The CLI loads the plugins named in `TRACEFORK_ALLOW_PLUGINS`; a missing or broken one stops the
+  command. Oracle plugin classes are registered without being instantiated.
 - `fork`, `coalition-fork`, `session fork` and click-to-fork now use your `ANTHROPIC_API_KEY` or
   `ANTHROPIC_AUTH_TOKEN` for the live tail instead of a placeholder, so **forking before the last
   step now bills your account**. A new `--budget` option checks the estimate first (it is not a

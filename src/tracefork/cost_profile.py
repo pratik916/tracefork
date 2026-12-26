@@ -1,20 +1,14 @@
 """Per-run cost/profile aggregation for the report's cost-profile panel
 (tracefork-bge.52).
 
-Built on the existing `providers.get_adapter`/`pricing.get_rates` seams
-`blame.BudgetGovernor.estimate` already uses, plus `pricing.get_cache_rates`/
-`pricing.parse_cache_tokens` (tracefork-sis.66) for prompt-cache token
-accounting. Walks `tape.exchanges` (the same `(req_bytes, resp_bytes)` pairs
-`report._tape_to_data`/`blame.exchange_costs`/`blame._detect_model` already
-iterate), normalizes each response via the adapter (falling back to
-`detect_model`/`constants.SONNET` and a len(bytes)//4 token estimate on parse
-failure — unlike `blame.exchange_costs`, it reads one provider's whole-JSON
-usage only), and groups the
-priced exchanges into per-model (`ModelCost`) and per-tool (`ToolCost`) rows.
+Each exchange is priced by `blame.priced_exchanges` -- the same per-exchange
+provider, model and recorded-usage resolution the blame budget uses, so a
+profile's total matches `sum(blame.exchange_costs(tape))`. This module only
+groups those priced exchanges into per-model (`ModelCost`) and per-tool
+(`ToolCost`) rows; tool names come from the serving provider's adapter (a
+response it cannot parse, such as a stream, contributes no tools).
 `ModelCost.total_cost_usd` (and `ToolCost.total_cost_usd`) fold in each
-exchange's cache-read/cache-creation cost at the cached rate — a tape with no
-cache activity contributes 0 there, so this is byte-identical to before this
-item for every pre-caching tape.
+exchange's cache-read/cache-creation cost at the cached rate.
 
 Per-tool cost attribution is an honest over-count for multi-tool exchanges:
 Anthropic bills per-exchange, not per-tool-call, so an exchange invoking more
@@ -27,10 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from . import pricing
-from .constants import SONNET
-from .providers import get_adapter
-from .providers.base import NormalizedResponse, ProviderAdapter
+from .blame import priced_exchanges
+from .providers import default_adapter, get_adapter
 from .tape import Tape
 
 __all__ = ["ModelCost", "ToolCost", "CostProfile", "compute_cost_profile", "cost_profile_to_dict"]
@@ -48,8 +40,8 @@ class ModelCost:
     # every pre-existing construction call site (none outside this module —
     # see compute_cost_profile) and every existing test asserting the
     # original five fields stays byte-identical; a tape with no cache
-    # activity at all (parse_cache_tokens returns (0, 0) for every exchange)
-    # leaves total_cost_usd EXACTLY as it was before this fix.
+    # activity at all
+    # leaves total_cost_usd unaffected.
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
     cache_cost_usd: float = 0.0
@@ -69,60 +61,34 @@ class CostProfile:
     total_cost_usd: float = 0.0
 
 
-def _normalize_exchange(adapter: ProviderAdapter, req: bytes, resp: bytes) -> NormalizedResponse:
-    """Best-effort `NormalizedResponse` for one exchange: try the adapter's
-    `parse_response`, filling any missing model/token fields via
-    `detect_model`/`constants.SONNET` and a ~4-bytes-per-token estimate; a
-    hard parse failure (e.g. a streaming/opaque marker) falls all the way
-    back to the same estimate from raw bytes.
-    """
+def _tool_names(provider: str | None, resp: bytes) -> set[str]:
     try:
-        norm = adapter.parse_response(resp)
-        if norm.input_tokens is not None and norm.output_tokens is not None and norm.model:
-            return norm
-        in_tok = norm.input_tokens if norm.input_tokens is not None else max(1, len(req) // 4)
-        out_tok = norm.output_tokens if norm.output_tokens is not None else max(1, len(resp) // 4)
-        return NormalizedResponse(
-            model=norm.model or adapter.detect_model(req) or SONNET,
-            content=norm.content,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            finish_reason=norm.finish_reason,
-            message_id=norm.message_id,
-        )
+        adapter = get_adapter(provider) if provider else default_adapter()
+        content = adapter.parse_response(resp).content
+        return {p.tool_name for p in content if p.type == "tool_use" and p.tool_name}
     except Exception:
-        return NormalizedResponse(
-            model=adapter.detect_model(req) or SONNET,
-            content=(),
-            input_tokens=max(1, len(req) // 4),
-            output_tokens=max(1, len(resp) // 4),
-        )
+        return set()
 
 
-def compute_cost_profile(tape: Tape, *, provider: str = "anthropic") -> CostProfile:
-    """Aggregate `tape`'s exchanges into a per-model/per-tool cost profile."""
+def compute_cost_profile(tape: Tape, *, provider: str | None = None) -> CostProfile:
+    """Aggregate `tape`'s exchanges into a per-model/per-tool cost profile.
+
+    `provider` overrides per-exchange detection; an unregistered name raises
+    `KeyError`.
+    """
     if not tape.exchanges:
         return CostProfile()
 
-    adapter = get_adapter(provider)
     model_totals: dict[str, dict[str, float]] = {}
     tool_totals: dict[str, dict[str, float]] = {}
     total_cost = 0.0
 
-    for req, resp in tape.exchanges:
-        norm = _normalize_exchange(adapter, req, resp)
-        model = norm.model or SONNET
-        in_rate, out_rate = pricing.get_rates(model, provider)
-        cache_read_rate, cache_write_rate = pricing.get_cache_rates(model, provider)
-        in_tok = norm.input_tokens or 0
-        out_tok = norm.output_tokens or 0
-        cache_read_tok, cache_creation_tok = pricing.parse_cache_tokens(resp)
-        cache_cost = cache_read_tok * cache_read_rate + cache_creation_tok * cache_write_rate
-        cost = in_tok * in_rate + out_tok * out_rate + cache_cost
-        total_cost += cost
+    priced = priced_exchanges(tape, provider=provider)
+    for p, (_req, resp) in zip(priced, tape.exchanges, strict=True):
+        total_cost += p.cost_usd
 
         mt = model_totals.setdefault(
-            model,
+            p.model,
             {
                 "n": 0.0,
                 "in": 0.0,
@@ -134,18 +100,17 @@ def compute_cost_profile(tape: Tape, *, provider: str = "anthropic") -> CostProf
             },
         )
         mt["n"] += 1
-        mt["in"] += in_tok
-        mt["out"] += out_tok
-        mt["cost"] += cost
-        mt["cache_read"] += cache_read_tok
-        mt["cache_creation"] += cache_creation_tok
-        mt["cache_cost"] += cache_cost
+        mt["in"] += p.input_tokens
+        mt["out"] += p.output_tokens
+        mt["cost"] += p.cost_usd
+        mt["cache_read"] += p.cache_read_tokens
+        mt["cache_creation"] += p.cache_write_tokens
+        mt["cache_cost"] += p.cache_cost_usd
 
-        tool_names = {p.tool_name for p in norm.content if p.type == "tool_use" and p.tool_name}
-        for name in tool_names:
+        for name in _tool_names(p.provider, resp):
             tt = tool_totals.setdefault(name, {"n": 0.0, "cost": 0.0})
             tt["n"] += 1
-            tt["cost"] += cost
+            tt["cost"] += p.cost_usd
 
     by_model = tuple(
         ModelCost(

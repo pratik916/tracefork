@@ -129,12 +129,12 @@ frameworks = [
 # crewai or litellm (duck-typed against whatever module-like object it's
 # handed), so `import tracefork` and the whole offline test suite work with
 # neither installed. litellm — the actual httpx chokepoint `bind()` targets —
-# is crewai's own transitive dependency, so it is not pinned separately here.
+# is not a crewai dependency by itself: it comes from crewai's `litellm` extra.
 # CAP: the adapter hooks LiteLLM's private `client_session`/`aclient_session`
 # internals — the cap is a hint, not a guard; CI-against-latest is the real
 # guard. TODO(caps): test newest major each release and widen.
 crewai = [
-    "crewai>=1.0,<2",
+    "crewai[litellm]>=1.0,<2",
 ]
 # Optional: autogen-core (the InterventionHandler message-level seam) +
 # autogen-ext (the OpenAIChatCompletionClient model wrapper `bind()` targets),
@@ -145,7 +145,7 @@ crewai = [
 # is the real guard. TODO(caps): test newest major each release and widen.
 autogen = [
     "autogen-core>=0.7,<1",
-    "autogen-ext>=0.7,<1",
+    "autogen-ext[openai]>=0.7,<1",
 ]
 # Optional: google-adk (the Google Agent Development Kit), only needed to bind a
 # *live* ADK LlmAgent/Runner's underlying google-genai client to tracefork's
