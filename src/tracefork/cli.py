@@ -3446,8 +3446,10 @@ def eval_propose(
         "URL query values and matched headers), response status and content type, request "
         "URLs without query, fragment or userinfo, the matcher name and boundary label, and "
         "in dataset.json the run id, blame numbers, oracle, expected behavior and input. "
-        "Nondeterminism draws and tool-exchange frames are not copied. Nothing is "
-        "redacted: check these files for secrets before committing"
+        "With a start step above 0, the clock, id and random draws are copied too, unless "
+        "the tape has an environment or file draw: those are never copied, and neither are "
+        "tool-exchange frames. Nothing is redacted: check these files for secrets before "
+        "committing"
     )
 
 

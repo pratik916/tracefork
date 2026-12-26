@@ -594,6 +594,10 @@ class BranchNondet:
     with the prefix draws (a step-0 branch), which are skipped. A redacted
     draw is reused as its placeholder, as replay serves it.
 
+    `lenient` (evals, whose agent may be a changed version) serves a fresh value
+    where a recorded prefix draw does not fit; the request check still decides
+    whether the prefix was rebuilt.
+
     Build it before installing any patch or guard: the real functions are
     captured here.
     """
@@ -607,7 +611,9 @@ class BranchNondet:
         redact_fn: Callable[[bytes], bytes] | None = None,
         reuse: list[tuple[str, str]] | None = None,
         reuse_has_prefix: bool = False,
+        lenient: bool = False,
     ) -> None:
+        self._lenient = lenient
         self._recorded = replay_nondet(recorded, provenance)
         self.sdk_ids_excluded = self._recorded.sdk_ids_excluded
         self._fresh = RecordingNondet(redact_fn=redact_fn, sdk_ids_excluded=self.sdk_ids_excluded)
@@ -623,7 +629,12 @@ class BranchNondet:
 
     def _draw[T](self, call: Callable[[NondetSource], T]) -> T:
         if not self._diverged():
-            return call(self._recorded)
+            try:
+                return call(self._recorded)
+            except DivergenceError:
+                if not self._lenient:
+                    raise
+                return call(self._fresh)
         if self._reuse is not None:
             if self._skip_reused_prefix:
                 self._skip_reused_prefix = False
