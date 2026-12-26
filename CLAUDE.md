@@ -213,6 +213,10 @@ The product lives in `src/tracefork/`:
   returns the half-open `[start, end)` range as `ExchangeView` tuples (clamps out-of-range
   bounds like list-slicing, but raises on `start > end`). No new decode logic, no
   `digest()`/`to_bytes()` interaction, no CLI wiring yet.
+- `pricing.py` — the offline rate snapshot (`get_rates`/`get_cache_rates`) and
+  `parse_usage(response_bytes) -> RecordedUsage`, which never raises, reads only the usage
+  objects (never message content) from a JSON body, JSON array, SSE stream or AWS event
+  stream, and leaves a count `None` when the response never reported it.
 - `providers/` — the `ProviderAdapter` protocol (`detect_model`/`parse_response`/build
   helpers) plus `AnthropicAdapter`/`OpenAIAdapter`/`GeminiAdapter`/`BedrockAdapter`,
   registered via `register_adapter`/`get_adapter`/`registered_providers`. `detect_model
@@ -619,8 +623,14 @@ The product lives in `src/tracefork/`:
   exclusive with `--corpus`.
 - `blame.py` — `BlameEngine.rank()` forks each step `k` times, re-runs the agent, grades
   via an `Oracle`, counts flips vs. the parent outcome; `wilson_ci()` for intervals;
-  `BudgetGovernor` estimates tail-call cost from `constants.PRICING_TABLE` before spend and
-  `rank()` raises `BudgetExceededError` if the estimate exceeds `budget_usd`.
+  `BudgetGovernor` estimates tail-call cost before spend and `rank()` raises
+  `BudgetExceededError` if the estimate exceeds `budget_usd`. `exchange_costs(tape, model=)`
+  is the one per-exchange pricing function (shared by the tournament, single-fork and evals
+  estimators): each recorded call is priced by its own model and its own recorded usage
+  (`pricing.parse_usage`: Anthropic, OpenAI, Gemini and Bedrock, streamed or not, cache
+  reads and 5-minute/1-hour writes included; ~4 bytes per token only where nothing was
+  recorded), and each tail step is billed at that figure. The estimate leans high but is
+  not a cap: a counterfactual tail can run longer or larger than the recording.
   `BudgetGovernor.confinement_risk(tape, k=, coalition_samples=, async_batches=,
   confinement=)` is pure disclosure (never a gate, unlike `estimate()`'s cost check): a
   `ConfinementRisk(projected_trials, confined, note)` naming how many trials a
@@ -742,27 +752,24 @@ The product lives in `src/tracefork/`:
   (n_branches=)` sweeps every branch position plus a negative control, mirroring
   `validate.py`'s top-1-precision-plus-negative-control shape. Zero-diff over the engines,
   offline/$0; no CLI wiring yet.
-- `tournament.py` — `TournamentEngine.run()` ranks N pre-specified `Variant`
-  candidate continuations at ONE fixed `step_index` (a different axis from
-  `blame.py`'s per-step-across-runs comparison): each variant is forked `k`
-  times via `ForkEngine.fork` (unchanged, zero-diff), graded by an `Oracle`,
-  and scored by its own success rate (no baseline to flip away from) with a
-  Wilson CI (`blame.proportion_ci`, reused). `TournamentEngine.estimate`
-  prices the run via `BudgetGovernor.estimate` (never a parallel cost model,
-  reused verbatim via probe tapes shaped for this engine's "N variants at one
-  step" cost, unlike blame's "every step once") BEFORE any trial runs, and
-  `run()` raises `blame.py`'s own `BudgetExceededError` if that estimate
-  exceeds `budget_usd`. Forking the tape's LAST exchange has an empty tail —
-  `ForkTransport` never calls its inner transport there — so the common
-  "best-of-N final answers" comparison is genuinely $0. A winner is declared
-  only when the top variant is significantly better than EVERY runner-up:
-  each runner-up's trial count is tested one-sided (`blame.binom_sf_ge`,
-  reused) against the top's observed rate as the null, and the p-values are
-  jointly corrected via Benjamini-Hochberg (`blame.benjamini_hochberg`,
-  reused) at `fdr_q` — so two variants with the same underlying success
-  probability don't produce a spurious winner. `tracefork tournament` is the
-  CLI surface (new command only; `report.py`/`server.py` untouched — a
-  tournament result is a new artifact, not yet wired into the report UI).
+- `tournament.py` — `TournamentEngine.run()` ranks N pre-specified `Variant` candidate
+  continuations at ONE fixed `step_index` (a different axis from `blame.py`'s
+  per-step-across-runs comparison): each variant is forked `k` times via `ForkEngine.fork`
+  (unchanged, zero-diff), graded by an `Oracle`, and scored by its own success rate (no
+  baseline to flip away from) with a `TournamentEngine.estimate` prices each trial as the
+  calls after `step_index`, each by its own recorded usage (`blame.exchange_costs`;
+  `cost_per_fork_usd` overrides with a flat fee) BEFORE any trial runs, and `run()` raises
+  `blame.py`'s own `BudgetExceededError` if that estimate exceeds `budget_usd`. Forking the
+  tape's LAST exchange has an empty tail — `ForkTransport` never calls its inner transport
+  there — so the common "best-of-N final answers" comparison is genuinely $0. A winner is
+  declared only when the top variant is significantly better than EVERY runner-up: each is
+  compared with the top by a one-sided Fisher exact test (`blame.fisher_worse`), doubled
+  because the top was picked after looking, and every doubled p-value must be at most `fdr_q`.
+  Ungraded trials are imputed against the winner. The test suite checks by exact enumeration
+  and simulation that identical variants get a winner with probability at most `fdr_q`; at
+  `fdr_q=0.10` `k` must be at least 3 for any winner (the CLI says so). `tracefork tournament`
+  is the CLI surface (new command only; `report.py`/`server.py` untouched — a tournament
+  result is a new artifact, not yet wired into the report UI).
 - `evals.py` — eval datasets (`dataset.json` + `tapes/`, versioned plain data, no code
   names) and their runner. `add_case` saves only a minimised tape (`_minimise_tape`:
   exchanges, status/content type, URLs without query/fragment/userinfo, matcher name,
@@ -770,7 +777,7 @@ The product lives in `src/tracefork/`:
   content-redacted tapes. Comparison tests successes out of `k`, so undefined trials count
   against their version. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
   copy of the tape prefix `[:start_step]`; oracles are a closed set (`string_match`,
-  `field_diff`); budget math goes through `BudgetGovernor.estimate`; comparison is per-case
+  `field_diff`); budget math goes through `blame.exchange_costs`; comparison is per-case
   Fisher plus a sign test in one `benjamini_hochberg` family. `propose_case` reads stored
   `causal_edges` and only ever writes drafts. `tracefork eval run|propose` is the CLI
   surface (exit 0 pass/report-only, 1 fail or error, 3 inconclusive).
@@ -783,15 +790,15 @@ The product lives in `src/tracefork/`:
   request re-execute arbitrary agent code. `parse_allowlist_env`/`parse_allowlist_entries`
   parse it and `resolve_agent_fn` resolves it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
   bare `KeyError`/`ImportError`. `estimate_single_fork_usd(tape, step)` prices ONE targeted
-  fork (k=1, only the `n - 1 - step` tail calls a real click-to-fork bills) via the existing
-  `providers.get_adapter`/`pricing.get_rates` seams — deliberately not
-  `BudgetGovernor.estimate`, which prices a full multi-step sweep and would badly overstate a
-  single fork's cost.
+  fork (k=1): the sum of `blame.exchange_costs` over the steps after `step` — deliberately
+  not `BudgetGovernor.estimate`, which prices a full multi-step sweep and would badly
+  overstate a single fork's cost.
 - `cost_profile.py` — `compute_cost_profile(tape, provider=)` aggregates a tape's exchanges
   into per-model (`ModelCost`) and per-tool (`ToolCost`) cost rows for the report's cost
   dashboard panel, built entirely on the existing `providers.get_adapter`/`pricing.get_rates`
   seams `blame.BudgetGovernor.estimate` already uses — no new pricing logic.
-  `_normalize_exchange` mirrors `blame._avg_tokens`'s exact fallback (adapter
+  `_normalize_exchange` reads one provider's whole-JSON usage only, unlike
+  `blame.exchange_costs` (adapter
   `parse_response`, filling missing model/token fields via `detect_model`/`constants.SONNET`
   and a ~4-bytes-per-token estimate on parse failure). Per-tool cost attribution is an honest
   over-count for multi-tool exchanges: Anthropic bills per-exchange, not per-tool-call, so an

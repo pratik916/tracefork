@@ -23,7 +23,7 @@ so they are never pooled). Two reports of the same dataset are compared with a
 one-sided Fisher exact test per case plus an exact sign test over cases, all in
 one Benjamini-Hochberg family.
 
-**Budget.** Priced (live) runs are estimated through ``BudgetGovernor`` before
+**Budget.** Priced (live) runs are estimated through ``blame.exchange_costs`` before
 the first trial and the actual spend is re-checked between trials. A single
 runaway trial can still overshoot the budget.
 """
@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import sqlite3
@@ -47,14 +46,20 @@ import httpx2
 
 from .blame import (
     BudgetExceededError,
-    BudgetGovernor,
     CIMethod,
     Oracle,
     StringMatchOracle,
     _outcome_text,
     benjamini_hochberg,
     binom_sf_ge,
+    exchange_costs,
     proportion_ci,
+)
+from .blame import (
+    fisher_min_p as _fisher_min_p,
+)
+from .blame import (
+    fisher_worse as _fisher_worse,
 )
 from .errors import TraceforkError
 from .field_oracle import FieldDiffOracle
@@ -523,15 +528,9 @@ def dataset_fingerprint(dataset: EvalDataset) -> str:
 
 
 def _calls_cost(tape: Tape, indices: range, *, k: int, model: str | None) -> float:
-    """Price ``k`` calls of each listed exchange via ``BudgetGovernor``. A
-    two-exchange probe bills exactly one call per trial (the same trick
-    ``TournamentEngine.estimate`` uses)."""
-    total = 0.0
-    for i in indices:
-        url = tape.request_urls[i] if i < len(tape.request_urls) else ""
-        probe = Tape(exchanges=[tape.exchanges[i]] * 2, request_urls=[url, url])
-        total += BudgetGovernor.estimate(probe, k=k, model=model).est_usd
-    return total
+    """Price ``k`` calls of each listed exchange from its recorded usage."""
+    costs = exchange_costs(tape, model)
+    return k * sum(costs[i] for i in indices)
 
 
 def estimate_cost(dataset: EvalDataset, *, k: int, model: str | None = None) -> float:
@@ -744,21 +743,6 @@ def check_comparable(
 
 
 # ── Comparison ──────────────────────────────────────────────────────────────
-
-
-def _fisher_worse(base_successes: int, base_n: int, cand_successes: int, cand_n: int) -> float:
-    """One-sided Fisher exact p-value for H1 "the candidate succeeds less often"."""
-    total = base_successes + cand_successes
-    ways = math.comb(base_n + cand_n, total)
-    tail = sum(
-        math.comb(cand_n, x) * math.comb(base_n, total - x)
-        for x in range(max(0, total - base_n), cand_successes + 1)
-    )
-    return tail / ways
-
-
-def _fisher_min_p(base_n: int, cand_n: int) -> float:
-    return 1 / math.comb(base_n + cand_n, base_n)
 
 
 def compare_reports(baseline: EvalReport, candidate: EvalReport, *, fdr_q: float) -> Comparison:
