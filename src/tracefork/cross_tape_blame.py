@@ -28,9 +28,10 @@ placeholder:
   `spawn_edges.spawn_step_index` column, added by this same bead, fills —
   see that column's docstring). A child whose spawn edge has no recorded
   `spawn_step_index` (`None` — every edge recorded before this bead, or any
-  caller that still omits the parameter) falls back to "this child's steps
-  in full, entirely after its parent's own steps" — a documented,
-  deliberately-visible approximation, never a silent misordering.
+  caller that still omits the parameter), or a step the parent tape does not
+  have, falls back to "this child's steps in full, entirely after its
+  parent's own steps" — a documented, deliberately-visible approximation,
+  never a silent misordering or a dropped run.
 - :func:`cross_tape_causal_edges` — aggregates every tape's ALREADY-PERSISTED
   `causal_edges` rows (written by every past `blame`/`shapley_rank` CLI run
   via `store.py`'s `save_blame_report`/`save_shapley_report`) into one list,
@@ -89,7 +90,9 @@ def session_topological_order(store: TapeStore, session_id: str) -> list[RunRef]
     immediately afterward (a nested/multi-level session interleaves
     correctly — a grandchild spawned from a child is spliced into the
     child's own range the same way). Children whose edge recorded no
-    ``spawn_step_index`` (``None``) are appended, each fully expanded, after
+    ``spawn_step_index`` (``None``), or one the parent tape does not have (a
+    row stored before steps were validated, or a parent since overwritten
+    with a shorter tape), are appended, each fully expanded, after
     all of their parent's own steps and after every step-anchored child —
     the documented fallback for a session recorded before this bead, or any
     caller that omits the parameter: "this child's steps entirely after its
@@ -115,7 +118,8 @@ def session_topological_order(store: TapeStore, session_id: str) -> list[RunRef]
         for edge in children_by_parent.get(run_id, []):
             if edge["child_run_id"] in placed:
                 continue
-            if edge["spawn_step_index"] is None:
+            # None or a step the parent lacks (old rows, an overwritten tape).
+            if edge["spawn_step_index"] not in range(step_count):
                 deferred.append(edge)
             else:
                 by_step.setdefault(edge["spawn_step_index"], []).append(edge)

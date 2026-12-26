@@ -212,3 +212,19 @@ def test_cli_session_chaos_unknown_session_exits_nonzero(tmp_path):
         app, ["session", "chaos", "no-such-session", "--seed", "1", "--store", str(db)]
     )
     assert result.exit_code != 0
+
+
+def test_sibling_chaos_order_does_not_depend_on_recording_order(tmp_path):
+    orders = []
+    for n, children in enumerate((["a", "b", "c", "d"], ["d", "c", "b", "a"])):
+        store = TapeStore(str(tmp_path / f"{n}.db"))
+        try:
+            for rid in ["root", *children]:
+                store.save_tape(_tape(1, rid), run_id=rid)
+            sid = store.create_session(root_run_id="root")
+            for child in children:
+                store.add_spawn_edge(session_id=sid, parent_run_id="root", child_run_id=child)
+            orders.append(session_sibling_chaos_order(store, sid, seed=3))
+        finally:
+            store.close()
+    assert orders[0] == orders[1]

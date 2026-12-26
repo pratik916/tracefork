@@ -464,3 +464,43 @@ def test_cli_session_serve_unknown_session_id_exits_nonzero_and_never_calls_uvic
     result = runner.invoke(app, ["session", "serve", "no-such-session", "--store", str(db)])
     assert result.exit_code != 0
     assert called["run"] is False
+
+
+# ── record_session is all or nothing ─────────────────────────────────────────
+
+
+def _session_rows(db: TapeStore) -> tuple[int, int]:
+    return (
+        db._con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+        db._con.execute("SELECT COUNT(*) FROM spawn_edges").fetchone()[0],
+    )
+
+
+@pytest.mark.parametrize(
+    ("root", "specs"),
+    [("lone", ["lone:a", "lone:ghost", "lone:b"]), ("ghost", ["lone:a"])],
+)
+def test_record_session_with_a_bad_edge_or_root_stores_nothing(tmp_path, root, specs):
+    path = str(tmp_path / "store.db")
+    db = TapeStore(path)
+    try:
+        for rid in ("lone", "a", "b"):
+            db.save_tape(_record_clean_tape(), run_id=rid)
+
+        with pytest.raises(sqlite3.IntegrityError):
+            record_session(db, root, specs)
+        assert _session_rows(db) == (0, 0)
+
+        args = ["session", "record", root, "--store", path]
+        for spec in specs:
+            args += ["--spawn", spec]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1, result.output
+        assert "no session was created" in result.output
+        assert _session_rows(db) == (0, 0)
+
+        # Rolled back and unlocked: the next write goes through.
+        record_session(db, "lone", ["lone:a"])
+        assert _session_rows(db) == (1, 1)
+    finally:
+        db.close()

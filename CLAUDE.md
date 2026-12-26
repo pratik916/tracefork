@@ -501,7 +501,13 @@ The product lives in `src/tracefork/`:
   `BEGIN IMMEDIATE` + `self._write_lock` write discipline; `session_tapes`
   BFS-walks the spawn graph reachable from a session's root (deduplicated —
   a run reached via more than one path, e.g. a diamond, appears once);
-  `spawn_children`/`spawn_parent` answer the direct-neighbor queries. A NEW,
+  `spawn_children`/`spawn_parent` answer the direct-neighbor queries ACROSS
+  sessions, so a session consumer uses `session_spawn_children`/
+  `spawn_edges_for_session` instead. Edges and sessions are timestamped on
+  write (oldest first, rowid breaking ties), duplicate edges are stored but
+  each child is reported once, a `spawn_step_index` outside the parent tape
+  raises `ValueError`, and `TapeStore.create_session_with_edges` writes a
+  session and its edges in one transaction. A NEW,
   separate `runtime_checkable` `SessionStore` Protocol (not merged into
   `StorageBackend`, so no third-party `StorageBackend` implementer breaks)
   names this seam; `TapeStore` satisfies both. `stored_digest`/`all_branch_parents`
@@ -581,14 +587,14 @@ The product lives in `src/tracefork/`:
   session (`store.session_tapes`'s BFS) into one cross-tape step order, splicing each spawned
   child's full step range in at its recorded `spawn_edges.spawn_step_index` (falling back to
   "entirely after its parent's own steps" when that column is `None` — a pre-this-bead edge,
-  or any caller that omits it); `cross_tape_causal_edges(store, session_id)` aggregates every
+  or any caller that omits it — or names a step the parent tape does not have); `cross_tape_causal_edges(store, session_id)` aggregates every
   tape's already-persisted `causal_edges` rows in that cross-tape order — zero new execution,
   a read-only view over data the graph store already has. `tracefork session cross-blame
   <session_id>` is the CLI surface.
 - `session_ops.py` — small, directly-testable helpers backing `cli.py`'s `session` sub-app,
   zero engine-module changes: `parse_spawn_spec`/`record_session` batch-parse `--spawn
-  PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one call
-  (looping the existing `create_session`/`add_spawn_edge`); `ensure_run_in_session(db,
+  PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one
+  all-or-nothing transaction (`create_session_with_edges`); `ensure_run_in_session(db,
   session_id, run_id)` is the membership guard `session fork`/`session blame` call before
   delegating, unmodified, to the top-level `fork`/`blame` command functions (Typer's
   `@app.command()` returns the callback unmodified, so this is in-process composition, not a
@@ -607,7 +613,7 @@ The product lives in `src/tracefork/`:
   session divergence --agents-manifest <path.json>` is the CLI surface.
 - `session_cost.py` — `plan_session_fork(store, session_id, target_run_id, k=, model=,
   cost_per_fork_usd=)` prices a minimal-recompute fork: BFS's `target_run_id`'s transitive
-  spawn descendants (`_spawn_descendants`, over `store.spawn_children`) as the conservative
+  spawn descendants (`_spawn_descendants`, over `store.session_spawn_children`) as the conservative
   "recompute set" (any fork is assumed to potentially invalidate its ENTIRE spawn subtree,
   since `spawn_edges` has no per-step parent/child association yet), prices it and the naive
   "recompute everything in the session" baseline via `blame.py`'s existing
@@ -630,7 +636,7 @@ The product lives in `src/tracefork/`:
   is the offline CLI static-generator for a multi-agent session fork-board
   (`web/session_report.html`): one lane per `store.session_tapes()`-ordered run_id, reusing
   `report.py`'s `_tape_to_data`/`_safe_json` verbatim (zero edits to `report.py`) plus each
-  lane's `spawn_parent`/`spawn_children`. A run_id present in the optional `agent_map` (the
+  lane's `spawn_parent`/`spawn_children` as recorded in that session. A run_id present in the optional `agent_map` (the
   same resolved-callable shape `session_replay.resolve_agent_manifest` produces) gets a real,
   freshly-computed `replay.ReplayVerifier` receipt; one absent renders the neutral
   `replay={}` empty state, never a fabricated status. `tracefork session board <session_id>`

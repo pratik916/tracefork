@@ -1380,21 +1380,99 @@ class TapeStore:
         ``sessions.root_run_id`` ``FOREIGN KEY`` to ``tapes(run_id)``, raising
         ``sqlite3.IntegrityError`` for an unknown ``run_id`` rather than
         silently accepting a dangling reference. Mirrors :meth:`save_tape`'s
-        ``BEGIN IMMEDIATE`` + ``self._write_lock`` write discipline.
+        ``BEGIN IMMEDIATE`` + ``self._write_lock`` write discipline. An omitted
+        ``created_at`` is set to the current UTC time.
         """
-        sid = session_id or uuid.uuid4().hex[:12]
+        created_at = created_at or datetime.now(UTC).isoformat()
         with self._write_lock:
             self._con.execute("BEGIN IMMEDIATE")
             try:
-                self._con.execute(
-                    "INSERT INTO sessions(session_id, root_run_id, created_at) VALUES(?,?,?)",
-                    (sid, root_run_id, created_at),
-                )
+                sid = self._insert_session(session_id, root_run_id, created_at)
                 self._con.execute("COMMIT")
             except BaseException:
                 self._con.execute("ROLLBACK")
                 raise
         return sid
+
+    def create_session_with_edges(
+        self, *, root_run_id: str, edges: list[tuple[str, str, str]]
+    ) -> str:
+        """Create a session and all its ``(parent_run_id, child_run_id,
+        spawn_reason)`` edges in one transaction, under one timestamp, and
+        return the new ``session_id``. Any dangling run_id raises
+        ``sqlite3.IntegrityError`` and nothing is stored. ``TapeStore``-only,
+        not on :class:`SessionStore` (the same precedent as :meth:`prune`)."""
+        created_at = datetime.now(UTC).isoformat()
+        with self._write_lock:
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                sid = self._insert_session(None, root_run_id, created_at)
+                for parent_run_id, child_run_id, spawn_reason in edges:
+                    self._insert_spawn_edge(
+                        edge_id=None,
+                        session_id=sid,
+                        parent_run_id=parent_run_id,
+                        child_run_id=child_run_id,
+                        spawn_reason=spawn_reason,
+                        created_at=created_at,
+                        spawn_step_index=None,
+                    )
+                self._con.execute("COMMIT")
+            except BaseException:
+                self._con.execute("ROLLBACK")
+                raise
+        return sid
+
+    def _insert_session(self, session_id: str | None, root_run_id: str, created_at: str) -> str:
+        """Insert one ``sessions`` row inside the caller's write transaction and
+        return its id (a fresh one if omitted)."""
+        session_id = session_id or uuid.uuid4().hex[:12]
+        self._con.execute(
+            "INSERT INTO sessions(session_id, root_run_id, created_at) VALUES(?,?,?)",
+            (session_id, root_run_id, created_at),
+        )
+        return session_id
+
+    def _insert_spawn_edge(
+        self,
+        *,
+        edge_id: str | None,
+        session_id: str,
+        parent_run_id: str,
+        child_run_id: str,
+        spawn_reason: str,
+        created_at: str,
+        spawn_step_index: int | None,
+    ) -> str:
+        """Insert one ``spawn_edges`` row inside the caller's write transaction
+        and return its id (a fresh one if omitted). A step outside the parent
+        tape raises ``ValueError``; the caller's rollback then removes the row."""
+        edge_id = edge_id or uuid.uuid4().hex[:12]
+        self._con.execute(
+            """INSERT INTO spawn_edges
+               (edge_id, session_id, parent_run_id, child_run_id,
+                spawn_reason, created_at, spawn_step_index)
+               VALUES(?,?,?,?,?,?,?)""",
+            (
+                edge_id,
+                session_id,
+                parent_run_id,
+                child_run_id,
+                spawn_reason,
+                created_at,
+                spawn_step_index,
+            ),
+        )
+        if spawn_step_index is None:
+            return edge_id
+        # After the INSERT, so an unknown id is still an IntegrityError.
+        count = len(self.load_tape(parent_run_id).exchanges)
+        if spawn_step_index not in range(count):
+            raise ValueError(
+                f"spawn_step_index {spawn_step_index} is out of range: "
+                f"parent {parent_run_id!r} has {count} exchange(s)"
+            )
+        return edge_id
 
     def get_session(self, session_id: str) -> dict[str, Any]:
         """Load a session's own row (``session_id``/``root_run_id``/
@@ -1435,26 +1513,26 @@ class TapeStore:
         ``cross_tape_blame.session_topological_order`` needs to interleave a
         session's tapes at the right point rather than only ever placing a
         child's steps after its parent's. Every existing caller that omits
-        it keeps storing ``NULL`` exactly as before this parameter existed.
+        it keeps storing ``NULL`` exactly as before this parameter existed. A
+        step outside ``0 .. len(parent exchanges) - 1`` raises ``ValueError``
+        and stores nothing.
+
+        An omitted ``created_at`` is set to the current UTC time. Repeating an
+        edge is allowed (it can add a reason or a step); the child queries
+        report each child once.
         """
-        eid = edge_id or uuid.uuid4().hex[:12]
+        created_at = created_at or datetime.now(UTC).isoformat()
         with self._write_lock:
             self._con.execute("BEGIN IMMEDIATE")
             try:
-                self._con.execute(
-                    """INSERT INTO spawn_edges
-                       (edge_id, session_id, parent_run_id, child_run_id,
-                        spawn_reason, created_at, spawn_step_index)
-                       VALUES(?,?,?,?,?,?,?)""",
-                    (
-                        eid,
-                        session_id,
-                        parent_run_id,
-                        child_run_id,
-                        spawn_reason,
-                        created_at,
-                        spawn_step_index,
-                    ),
+                eid = self._insert_spawn_edge(
+                    edge_id=edge_id,
+                    session_id=session_id,
+                    parent_run_id=parent_run_id,
+                    child_run_id=child_run_id,
+                    spawn_reason=spawn_reason,
+                    created_at=created_at,
+                    spawn_step_index=spawn_step_index,
                 )
                 self._con.execute("COMMIT")
             except BaseException:
@@ -1492,32 +1570,33 @@ class TapeStore:
         return order
 
     def spawn_children(self, run_id: str) -> list[str]:
-        """Direct spawn children of ``run_id`` — every ``child_run_id`` from
-        a ``spawn_edges`` row whose ``parent_run_id`` is ``run_id``, across
-        ALL sessions, ordered by ``created_at`` then ``child_run_id``. ``[]``
-        for a leaf (never spawned anything)."""
+        """Distinct direct spawn children of ``run_id`` — the ``child_run_id``
+        of every ``spawn_edges`` row whose ``parent_run_id`` is ``run_id``,
+        across ALL sessions, ordered by each child's oldest edge then
+        ``child_run_id``. ``[]`` for a leaf (never spawned anything)."""
         rows = self._con.execute(
             "SELECT child_run_id FROM spawn_edges WHERE parent_run_id=? "
-            "ORDER BY created_at, child_run_id",
+            "GROUP BY child_run_id ORDER BY MIN(created_at), child_run_id",
             (run_id,),
         ).fetchall()
         return [r[0] for r in rows]
 
     def spawn_parent(self, run_id: str) -> str | None:
         """The spawn parent of ``run_id`` — the ``parent_run_id`` of the
-        (oldest, by ``created_at``) ``spawn_edges`` row whose ``child_run_id``
-        is ``run_id``, or ``None`` for a session root (never spawned by
-        anything)."""
+        oldest ``spawn_edges`` row whose ``child_run_id`` is ``run_id`` (by
+        ``created_at``, then insertion order, which also orders rows stored
+        before edges were timestamped), across ALL sessions, or ``None`` for a
+        run nothing spawned."""
         row = self._con.execute(
             "SELECT parent_run_id FROM spawn_edges WHERE child_run_id=? "
-            "ORDER BY created_at, edge_id LIMIT 1",
+            "ORDER BY created_at, rowid LIMIT 1",
             (run_id,),
         ).fetchone()
         return None if row is None else row[0]
 
     def session_spawn_children(self, session_id: str, run_id: str) -> list[str]:
-        """Direct spawn children of ``run_id`` WITHIN ``session_id`` only —
-        the same query as :meth:`spawn_children` plus a ``session_id=?``
+        """Distinct direct spawn children of ``run_id`` WITHIN ``session_id``
+        only — the same query as :meth:`spawn_children` plus a ``session_id=?``
         filter.
 
         :meth:`spawn_children` is cross-session by design (any session's
@@ -1528,7 +1607,7 @@ class TapeStore:
         ``[]`` for a parent with no children in this session."""
         rows = self._con.execute(
             "SELECT child_run_id FROM spawn_edges WHERE session_id=? AND parent_run_id=? "
-            "ORDER BY created_at, child_run_id",
+            "GROUP BY child_run_id ORDER BY MIN(created_at), child_run_id",
             (session_id, run_id),
         ).fetchall()
         return [r[0] for r in rows]
@@ -1536,7 +1615,8 @@ class TapeStore:
     def spawn_edges_for_session(self, session_id: str) -> list[dict[str, Any]]:
         """Every ``spawn_edges`` row for ``session_id`` — ``edge_id``,
         ``parent_run_id``, ``child_run_id``, ``spawn_reason``,
-        ``spawn_step_index``, ``created_at`` — ordered by ``created_at``.
+        ``spawn_step_index``, ``created_at`` — oldest first (``created_at``, then
+        insertion order), duplicate edges included.
 
         Mirrors :meth:`causal_edges_for_run`'s dict-list shape. Powers
         ``cross_tape_blame.session_topological_order``'s interleaving of a
@@ -1546,7 +1626,7 @@ class TapeStore:
         rows = self._con.execute(
             """SELECT edge_id, parent_run_id, child_run_id, spawn_reason,
                       spawn_step_index, created_at
-               FROM spawn_edges WHERE session_id=? ORDER BY created_at""",
+               FROM spawn_edges WHERE session_id=? ORDER BY created_at, rowid""",
             (session_id,),
         ).fetchall()
         return [

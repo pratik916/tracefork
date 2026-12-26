@@ -14,7 +14,9 @@ behavior is tested here. All offline/$0."""
 from __future__ import annotations
 
 import json
+import sqlite3
 
+import pytest
 from typer.testing import CliRunner
 
 from tracefork.blame import BlameReport, CIMethod, FlipRateResult
@@ -332,5 +334,104 @@ def test_cli_session_spawn_without_spawn_step_still_stores_none(tmp_path):
     try:
         edges = store.spawn_edges_for_session(session_id)
         assert edges[0]["spawn_step_index"] is None
+    finally:
+        store.close()
+
+
+# ── spawn_step_index validation and out-of-range fallback ────────────────
+
+
+def _spawn_fixture(tmp_path, parent_steps: int = 2) -> tuple[TapeStore, str, str]:
+    db = str(tmp_path / "store.db")
+    store = TapeStore(db)
+    store.save_tape(_tape(parent_steps, "root"), run_id="root")
+    store.save_tape(_tape(1, "child"), run_id="child")
+    return store, store.create_session(root_run_id="root"), db
+
+
+def _edge_count(store: TapeStore) -> int:
+    return store._con.execute("SELECT COUNT(*) FROM spawn_edges").fetchone()[0]
+
+
+@pytest.mark.parametrize("step", [99, -5, 2])
+def test_spawn_step_outside_parent_tape_is_rejected_and_not_stored(tmp_path, step):
+    store, session_id, db = _spawn_fixture(tmp_path)
+    try:
+        with pytest.raises(ValueError, match="'root' has 2 exchange"):
+            store.add_spawn_edge(
+                session_id=session_id,
+                parent_run_id="root",
+                child_run_id="child",
+                spawn_step_index=step,
+            )
+        args = ["session", "spawn", session_id, "root", "child"]
+        result = runner.invoke(app, [*args, "--spawn-step", str(step), "--store", db])
+        assert result.exit_code == 1, result.output
+        assert "has 2 exchange" in result.output
+        assert _edge_count(store) == 0
+    finally:
+        store.close()
+
+
+def test_spawn_step_at_last_parent_exchange_is_accepted(tmp_path):
+    store, session_id, _ = _spawn_fixture(tmp_path)
+    try:
+        store.add_spawn_edge(
+            session_id=session_id,
+            parent_run_id="root",
+            child_run_id="child",
+            spawn_step_index=1,
+        )
+        assert _edge_count(store) == 1
+    finally:
+        store.close()
+
+
+def test_spawn_step_with_unknown_parent_still_raises_integrity_error(tmp_path):
+    store, session_id, _ = _spawn_fixture(tmp_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            store.add_spawn_edge(
+                session_id=session_id,
+                parent_run_id="ghost",
+                child_run_id="child",
+                spawn_step_index=0,
+            )
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("step", [99, -5, 2, "later"])
+def test_topological_order_keeps_child_with_stored_out_of_range_step(tmp_path, step):
+    """Rows written before write-time validation must not drop the subtree."""
+    store, session_id, _ = _spawn_fixture(tmp_path)
+    try:
+        store._con.execute(
+            "INSERT INTO spawn_edges(edge_id, session_id, parent_run_id, child_run_id, "
+            "created_at, spawn_step_index) VALUES('old', ?, 'root', 'child', '', ?)",
+            (session_id, step),
+        )
+        assert session_topological_order(store, session_id) == [
+            RunRef("root", 0),
+            RunRef("root", 1),
+            RunRef("child", 0),
+        ]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("new_length", [0, 1])
+def test_topological_order_keeps_child_when_parent_tape_is_shortened(tmp_path, new_length):
+    store, session_id, _ = _spawn_fixture(tmp_path)
+    try:
+        store.add_spawn_edge(
+            session_id=session_id,
+            parent_run_id="root",
+            child_run_id="child",
+            spawn_step_index=1,
+        )
+        store.save_tape(_tape(new_length, "short"), run_id="root", overwrite=True)
+        order = session_topological_order(store, session_id)
+        assert order == [RunRef("root", i) for i in range(new_length)] + [RunRef("child", 0)]
     finally:
         store.close()

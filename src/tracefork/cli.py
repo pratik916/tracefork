@@ -3447,7 +3447,8 @@ def session_spawn(
     within SESSION_ID.
 
     SESSION_ID/PARENT_RUN_ID/CHILD_RUN_ID must already exist (a live session
-    and two stored tapes) — each enforced by its own `FOREIGN KEY`.
+    and two stored tapes) — each enforced by its own `FOREIGN KEY`. A
+    `--spawn-step` outside the parent tape is rejected.
     """
     import sqlite3
 
@@ -3460,7 +3461,7 @@ def session_spawn(
             spawn_reason=reason,
             spawn_step_index=spawn_step,
         )
-    except sqlite3.IntegrityError as exc:
+    except (sqlite3.IntegrityError, ValueError) as exc:
         typer.echo(f"  {exc}")
         raise typer.Exit(1) from exc
     finally:
@@ -3583,7 +3584,7 @@ def session_cost(
 ) -> None:
     """Plan a minimal-recompute fork of TARGET_RUN_ID within SESSION_ID.
 
-    Walks the spawn-edge DAG (`store.py`'s `session_tapes`/`spawn_children`) to
+    Walks this session's spawn-edge DAG (`store.py`'s `session_spawn_children`) to
     partition the session's tapes into a recompute set (TARGET_RUN_ID plus its
     transitive spawn descendants) and a skip set (everything else, genuinely
     independent upstream), prices both sets via `blame.py`'s existing
@@ -3733,10 +3734,8 @@ def session_record(
     """Batch-create a session rooted at ROOT_RUN_ID and register every
     `--spawn` edge in one call.
 
-    Equivalent to N+1 separate `session create`/`session spawn` calls; each
-    edge is still individually FK-validated by `TapeStore.add_spawn_edge`
-    (a dangling parent/child run_id raises `sqlite3.IntegrityError`,
-    propagated unchanged).
+    All or nothing: a dangling root, parent or child run_id stores no session
+    and no edge.
     """
     import sqlite3
 
@@ -3747,7 +3746,7 @@ def session_record(
         try:
             session_id, edges = record_session(db, root_run_id, spawn)
         except sqlite3.IntegrityError as exc:
-            typer.echo(f"  {exc}")
+            typer.echo(f"  {exc} (no session was created)")
             raise typer.Exit(1) from exc
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
