@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The architecture self-audit now runs as its own step in `scripts/e2e.sh` and CI
+  (`python -m tracefork.selfaudit`, exit 1 on an unsanctioned call or an empty scan).
+
 ### Fixed
 
 - The packaging tests now skip with a clear reason, instead of failing, when uv is missing

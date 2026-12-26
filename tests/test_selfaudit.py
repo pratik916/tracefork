@@ -6,6 +6,8 @@ scanned file."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import tracefork
@@ -13,6 +15,7 @@ from tracefork.selfaudit import (
     SANCTIONED_CALL_SITES,
     ArchitectureViolation,
     audit_package,
+    main,
     scan_file_for_violations,
 )
 
@@ -29,6 +32,7 @@ def test_no_unsanctioned_nondeterminism_calls_in_tracefork_source():
     # tree, not a fixture.
     violations = audit_package(_package_root())
     assert violations == []
+    assert main([]) == 0
 
 
 def test_scan_flags_a_synthetic_violation(tmp_path):
@@ -43,6 +47,21 @@ def test_scan_flags_a_synthetic_violation(tmp_path):
     assert violations == [
         ArchitectureViolation(file="unsanctioned.py", lineno=4, call="subprocess.Popen.__init__"),
     ]
+
+    # The gate itself must exit non-zero, both on a violation (in a real
+    # process, so the `__main__` line is covered) and on an empty scan.
+    result = subprocess.run(
+        [sys.executable, "-m", "tracefork.selfaudit", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "unsanctioned.py:4" in result.stderr
+    assert "subprocess.Popen.__init__" in result.stderr
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert main([str(empty_dir)]) == 1
 
 
 def test_scan_never_imports_or_executes_the_scanned_file(tmp_path):
