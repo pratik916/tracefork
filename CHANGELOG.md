@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allowlisted with `tracefork serve --allow-checkpoint-dir`. (#55)
 - A corpus-blame panel on `/runs` (regressions and top responsible steps), backed by the new
   `GET /api/corpus`. (#55)
+- `tracefork eval propose` drafts an eval case from a run's stored blame results, and
+  `tracefork eval run` re-runs confirmed cases against an agent, with a `--budget` check for
+  `--live`, a `--baseline` regression test (Fisher and sign tests, Benjamini-Hochberg) and
+  `--min-pass-rate`. Datasets are versioned plain data holding minimised tapes (no
+  nondeterminism draws, tool exchanges or URL queries); prompts and responses are kept
+  verbatim. Undefined trials count against the version that had them. (#60)
 - The architecture self-audit now runs as its own step in `scripts/e2e.sh` and CI
   (`python -m tracefork.selfaudit`, exit 1 on an unsanctioned call or an empty scan).
 - The Forks panel now draws every fork-of-fork level as a collapsible,

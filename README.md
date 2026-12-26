@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (1724 tests, $0)
+uv run pytest -q                       # full offline suite (1796 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -105,7 +105,8 @@ uv run tracefork --help
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
 | `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |
 
-Also available: `coalition-fork`, `tournament`, `diff`, `converge`, `conflicts`, `settlement-diff`,
+Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tournament`, `diff`,
+`converge`, `conflicts`, `settlement-diff`,
 `receipt`, `release-receipt`, `coverage`, `prune`, `bundle-export`/`bundle-import`,
 `export`/`ingest` (OTel / OpenInference), `proxy`, `corpus-blame`, `locate`, `query`, `branch`
 (`ancestors`/`descendants`/`siblings`), and `session` (`create`, `spawn`, `show`, `board`, `cost`,
@@ -118,6 +119,52 @@ With `serve`, the `/runs` page also shows corpus-wide blame and can watch a reco
 > Replay, verify, fork, and the offline demos need no key. `blame` on a *real* run re-runs
 > the agent's counterfactual tails against the live API, so it's budget-capped — the offline,
 > $0 proof that blame works is `tracefork validate`.
+
+### Eval cases from recorded runs
+
+A blamed run can become a regression test. A dataset is a committable directory
+(`dataset.json` plus `tapes/`) of plain data; it never names code to run.
+
+```bash
+uv run tracefork eval propose <run_id> --dataset evals/ --success-re SUCCESS --failure-re FAIL
+# confirm: set "status": "confirmed" and write "expected_behavior" in evals/dataset.json
+uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --output base.json
+# after changing the agent:
+uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --baseline base.json
+```
+
+`propose` reads the results `blame` already stored ($0) and writes a **draft**; `run` skips
+drafts. The dataset gets a minimised copy of the tape: request and response bodies, response
+status and content type, request URLs without query, fragment or userinfo, the matcher name
+and the boundary label. Nondeterminism draws (environment values, file contents) and
+tool-exchange frames are left out. Bodies are **not** redacted (prefix matching needs them,
+and a canonicalizing matcher's request body also holds URL query values and matched headers),
+so a human has to check them, and `dataset.json`, for secrets before committing.
+Content-redacted tapes are refused.
+
+`run` re-executes the agent: exchanges before the case's `start_step` come from the tape,
+later calls are fresh, and the last response is graded (`string_match` or `field_diff`).
+A case with `start_step` above 0 only works while the agent rebuilds the same prefix
+requests; to evaluate a prompt change, use `start_step` 0 (`eval propose --step 0`).
+The agent is `fn(client)`, or `fn(client, input)` when the case has an `input`. Instead of
+`--live`, `--transport pkg.mod:factory` supplies `factory(case_id, trial)` returning an
+`httpx2` transport, priced at $0.
+
+A case passes only if all `--k` trials succeed; the pass rate is a CI over cases. An
+undefined trial (crash, divergence, no fresh call, ambiguous grade) is not a success: the
+comparison counts successes out of `--k`, so it counts against the version that had it. A
+case with fewer than half its trials valid on either side is excluded and inconclusive.
+`--baseline` runs a one-sided Fisher exact test per case plus a sign test over cases, in one
+Benjamini-Hochberg family (`--fdr-q`). `--min-pass-rate` gates on the CI. `--live` is
+estimated before the first trial and re-checked between trials, so one runaway trial can
+still overshoot `--budget`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Gate passed, or report only (no `--baseline` or `--min-pass-rate`) |
+| 1 | Significant regression, pass rate below the threshold, or an error |
+| 2 | Usage error |
+| 3 | Inconclusive: sample too small, too few valid trials, or the CI straddles the threshold |
 
 ## Install
 
@@ -354,14 +401,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                1724 offline tests ($0, no key)
+tests/                1796 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 1724 offline tests
+uv run pytest -q                       # all 1796 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

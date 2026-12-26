@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1724 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(1796 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1724 tests)
+uv run pytest -q                     # full offline suite (1796 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -39,7 +39,7 @@ uv run python -m tracefork_spike     # the original Spike 0 bit-exact replay rec
 uv run tracefork --help              # replay, verify, fork, coalition-fork, converge, conflicts, diff,
                                       # report, receipt, release-receipt, settlement-diff, serve, blame, tournament,
                                       # validate, bench, proxy, export, ingest, prune, coverage,
-                                      # corpus-blame, locate, query, bundle-export, bundle-import;
+                                      # corpus-blame, locate, query, bundle-export, bundle-import, eval run/propose;
                                       # sub-apps: `branch` (descendants/ancestors/siblings) and
                                       # `session` (create/spawn/show/cost/divergence/cross-blame/chaos/
                                       # record/replay/fork/blame/serve/board)
@@ -699,6 +699,17 @@ The product lives in `src/tracefork/`:
   probability don't produce a spurious winner. `tracefork tournament` is the
   CLI surface (new command only; `report.py`/`server.py` untouched — a
   tournament result is a new artifact, not yet wired into the report UI).
+- `evals.py` — eval datasets (`dataset.json` + `tapes/`, versioned plain data, no code
+  names) and their runner. `add_case` saves only a minimised tape (`_minimise_tape`:
+  exchanges, status/content type, URLs without query/fragment/userinfo, matcher name,
+  boundary) as `tapes/<digest>.tape`, never `*.tape.sqlite` (gitignored), and refuses
+  content-redacted tapes. Comparison tests successes out of `k`, so undefined trials count
+  against their version. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
+  copy of the tape prefix `[:start_step]`; oracles are a closed set (`string_match`,
+  `field_diff`); budget math goes through `BudgetGovernor.estimate`; comparison is per-case
+  Fisher plus a sign test in one `benjamini_hochberg` family. `propose_case` reads stored
+  `causal_edges` and only ever writes drafts. `tracefork eval run|propose` is the CLI
+  surface (exit 0 pass/report-only, 1 fail or error, 3 inconclusive).
 - `fork_allowlist.py` — the security gate for `server.py`'s click-to-fork endpoints: nothing
   is fork-able through `POST /api/run/{id}/fork[/estimate]` unless the operator explicitly
   allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable; `parse_allowlist_env`
