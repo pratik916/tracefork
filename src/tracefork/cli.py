@@ -1111,8 +1111,8 @@ def receipt(
     Missing evidence is always an explicit `{"available": false}` marker,
     never silently omitted or defaulted to a verified state. Pass
     `--shield-output` to also write a Shields.io-style endpoint-badge JSON
-    (green only when replay is bit-exact AND validate clears the precision
-    bar; a content-redacted tape never badges green).
+    (green only when replay is bit-exact AND validate clears both the precision
+    bar and the negative control; a content-redacted tape never badges green).
     """
     import json as _json
 
@@ -1537,6 +1537,7 @@ def validate(
     """Run fault-injection validation suite; produce validation_report.json."""
     import json as _json
 
+    from tracefork.constants import VALIDATE_CONTROL_THRESHOLD
     from tracefork.validate import run_all_fault_classes
 
     typer.echo(f"\n  tracefork validate — k={k}, n_runs={n_runs} per class")
@@ -1561,15 +1562,17 @@ def validate(
         typer.echo(f"  [{status}] {fault_class:<35} top-1: {data['top1_precision']:.2f}")
 
     typer.echo(f"\n  overall top-1 precision: {overall_precision:.2f}")
-    typer.echo(f"  negative control max flip: {max_ctrl:.2f} (threshold 0.30)")
+    typer.echo(
+        f"  negative control max flip: {max_ctrl:.2f} (threshold {VALIDATE_CONTROL_THRESHOLD:.2f})"
+    )
+
 
     output.write_text(_json.dumps(report_data, indent=2), encoding="utf-8")
     typer.echo(f"\n  Report saved to {output}\n")
 
-    control_threshold = 0.30
-    if max_ctrl >= control_threshold:
+    if max_ctrl >= VALIDATE_CONTROL_THRESHOLD:
         typer.echo(
-            f"  [FAIL] negative control max flip {max_ctrl:.2f} ≥ {control_threshold:.2f} "
+            f"  [FAIL] negative control max flip {max_ctrl:.2f} ≥ {VALIDATE_CONTROL_THRESHOLD:.2f} "
             "— blame is firing on no-op perturbations; the precision number is not trustworthy."
         )
         raise typer.Exit(1)

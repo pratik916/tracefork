@@ -16,7 +16,8 @@ overstate what was actually checked.
 `build_shield_json()` derives a Shields.io endpoint-schema badge
 (https://shields.io/badges/endpoint-badge) from a receipt: green only when
 replay was bit-exact AND `validate`'s precision clears
-`_HIGH_PRECISION_THRESHOLD`, red when replay ran and detected drift, yellow
+`_HIGH_PRECISION_THRESHOLD` AND its negative control stayed below
+`VALIDATE_CONTROL_THRESHOLD`, red when replay ran and detected drift, yellow
 otherwise — including any content-redacted tape, which must never badge
 green (a redacted tape's replay guarantee is forensic-only, see
 `redact.py` / `tracefork-bge.20`). The badge message embeds the receipt's own
@@ -29,6 +30,7 @@ from __future__ import annotations
 import datetime as _dt
 from typing import TYPE_CHECKING, Any
 
+from .constants import VALIDATE_CONTROL_THRESHOLD
 from .replay import VerificationResult, verification_result_to_dict
 
 if TYPE_CHECKING:
@@ -113,9 +115,10 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
       * ``red`` — replay evidence is present and `bit_exact` is `False`
         (a detected divergence).
       * ``brightgreen`` — replay is present and bit-exact AND validate is
-        present with `overall_top1_precision` >= `_HIGH_PRECISION_THRESHOLD`.
-      * ``yellow`` — every other case (missing replay/validate evidence, or
-        validate present but below the precision bar).
+        present with `overall_top1_precision` >= `_HIGH_PRECISION_THRESHOLD`
+        and `negative_control_max_flip` < `VALIDATE_CONTROL_THRESHOLD`.
+      * ``yellow`` — every other case (missing replay/validate evidence, a
+        missing or failed negative control, or precision below the bar).
 
     The message always embeds the receipt's `tape_fingerprint` prefix so a
     stale badge (regenerated tape, unrefreshed badge) is visible at a glance.
@@ -131,6 +134,9 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
     validate_available = bool(validate.get("available"))
     precision = validate.get("overall_top1_precision") if validate_available else None
     high_precision = precision is not None and precision >= _HIGH_PRECISION_THRESHOLD
+    control = validate.get("negative_control_max_flip") if validate_available else None
+    # Written as `<` so a NaN control value does not pass.
+    control_passed = control is not None and control < VALIDATE_CONTROL_THRESHOLD
 
     if receipt["content_redacted"]:
         color = "yellow"
@@ -138,7 +144,7 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
     elif drift_detected:
         color = "red"
         message = f"replay drift · {fp8}"
-    elif bit_exact and high_precision:
+    elif bit_exact and high_precision and control_passed:
         color = "brightgreen"
         message = f"bit-exact · {precision:.0%} precision · {fp8}"
     else:
@@ -150,9 +156,14 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
             )
             if not available
         ]
-        message = (
-            f"unverified ({', '.join(missing)}) · {fp8}" if missing else f"low precision · {fp8}"
-        )
+        if missing:
+            message = f"unverified ({', '.join(missing)}) · {fp8}"
+        elif control is None:
+            message = f"unverified (negative control) · {fp8}"
+        elif not control_passed:
+            message = f"negative control failed · {fp8}"
+        else:
+            message = f"low precision · {fp8}"
         color = "yellow"
 
     return {

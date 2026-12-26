@@ -183,6 +183,30 @@ def test_build_shield_json_never_green_for_content_redacted_tape():
     assert shield["color"] != "brightgreen"
 
 
+def test_build_shield_json_not_green_when_negative_control_failed():
+    result, tape = _bit_exact_replay_result()
+    for control in (1.0, 0.30, float("nan")):
+        report = {**_VALIDATE_REPORT, "negative_control_max_flip": control}
+        receipt = build_trust_receipt(tape, replay=result, validate_report=report, generated_at="t")
+
+        shield = build_shield_json(receipt)
+
+        assert shield["color"] == "yellow", control
+        assert shield["message"].startswith("negative control failed · "), control
+
+
+def test_build_shield_json_not_green_when_negative_control_is_missing():
+    result, tape = _bit_exact_replay_result()
+    absent = {k: v for k, v in _VALIDATE_REPORT.items() if k != "negative_control_max_flip"}
+    for report in (absent, {**_VALIDATE_REPORT, "negative_control_max_flip": None}):
+        receipt = build_trust_receipt(tape, replay=result, validate_report=report, generated_at="t")
+
+        shield = build_shield_json(receipt)
+
+        assert shield["color"] == "yellow"
+        assert shield["message"].startswith("unverified (negative control) · ")
+
+
 # ── CLI ───────────────────────────────────────────────────────────────
 
 
