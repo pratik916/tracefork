@@ -397,11 +397,13 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Framework adapters** — LangChain/LangGraph (incl. tape-backed LangGraph time-travel),
   OpenAI Agents SDK, CrewAI, AutoGen, Google ADK, Pydantic AI. Each keeps the byte seam at the httpx
   transport and uses the framework layer only for step structure.
-  Google ADK: `bind` covers an agent with its sub-agents and agent tools, and raises if
-  google-genai would send around httpx. Live (websocket) calls are not covered.
-  CrewAI: `bind` covers litellm's OpenAI and Azure paths only. Use
-  `LLM(model=..., is_litellm=True)`; CrewAI's native providers bypass it, so their calls reach
-  the live API even during replay.
+  Google ADK: `bind` covers a `Runner`, `App`, `Workflow` or agent with everything it holds,
+  including chat-completions `ApigeeLlm`, and raises if google-genai would send around httpx. In
+  replay it also raises when a model cannot be bound. Live (websocket) calls are not covered.
+  CrewAI: `bind` captures litellm's OpenAI and Azure paths only, so use
+  `LLM(model=..., is_litellm=True)`. Until `teardown`, a replay refuses recognised model-API
+  requests that go around them (native providers, other litellm providers). That is a check on the
+  URL path, not a sandbox: see `adapters/crewai.py` for what it cannot stop.
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
   canonicalization and a standalone event-stream codec).
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients

@@ -985,8 +985,9 @@ The product lives in `src/tracefork/`:
   injection (`sdk_transports`/`inject_sdk_clients`: sync vs async is read from the client's own
   HTTP client; in record mode a missing side raises only if used) and `_bind_nondet`: with
   `patch_uuid=True` record logs `uuid4` draws (only on an empty or already-marked tape, never
-  twice inside a `Recorder`) and replay serves them, so `teardown()` follows either mode
-  (`adk.py`/`crewai.py` do not log on record yet). `openai_agents.py`'s `uuid_packages =
+  twice inside a `Recorder`) and replay serves them, so `teardown()` follows either mode.
+  `_upstream.py` lets `adk.py`/`crewai.py` record through one shared transport pair while each
+  bound client keeps its own proxy/TLS/transport settings. `openai_agents.py`'s `uuid_packages =
   ("agents",)` covers the SDK's random `prompt_cache_key`, and `bind_default_client` needs
   `adapter=` for it. `pydantic_ai.py` writes `Provider._client` (`client` is read-only) and
   shadows `_set_http_client` so re-entering the agent cannot swap the injected client out;
@@ -995,15 +996,21 @@ The product lives in `src/tracefork/`:
   `agents.set_default_openai_client()` + a `TracingProcessor`),
   `crewai.py` (LiteLLM's `client_session`/`aclient_session`, flushing LiteLLM's cached
   clients at bind; only LiteLLM's OpenAI/Azure paths read them, and CrewAI's native providers
-  bypass LiteLLM unless the `LLM` has `is_litellm=True` — + a `crewai_event_bus` listener), `autogen.py` (defensive
+  bypass LiteLLM unless the `LLM` has `is_litellm=True`; because the bind is global, replay
+  raises for a non-litellm target and, until `teardown`, refuses model-API paths leaving through
+  real httpx/httpx2/aiohttp/requests/botocore transports — path-based, not a sandbox — + a
+  `crewai_event_bus` listener), `autogen.py` (defensive
   client-attribute injection + an `InterventionHandler` message-level seam), and
   `adk.py` (Google ADK: candidate-path injection into the `google-genai`
   `BaseApiClient`'s private `_httpx_client`/`_async_httpx_client` — reached
   through the target itself, a `genai.Client`, an ADK `Gemini` model wrapper, or
-  an `LlmAgent`, the latter together with its `sub_agents` and agent tools, string models
+  an `LlmAgent`/`Runner`/`App`/`Workflow` with everything it holds (sub-agents, agent tools,
+  graph nodes), string models
   pinned to their resolved instance; it also sets google-genai's custom-transport option and
   raises at bind if the SDK would still send around httpx (aiohttp, google-auth), since
-  replay must never reach the live API; Live/websocket calls are not covered — + a
+  replay must never reach the live API, and likewise raises in replay when a model cannot be
+  bound; a chat-completions `ApigeeLlm`'s own client is swapped too, and Vertex token refresh is
+  stubbed in replay; Live/websocket calls are not covered — + a
   `BasePlugin` registered once on the `Runner` for agent/model/tool before/after boundaries) are the concrete adapters, each its
   own optional extra with every framework import guarded, so `import tracefork`
   and the whole offline suite work with none of them installed. Where a
