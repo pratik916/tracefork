@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
 from tests.fixtures.fork_ui_agent import run_agent
+from tracefork import pricing
 from tracefork.blame import BudgetGovernor
 from tracefork.fork_allowlist import (
     AgentNotAllowlistedError,
@@ -278,3 +279,44 @@ def test_fork_409_when_the_agent_diverges(tmp_path):
     assert resp.status_code == 409, resp.text
     assert "diverged" in resp.json()["detail"]
     assert branches == []
+
+
+# ── the cost cap uses the recorded usage of the steps after the fork ─────────
+
+
+def _growing_tape() -> Tape:
+    tape = Tape(agent_name="fork_ui_agent")
+    request = b'{"model": "claude-sonnet-4-6", "messages": []}'
+    for tokens in (1_000, 1_000, 1_000_000):
+        response = make_text_response("4", input_tokens=tokens, output_tokens=10)
+        tape.append_exchange(request, response)
+    return tape
+
+
+def test_estimate_single_fork_usd_sums_the_later_recorded_costs():
+    tape = _growing_tape()
+    in_rate, out_rate = pricing.get_rates("claude-sonnet-4-6")
+    calls = [t * in_rate + 10 * out_rate for t in (1_000, 1_000, 1_000_000)]
+    assert estimate_single_fork_usd(tape, 0) == pytest.approx(calls[1] + calls[2])
+    assert estimate_single_fork_usd(tape, 1) == pytest.approx(calls[2])
+
+
+def test_fork_cost_cap_refuses_an_expensive_tail(tmp_path):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    store.save_tape(_growing_tape(), run_id="grow")
+    store.close()
+    init_store(str(db))
+    init_fork_allowlist({"fork_ui_agent": AGENT_PATH})
+
+    resp = TestClient(fastapi_app).post(
+        "/api/run/grow/fork",
+        json={
+            "agent_name": "fork_ui_agent",
+            "step": 1,
+            "mutated_response_b64": base64.b64encode(b"{}").decode(),
+            "confirm": True,
+            "max_usd": 2.0,  # the tail costs $3; the whole-tape average said $1
+        },
+    )
+    assert resp.status_code == 402, resp.text

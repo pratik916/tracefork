@@ -23,7 +23,7 @@ so they are never pooled). Two reports of the same dataset are compared with a
 one-sided Fisher exact test per case plus an exact sign test over cases, all in
 one Benjamini-Hochberg family.
 
-**Budget.** Priced (live) runs are estimated through ``BudgetGovernor`` before
+**Budget.** Priced (live) runs are estimated through ``blame.exchange_costs`` before
 the first trial and the actual spend is re-checked between trials. A single
 runaway trial can still overshoot the budget.
 """
@@ -46,13 +46,13 @@ import httpx2
 
 from .blame import (
     BudgetExceededError,
-    BudgetGovernor,
     CIMethod,
     Oracle,
     StringMatchOracle,
     _outcome_text,
     benjamini_hochberg,
     binom_sf_ge,
+    exchange_costs,
     proportion_ci,
 )
 from .blame import (
@@ -528,15 +528,9 @@ def dataset_fingerprint(dataset: EvalDataset) -> str:
 
 
 def _calls_cost(tape: Tape, indices: range, *, k: int, model: str | None) -> float:
-    """Price ``k`` calls of each listed exchange via ``BudgetGovernor``. A
-    two-exchange probe bills exactly one call per trial (the same trick
-    ``TournamentEngine.estimate`` uses)."""
-    total = 0.0
-    for i in indices:
-        url = tape.request_urls[i] if i < len(tape.request_urls) else ""
-        probe = Tape(exchanges=[tape.exchanges[i]] * 2, request_urls=[url, url])
-        total += BudgetGovernor.estimate(probe, k=k, model=model).est_usd
-    return total
+    """Price ``k`` calls of each listed exchange from its recorded usage."""
+    costs = exchange_costs(tape, model)
+    return k * sum(costs[i] for i in indices)
 
 
 def estimate_cost(dataset: EvalDataset, *, k: int, model: str | None = None) -> float:

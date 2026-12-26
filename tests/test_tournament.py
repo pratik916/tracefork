@@ -11,6 +11,7 @@ top variant against every runner-up.
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import random
 
@@ -19,6 +20,7 @@ import httpx2
 import pytest
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
+from tracefork import pricing
 from tracefork.blame import BudgetExceededError, StringMatchOracle
 from tracefork.tape import Tape
 from tracefork.tournament import TournamentEngine, Variant, VariantResult
@@ -487,3 +489,76 @@ def test_end_to_end_false_winner_rate_with_coin_flip_tails():
         wins += report.winner() is not None
     # P(more than 10 of 40 | rate 0.10) is below 0.2%.
     assert wins <= 10
+
+
+# ── Pre-flight estimate: each tail step priced by its own recorded usage ─────
+
+_GROWING_STEPS = 20
+
+
+def _growing_agent(client: anthropic.Anthropic) -> None:
+    for i in range(_GROWING_STEPS):
+        client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=16,
+            messages=[{"role": "user", "content": str(i)}],
+        )
+
+
+class _UsageTransport(httpx2.BaseTransport):
+    """Context grows with the step index; sums what a real run would bill."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.billed = 0.0
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        step = int(json.loads(request.content)["messages"][0]["content"])
+        tokens = 1000 * (1 + 10 * step)
+        in_rate, out_rate = pricing.get_rates("claude-sonnet-4-6")
+        self.calls += 1
+        self.billed += tokens * in_rate + 20 * out_rate
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=make_text_response("SUCCESS", input_tokens=tokens, output_tokens=20),
+        )
+
+
+def _record_growing_tape() -> Tape:
+    tape = Tape()
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.Client(transport=TraceforkTransport("record", tape, _UsageTransport())),
+        max_retries=0,
+    )
+    _growing_agent(client)
+    return tape
+
+
+def _growing_run(tape: Tape, tail: _UsageTransport, budget_usd: float):
+    return TournamentEngine.run(
+        tape,
+        step_index=0,
+        variants=[
+            Variant(name=name, response=NEUTRAL_RESP, tail_transport=tail) for name in ("a", "b")
+        ],
+        agent_fn=_growing_agent,
+        oracle=StringMatchOracle(success_re=r"SUCCESS", failure_re=r"FAIL"),
+        k=10,
+        budget_usd=budget_usd,
+    )
+
+
+def test_growing_context_is_refused_before_any_trial():
+    tail = _UsageTransport()
+    with pytest.raises(BudgetExceededError):
+        _growing_run(_record_growing_tape(), tail, 10.0)
+    assert tail.calls == 0
+
+
+def test_estimate_matches_the_bill_when_the_tail_matches_the_recording():
+    tail = _UsageTransport()
+    report = _growing_run(_record_growing_tape(), tail, 1000.0)
+    assert tail.calls == 2 * 10 * (_GROWING_STEPS - 1)
+    assert report.est_cost_usd == pytest.approx(tail.billed)

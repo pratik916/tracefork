@@ -10,6 +10,7 @@ import pytest
 
 from tracefork import blame as blame_mod
 from tracefork import faults as faults_mod
+from tracefork import pricing
 from tracefork.constants import SONNET
 from tracefork.faults import FAULT_MARKER, FaultClass, FaultInjector, _text_message
 from tracefork.providers import (
@@ -267,21 +268,20 @@ def test_blame_detect_model_reads_request_model():
     assert blame_mod._detect_model(tape) == SONNET
 
 
-def test_blame_avg_tokens_reads_recorded_usage():
+def test_blame_exchange_costs_read_recorded_usage():
     tape = _tape_with(make_text_response("hi", input_tokens=40, output_tokens=8))
-    avg_in, avg_out = blame_mod._avg_tokens(tape)
-    # both come straight from the response's recorded ``usage``
-    assert avg_in == 40
-    assert avg_out == 8
+    in_rate, out_rate = pricing.get_rates(SONNET)
+    assert blame_mod.exchange_costs(tape) == [40 * in_rate + 8 * out_rate]
 
 
-def test_blame_avg_tokens_byte_fallback_when_usage_absent():
+def test_blame_exchange_costs_byte_fallback_when_usage_absent():
     raw = json.dumps({"type": "message", "content": [{"type": "text", "text": "hi"}]}).encode()
     tape = _tape_with(raw)
-    avg_in, avg_out = blame_mod._avg_tokens(tape)
-    # no usage → ~4-bytes-per-token estimate from the raw request/response bytes
-    assert avg_in > 0
-    assert avg_out > 0
+    req, resp = tape.exchange(0)
+    in_rate, out_rate = pricing.get_rates(SONNET)
+    # no usage -> ~4-bytes-per-token estimate from the raw request/response bytes
+    expected = max(1, len(req) // 4) * in_rate + max(1, len(resp) // 4) * out_rate
+    assert blame_mod.exchange_costs(tape) == [expected]
 
 
 def test_faults_text_message_is_stable_and_marked():

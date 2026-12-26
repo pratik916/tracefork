@@ -12,9 +12,9 @@ Each `Variant` is forked `k` times at the same `step_index` via
 replayed for $0, the fixed step forced to the variant's response, any tail
 recorded fresh), graded by an `Oracle`, and ranked by its own success rate
 (not a flip-rate against a baseline — a tournament has no baseline run to
-flip away from). `TournamentEngine.estimate` prices the run via
-`BudgetGovernor.estimate` (never a parallel cost model) before any trial
-runs; `TournamentEngine.run` raises `blame.py`'s own `BudgetExceededError` if
+flip away from). `TournamentEngine.estimate` prices the run from
+`blame.exchange_costs` (the same per-exchange figures blame uses) before any
+trial runs; `TournamentEngine.run` raises `blame.py`'s own `BudgetExceededError` if
 that estimate exceeds `budget_usd`.
 
 When `step_index` is the tape's LAST exchange, forking it has an EMPTY tail —
@@ -55,11 +55,11 @@ from typing import TYPE_CHECKING, Any
 from .blame import (
     BlameEstimate,
     BudgetExceededError,
-    BudgetGovernor,
     CIMethod,
     Oracle,
     _outcome_text,
     benjamini_hochberg,
+    exchange_costs,
     fisher_worse,
     proportion_ci,
 )
@@ -165,27 +165,14 @@ class TournamentEngine:
         model: str | None = None,
         cost_per_fork_usd: float | None = None,
     ) -> BlameEstimate:
-        """Estimate the dollar cost of a tournament run — always via
-        `BudgetGovernor.estimate` (never a parallel cost model), adapted to
-        this engine's "N variants at ONE step" shape rather than blame's
-        "every step once" shape.
+        """Estimate the dollar cost of a tournament run.
 
-        A fork at the tape's LAST exchange has an empty tail (no downstream
-        API call is ever made), so that case is priced at exactly `$0`
-        without calling the governor at all.
-
-        Otherwise, when `cost_per_fork_usd` is a flat per-fork fee (not a
-        per-downstream-call fee), a single-exchange probe tape collapses
-        `BudgetGovernor.estimate`'s own `n_forks = n_candidates * k *
-        multiplier` to exactly `n_variants * k` — reused verbatim. For the
-        real per-token pricing model, a 2-exchange probe (the fixed step plus
-        its immediate successor) contributes exactly ONE nonzero `(n-1-i)`
-        term per trial to the governor's billed-call sum;
-        `coalition_samples=tail_length - 1` (the same `(1 + coalition_samples)`
-        multiplier `shapley_rank` already uses to reprice a repeated sweep)
-        scales that single term up to this tournament's real `tail_length`
-        downstream calls per trial, without re-deriving the dollar-per-call
-        math a second time.
+        Every trial re-makes the calls after `step_index`, so each is priced by
+        what its own step recorded (`blame.exchange_costs`), or by the flat
+        `cost_per_fork_usd` per trial. A fork at the tape's LAST exchange makes
+        no calls and costs exactly `$0`. As with `BudgetGovernor.estimate`,
+        this is an upper-leaning estimate, not a cap: a counterfactual tail can
+        run longer than the recorded one.
         """
         n = len(tape.exchanges)
         if step_index < 0 or step_index >= n:
@@ -194,34 +181,13 @@ class TournamentEngine:
             raise ValueError("n_variants must be >= 1")
 
         trials = n_variants * k
-        tail_length = max(0, n - 1 - step_index)
-
-        if tail_length == 0:
-            return BlameEstimate(n_candidates=n_variants, n_forks=trials, est_usd=0.0)
-
-        if cost_per_fork_usd is not None:
-            probe = Tape(
-                exchanges=[tape.exchanges[step_index]],
-                boundary=tape.boundary,
-                agent_name=tape.agent_name,
-            )
-            probe_est = BudgetGovernor.estimate(
-                probe, k=trials, model=model, cost_per_fork_usd=cost_per_fork_usd
-            )
+        if step_index == n - 1:
+            est_usd = 0.0
+        elif cost_per_fork_usd is not None:
+            est_usd = trials * cost_per_fork_usd
         else:
-            probe = Tape(
-                exchanges=[
-                    tape.exchanges[step_index],
-                    tape.exchanges[min(step_index + 1, n - 1)],
-                ],
-                boundary=tape.boundary,
-                agent_name=tape.agent_name,
-            )
-            probe_est = BudgetGovernor.estimate(
-                probe, k=trials, model=model, coalition_samples=tail_length - 1
-            )
-
-        return BlameEstimate(n_candidates=n_variants, n_forks=trials, est_usd=probe_est.est_usd)
+            est_usd = trials * sum(exchange_costs(tape, model)[step_index + 1 :])
+        return BlameEstimate(n_candidates=n_variants, n_forks=trials, est_usd=est_usd)
 
     @staticmethod
     @instrument("tracefork.tournament.run")

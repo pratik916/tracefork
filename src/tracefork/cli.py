@@ -1546,6 +1546,7 @@ def blame(
         est = BudgetGovernor.estimate(tape, k=k)
 
         typer.echo(f"\n  Blame estimate: {est.n_forks} forks, ~${est.est_usd:.2f}")
+        typer.echo("  (from recorded usage; a counterfactual run that goes longer costs more)")
         if est.est_usd > budget:
             typer.echo(f"  Estimated cost ${est.est_usd:.2f} exceeds budget ${budget:.2f}.")
             _err("  Use --budget to increase or --k to reduce trials.")
@@ -2472,6 +2473,7 @@ def tournament(
     est = TournamentEngine.estimate(tape, step_index=step_index, n_variants=len(variants), k=k)
 
     typer.echo(f"\n  Tournament estimate: {est.n_forks} forks, ~${est.est_usd:.2f}")
+    typer.echo("  (from recorded usage; a counterfactual run that goes longer costs more)")
     if len(variants) > 1 and 2 * fisher_min_p(k, k) > fdr_q:
         needed = next((i for i in range(k + 1, 200) if 2 * fisher_min_p(i, i) <= fdr_q), None)
         hint = f"; use --k {needed} or more" if needed else ""
