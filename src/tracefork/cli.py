@@ -230,24 +230,29 @@ def _check_assumed_redactor(
         raise typer.Exit(1)
 
 
-def _exit_on_divergence(exc: BaseException, assumed: bool) -> None:
+def _exit_on_divergence(exc: BaseException) -> None:
     """One clean line for a fork that diverged from its parent tape."""
     from tracefork.nondet import find_divergence
-    from tracefork.replay import ASSUMED_REDACTOR_NOTE
 
     divergence = find_divergence(exc)
     if divergence is None:
         return
     _err(str(divergence))
-    if assumed:
-        _err(ASSUMED_REDACTOR_NOTE)
     raise typer.Exit(1) from exc
 
 
-_ASSUMED_FORK_NOTE = (
-    "note: the tape was recorded with a redactor; new exchanges were scrubbed with "
-    "safe_defaults() only (pass --matcher to use another redactor)"
-)
+def _fork_matcher_or_exit(tape: Tape, spec: str | None) -> RequestMatcher | None:
+    """`_matcher_or_exit` for a command that persists new exchanges: an assumed
+    redactor may be weaker than the recording's own, so it is refused."""
+    matcher, assumed = _matcher_or_exit(tape, spec)
+    if assumed:
+        _err(
+            "tape was recorded with a redactor, whose rules are never stored on a tape. A fork "
+            "saves new exchanges, so name it: --matcher module:fn (the same environment), or "
+            "--matcher tracefork.redact:safe_defaults if that was the recording's redactor"
+        )
+        raise typer.Exit(1)
+    return matcher
 
 
 # Every way a truncated/bit-corrupted tape (disk corruption, a crash
@@ -406,25 +411,22 @@ def replay(
     matcher, assumed = _matcher_or_exit(tape, matcher_spec)
     result = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
     result.certificate = certificate_from_verification(result, tape)
-    _finish_replay(tape_path, result, tape, matcher, assumed)
+    _finish_replay(tape_path, result, tape, assumed)
 
 
 def _finish_replay(
     tape_path: Path,
     result: VerificationResult,
     tape: Tape,
-    matcher: RequestMatcher | None,
     assumed: bool,
 ) -> None:
     """Print the `replay`/`verify` receipt and exit: 0 only for a real pass."""
     from tracefork.replay import ASSUMED_REDACTOR_NOTE
 
-    redactor = getattr(matcher, "redactor", None)
-    forensic = result.bit_exact and redactor is not None and redactor.content_redacted
-    _print_receipt(tape_path, result, tape, forensic=forensic)
+    _print_receipt(tape_path, result, tape)
     if assumed and not result.bit_exact:
         _err(ASSUMED_REDACTOR_NOTE)
-    raise typer.Exit(0 if result.bit_exact and not forensic else 1)
+    raise typer.Exit(0 if result.bit_exact and not result.forensic_only else 1)
 
 
 def _run_replay_check(fixtures_dir: Path) -> None:
@@ -501,7 +503,7 @@ def verify(
     matcher, assumed = _matcher_or_exit(tape, matcher_spec)
     result = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
     result.certificate = certificate_from_verification(result, tape)
-    _finish_replay(tape_path, result, tape, matcher, assumed)
+    _finish_replay(tape_path, result, tape, assumed)
 
 
 def _run_store_fsck(store_path: Path) -> None:
@@ -580,7 +582,7 @@ def fork(
                 typer.echo(warning)
 
         _refuse_content_redacted(parent_tape)
-        matcher, assumed = _matcher_or_exit(parent_tape, matcher_spec)
+        matcher = _fork_matcher_or_exit(parent_tape, matcher_spec)
 
         mutated_response = response_file.read_bytes()
 
@@ -605,7 +607,7 @@ def fork(
         except Exception as exc:
             violation = _confinement_violation_from(exc)
             if violation is None:
-                _exit_on_divergence(exc, assumed)
+                _exit_on_divergence(exc)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -635,8 +637,6 @@ def fork(
         typer.echo(f"  divergence_step {step}")
         typer.echo(f"  delta_exchanges {len(branch.delta_tape.exchanges)}")
         typer.echo(f"  description     {desc or '(none)'}\n")
-        if assumed:
-            _err(_ASSUMED_FORK_NOTE)
     finally:
         db.close()
 
@@ -727,7 +727,7 @@ def coalition_fork(
                 typer.echo(warning)
 
         _refuse_content_redacted(parent_tape)
-        matcher, assumed = _matcher_or_exit(parent_tape, matcher_spec)
+        matcher = _fork_matcher_or_exit(parent_tape, matcher_spec)
 
         agent_fn = _resolve_agent(agent)
 
@@ -746,7 +746,7 @@ def coalition_fork(
         except Exception as exc:
             violation = _confinement_violation_from(exc)
             if violation is None:
-                _exit_on_divergence(exc, assumed)
+                _exit_on_divergence(exc)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -783,8 +783,6 @@ def coalition_fork(
         typer.echo(f"  intervened_steps {list(branch.intervened_steps)}")
         typer.echo(f"  delta_exchanges  {len(branch.delta_tape.exchanges)}")
         typer.echo(f"  description      {desc or '(none)'}\n")
-        if assumed:
-            _err(_ASSUMED_FORK_NOTE)
     finally:
         db.close()
 
@@ -3229,6 +3227,18 @@ def session_cost(
     )
 
 
+def _exit_if_forensic_only(run_ids: list[str]) -> None:
+    """Session form of the `replay`/`verify` rule: content-redacted runs that
+    matched are not a pass."""
+    if not run_ids:
+        return
+    typer.echo(
+        f"  result       FORENSIC ONLY for {', '.join(run_ids)} (structure matched; message "
+        "content was redacted, so a changed prompt cannot be detected)\n"
+    )
+    raise typer.Exit(1)
+
+
 @session_app.command("divergence")
 def session_divergence(
     session_id: str = typer.Argument(..., help="Session id to check for divergence"),
@@ -3251,8 +3261,8 @@ def session_divergence(
     already use. A reachable run_id absent from the manifest is skipped, not
     crashed on.
 
-    Exits 1 iff a real divergence was found before the session was fully
-    consistent; 0 otherwise — including when every reachable tape was
+    Exits 1 if a real divergence was found, or if a replayed tape is
+    content-redacted (forensic only); 0 otherwise — including when every reachable tape was
     skipped for lack of a manifest entry (an honest no-op, not a false
     pass/fail).
     """
@@ -3289,6 +3299,7 @@ def session_divergence(
     typer.echo(f"  checked      {', '.join(result.checked_run_ids) or '(none)'}")
     typer.echo(f"  skipped      {', '.join(result.skipped_run_ids) or '(none)'}")
     if result.diverged_run_id is None:
+        _exit_if_forensic_only(result.forensic_only_run_ids)
         typer.echo("  result       no divergence\n")
         raise typer.Exit(0)
 
@@ -3372,8 +3383,8 @@ def session_replay_cmd(
     `session_ops.build_uniform_agent_manifest` +
     `session_replay.session_divergence_rollup`).
 
-    Exits 1 on a genuine divergence or an unknown session_id, 0 if every
-    reachable tape replayed bit-exact.
+    Exits 1 on a genuine divergence, a content-redacted (forensic-only) tape or
+    an unknown session_id, 0 if every reachable tape replayed bit-exact.
     """
 
     from tracefork import session_replay
@@ -3408,6 +3419,7 @@ def session_replay_cmd(
     typer.echo(f"  checked      {', '.join(result.checked_run_ids) or '(none)'}")
     typer.echo(f"  skipped      {', '.join(result.skipped_run_ids) or '(none)'}")
     if result.diverged_run_id is None:
+        _exit_if_forensic_only(result.forensic_only_run_ids)
         typer.echo("  result       every tape replayed bit-exact\n")
         raise typer.Exit(0)
 
@@ -3673,13 +3685,11 @@ def session_serve(
     uvicorn.run(fastapi_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 
 
-def _print_receipt(
-    tape_path: Path, result: VerificationResult, tape: Tape, *, forensic: bool = False
-) -> None:
+def _print_receipt(tape_path: Path, result: VerificationResult, tape: Tape) -> None:
     from tracefork.replay import DriftDoctor
 
     status = "PASS" if result.bit_exact else "FAIL"
-    if forensic:
+    if result.forensic_only:
         status = (
             "FORENSIC ONLY (structure matched; message content was redacted, "
             "so a changed prompt cannot be detected)"

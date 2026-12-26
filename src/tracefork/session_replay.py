@@ -30,7 +30,7 @@ resolution, for the CLI's `--agents-manifest <path.json>` surface.
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .replay import (
@@ -74,6 +74,8 @@ class SessionDivergenceResult:
     divergence: DivergenceReport | None = None
     # The diverging tape was replayed with an assumed `safe_defaults()` redactor.
     assumed_redactor: bool = False
+    # Checked tapes that matched but are content-redacted: not a pass.
+    forensic_only_run_ids: list[str] = field(default_factory=list)
 
 
 def session_divergence_rollup(
@@ -91,7 +93,9 @@ def session_divergence_rollup(
     `.divergence` carries the `DivergenceReport` (feed it to
     `replay.DriftDoctor.classify` for a `DriftCause`). Returns
     `diverged_run_id=None`/`divergence=None` when every mapped tape replayed
-    bit-exact (whether or not every reachable run_id had a mapping).
+    bit-exact (whether or not every reachable run_id had a mapping). A tape that
+    matched but is content-redacted is listed in `forensic_only_run_ids`; callers
+    must not report it as a pass.
 
     A reachable run_id with no `agent_fns` entry lands in
     `skipped_run_ids` and is neither loaded nor replayed — never a crash,
@@ -108,6 +112,7 @@ def session_divergence_rollup(
     order = store.session_tapes(session_id)
     checked: list[str] = []
     skipped: list[str] = []
+    forensic: list[str] = []
 
     for run_id in order:
         agent_fn = agent_fns.get(run_id)
@@ -122,6 +127,8 @@ def session_divergence_rollup(
             raise ProvenanceMismatchError(f"run {run_id!r}: {exc}") from exc
         result = ReplayVerifier(tape, agent_fn, matcher=tape_matcher).verify()
         checked.append(run_id)
+        if result.forensic_only:
+            forensic.append(run_id)
 
         if not result.bit_exact:
             return SessionDivergenceResult(
@@ -131,6 +138,7 @@ def session_divergence_rollup(
                 diverged_run_id=run_id,
                 divergence=result.divergence,
                 assumed_redactor=assumed,
+                forensic_only_run_ids=forensic,
             )
 
     return SessionDivergenceResult(
@@ -139,6 +147,7 @@ def session_divergence_rollup(
         skipped_run_ids=skipped,
         diverged_run_id=None,
         divergence=None,
+        forensic_only_run_ids=forensic,
     )
 
 

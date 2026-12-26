@@ -184,8 +184,12 @@ def test_safe_defaults_tape_passes_without_matcher(command):
     assert result.exit_code == 0, result.output
 
 
-@pytest.mark.parametrize("command", SPEND_COMMANDS)
-def test_safe_defaults_tape_forks_without_matcher(command, tail):
+FORK_COMMANDS = ["fork", "coalition-fork"]
+DEFAULT_MATCHER = ["--matcher", "tracefork.redact:safe_defaults"]
+
+
+@pytest.mark.parametrize("command", ["blame", "tournament"])
+def test_safe_defaults_tape_is_graded_without_matcher(command, tail):
     _saved(_record())
     result = _invoke(*_fork_commands(AGENT)[command])
     assert result.exit_code == 0, result.output
@@ -194,13 +198,31 @@ def test_safe_defaults_tape_forks_without_matcher(command, tail):
     assert TAIL_SECRET_TEXT in SEEN
 
 
-@pytest.mark.parametrize("command", ["fork", "coalition-fork"])
-def test_fork_delta_is_redacted_but_the_agent_sees_the_raw_tail(command, tail):
+def _branches() -> list:
+    store = TapeStore("store.db")
+    rows = store.list_branches("run")
+    store.close()
+    return rows
+
+
+@pytest.mark.parametrize("command", FORK_COMMANDS)
+def test_fork_refuses_an_assumed_redactor_before_any_tail_call(command, tail):
+    """A recording made with a stricter redactor must not be persisted through
+    `safe_defaults()`."""
     _saved(_record())
     result = _invoke(*_fork_commands(AGENT)[command])
+    assert result.exit_code == 1, result.output
+    assert "--matcher tracefork.redact:safe_defaults" in result.output
+    assert tail.calls == 0
+    assert _branches() == []
+
+
+@pytest.mark.parametrize("command", FORK_COMMANDS)
+def test_fork_delta_is_redacted_but_the_agent_sees_the_raw_tail(command, tail):
+    _saved(_record())
+    result = _invoke(*_fork_commands(AGENT)[command], *DEFAULT_MATCHER)
     assert result.exit_code == 0, result.output
     assert SEEN == [TAIL_SECRET_TEXT]
-    assert "safe_defaults() only" in result.output
     store = TapeStore("store.db")
     [row] = store.list_branches("run")
     delta = store.load_branch(row["branch_id"])["delta_tape"]
@@ -409,13 +431,92 @@ def test_session_with_wrong_redactor_is_a_clean_error(command):
     assert not Path("board.html").exists()
 
 
-@pytest.mark.parametrize("command", ["fork", "blame"])
-def test_session_fork_and_blame_without_matcher(command, tail):
+@pytest.mark.parametrize(("command", "matcher_args"), [("fork", DEFAULT_MATCHER), ("blame", [])])
+def test_session_fork_and_blame(command, matcher_args, tail):
     session_id = _session()
     _write_mutation()
     extra = ["--step", "0", "-r", "m.bytes"] if command == "fork" else ["--k", "1"]
     result = _invoke(
-        "session", command, session_id, "run", *extra, "-a", AGENT, "--store", "store.db"
-    )
+        "session", command, session_id, "run", *extra, "-a", AGENT, "--store", "store.db",
+        *matcher_args,
+    )  # fmt: skip
     assert result.exit_code == 0, result.output
     assert tail.calls > 0
+
+
+def test_session_fork_refuses_an_assumed_redactor(tail):
+    session_id = _session()
+    _write_mutation()
+    result = _invoke(
+        "session", "fork", session_id, "run", "--step", "0", "-r", "m.bytes",
+        "-a", AGENT, "--store", "store.db",
+    )  # fmt: skip
+    assert result.exit_code == 1, result.output
+    assert "--matcher" in result.output
+    assert tail.calls == 0
+
+
+# ── content-redacted tapes never publish a pass ─────────────────────────────
+
+CONTENT = ["--matcher", f"{MOD}:content_matcher"]
+
+
+def _content_session() -> str:
+    return _session(with_content_redaction())
+
+
+@pytest.mark.parametrize("command", ["replay", "divergence"])
+@pytest.mark.parametrize("spec", [AGENT, f"{MOD}:drifted"])
+def test_content_redacted_session_is_forensic_only(command, spec):
+    session_id = _content_session()
+    Path("agents.json").write_text(f'{{"run": "{spec}"}}')
+    # Only the redacted root: the identity child would catch the drift by itself.
+    args = _session_commands(session_id, spec)[command]
+    if command == "divergence":
+        Path("agents.json").write_text(f'{{"run": "{spec}"}}')
+    else:
+        store = TapeStore("store.db")
+        session_id = store.create_session(root_run_id="run")
+        store.close()
+        args = _session_commands(session_id, spec)[command]
+    result = _invoke(*args, *CONTENT)
+    assert result.exit_code == 1, result.output
+    assert "FORENSIC ONLY" in result.output
+    assert "bit-exact" not in result.output
+    assert "no divergence" not in result.output
+
+
+@pytest.mark.parametrize("command", ["receipt", "report", "board"])
+def test_content_redacted_artifacts_never_publish_bit_exact(command):
+    spec = f"{MOD}:drifted"
+    if command == "board":
+        session_id = _content_session()
+        args = _session_commands(session_id, spec)["board"]
+        Path("agents.json").write_text(f'{{"run": "{spec}"}}')
+        output = Path("board.html")
+    else:
+        path = _saved(_record(redactor=with_content_redaction()))
+        args = _commands(path, spec)[command]
+        output = Path("receipt.json" if command == "receipt" else "report.html")
+    result = _invoke(*args, *CONTENT)
+    assert result.exit_code == 0, result.output
+    written = output.read_text()
+    compact = written.replace(" ", "").replace("\n", "")
+    assert '"bit_exact":true' not in compact
+    assert '"forensic_only":true' in compact
+
+
+def test_replay_check_fails_a_content_redacted_fixture():
+    import json
+
+    # The corpus gate takes no --matcher, so a fixture that would otherwise pass
+    # is one whose requests are intact but whose stored content is marked redacted.
+    tape = _record()
+    tape.content_redacted = True
+    tape.save("f.tape.sqlite")
+    manifest = [{"name": "f", "tape": "f.tape.sqlite", "agent": AGENT, "digest": tape.digest()}]
+    Path("manifest.json").write_text(json.dumps(manifest))
+    for args in (["replay", "--check", "."], ["verify", "--corpus", "--corpus-dir", "."]):
+        result = _invoke(*args)
+        assert result.exit_code == 1, result.output
+        assert "forensic only" in result.output

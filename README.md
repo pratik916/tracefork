@@ -375,7 +375,10 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   bit-exact-replayable, content redaction is marked forensic-only. Request URLs are stored
   without userinfo, query or fragment. A tape never stores redactor rules: the CLI tries
   `safe_defaults()`, and `--matcher tracefork.redact:safe_defaults` (or your own
-  `module:function`) names the redactor explicitly, with the same environment.
+  `module:function`) names the redactor explicitly, with the same environment. `fork`,
+  `coalition-fork` and click-to-fork save new exchanges, so they never assume one:
+  the CLI needs `--matcher`, and click-to-fork answers 409. A content-redacted tape is
+  never reported as a passing replay.
 - **OTel / OpenInference interop** (`interop.py`) — export a run as a `gen_ai.*` trace or
   OpenInference dataset; ingest an external trace's step structure (blame-by-re-execution, not
   bit-exact replay).

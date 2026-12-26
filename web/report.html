@@ -679,7 +679,10 @@ function renderReplayBadge(data) {
     el.className = 'tag';
     return;
   }
-  if (replay.bit_exact) {
+  if (replay.forensic_only) {
+    el.textContent = `replay ${replay.matched}/${replay.total} forensic only`;
+    el.className = 'tag tag-warn';
+  } else if (replay.bit_exact) {
     el.textContent = `replay ${replay.matched}/${replay.total} bit-exact`;
     el.className = 'tag tag-pass';
   } else {

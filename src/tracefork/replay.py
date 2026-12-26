@@ -45,6 +45,7 @@ __all__ = [
     "AssumedRedactorError",
     "ASSUMED_REDACTOR_NOTE",
     "matcher_for_tape",
+    "is_forensic_only",
     "verify_for_artifact",
     "DivergenceReport",
     "VerificationResult",
@@ -80,6 +81,13 @@ ASSUMED_REDACTOR_NOTE = (
     "safe_defaults() was tried. If another redactor was used, pass --matcher module:fn "
     "(a function returning it) with the same environment."
 )
+
+
+def is_forensic_only(tape: Tape, matcher: RequestMatcher | None) -> bool:
+    """True when stored content is placeholders, so matching every request cannot
+    show that a prompt is unchanged and no replay of `tape` may count as a pass."""
+    redactor = getattr(matcher, "redactor", None)
+    return tape.content_redacted or bool(getattr(redactor, "content_redacted", False))
 
 
 class AssumedRedactorError(RuntimeError, TraceforkError):
@@ -146,6 +154,8 @@ class VerificationResult:
     # Never set by `ReplayVerifier.verify()` itself, so every existing caller
     # of `verify()` sees byte-identical `VerificationResult` behavior.
     certificate: ReplayCertificate | None = None
+    # Every request matched, but `is_forensic_only` holds: not a pass.
+    forensic_only: bool = False
 
 
 class _LastRequestTransport(httpx2.BaseTransport):
@@ -237,6 +247,7 @@ class ReplayVerifier:
             recorded_fingerprint=recorded_fp,
             replayed_fingerprint=replayed_fp,
             divergence=divergence,
+            forensic_only=bit_exact and is_forensic_only(self._tape, self._matcher),
         )
 
     def _check_provenance(self) -> None:
@@ -309,7 +320,8 @@ class DriftDoctor:
 def verification_result_to_dict(result: VerificationResult) -> dict[str, Any]:
     """JSON-safe view of a `VerificationResult` for the web report / CLI —
     the replay-report data `report.py`'s `_tape_to_data` embeds as
-    `data["replay"]`."""
+    `data["replay"]`. A forensic-only result is published with `bit_exact`
+    false and `forensic_only` true."""
     divergence: dict[str, Any] | None = None
     if result.divergence is not None:
         cause = DriftDoctor.classify(result.divergence)
@@ -323,13 +335,16 @@ def verification_result_to_dict(result: VerificationResult) -> dict[str, Any]:
                 else None
             ),
         }
-    return {
-        "bit_exact": result.bit_exact,
+    data: dict[str, Any] = {
+        "bit_exact": result.bit_exact and not result.forensic_only,
         "matched": result.matched,
         "total": result.total,
         "fingerprints_match": result.fingerprints_match,
         "divergence": divergence,
     }
+    if result.forensic_only:
+        data["forensic_only"] = True
+    return data
 
 
 @dataclass
@@ -394,6 +409,8 @@ def run_fixture_corpus_check(fixtures_dir: Path) -> CorpusCheckResult:
         elif not verification.bit_exact:
             hint = verification.divergence.cause_hint if verification.divergence else "unknown"
             reason = f"replay not bit-exact: {hint}"
+        elif verification.forensic_only:
+            reason = "forensic only: content was redacted, so a changed prompt cannot be detected"
         elif actual_digest != expected_digest:
             reason = f"digest mismatch: expected {expected_digest[:12]}…, got {actual_digest[:12]}…"
         else:
