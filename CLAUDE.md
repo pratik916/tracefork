@@ -69,7 +69,10 @@ The product lives in `src/tracefork/`:
   `_idempotency_key` uuid real and unrecorded (a header, never matched or stored), so the log
   holds only the agent's draws. `replay_nondet(draws, provenance)` sets the flag from the
   tape's `sdk_ids_excluded` marker; unmarked (older) tapes keep the mixed log and its in-step
-  consumption, and cannot be read directly with `ReplayNondet`. `get_env(name,
+  consumption, and cannot be read directly with `ReplayNondet`. A tape that never logged
+  uuids (`covers_uuids` false: no marker, no uuid draw, not `Recorder`'s) is replayed by the
+  adapters with `uuid4` left real. `UuidPatch(packages=)` also rebinds a module-level
+  `from uuid import uuid4` under those packages, and restores safely out of order. `get_env(name,
   default=None)` logs a NUL-joined `"{flag}\0{name}\0{value}"` string so an unset variable
   round-trips distinctly from `""` and `ReplayNondet.get_env` can assert the replayed call
   names the SAME variable the tape recorded. `read_file(path)` pre-checks
@@ -978,7 +981,15 @@ The product lives in `src/tracefork/`:
 - `adapters/` — opt-in framework adapters (`bind()` routes a framework's LLM client
   through the *existing* `TraceforkTransport`/`NondetSource`; `on_step()` maps a
   framework callback/event to a neutral `Step`/`StepDAG` overlay — observer-only,
-  never a second capture path). `base.py` owns the protocol/registry;
+  never a second capture path). `base.py` owns the protocol/registry, the shared SDK-client
+  injection (`sdk_transports`/`inject_sdk_clients`: sync vs async is read from the client's own
+  HTTP client; in record mode a missing side raises only if used) and `_bind_nondet`: with
+  `patch_uuid=True` record logs `uuid4` draws (only on an empty or already-marked tape, never
+  twice inside a `Recorder`) and replay serves them, so `teardown()` follows either mode
+  (`adk.py`/`crewai.py` do not log on record yet). `openai_agents.py`'s `uuid_packages =
+  ("agents",)` covers the SDK's random `prompt_cache_key`, and `bind_default_client` needs
+  `adapter=` for it. `pydantic_ai.py` writes `Provider._client` (`client` is read-only) and
+  shadows `_set_http_client` so re-entering the agent cannot swap the injected client out;
   `langchain.py` (`ChatOpenAI`/`ChatAnthropic` + a tape-backed LangGraph
   checkpointer), `openai_agents.py` (defensive client-attribute injection +
   `agents.set_default_openai_client()` + a `TracingProcessor`),
