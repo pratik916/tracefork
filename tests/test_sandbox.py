@@ -203,17 +203,22 @@ def test_api_error_shows_type_and_status_only(backend):
     assert "echoed-secret" not in str(caught.value)
 
 
-def test_time_spent_in_model_calls_does_not_count_against_the_timeout(backend):
+def test_time_spent_in_model_calls_does_not_count_against_the_timeout(monkeypatch):
     class Slow(ScriptedFakeLLM):
         def handle_request(self, request):
-            time.sleep(4)
+            time.sleep(3)
             return super().handle_request(request)
 
+    # A stand-in child starts at once, so the timeout can be short and still not
+    # depend on how long a real one takes to import.
+    monkeypatch.setenv("TF_SB_MODE", "two_requests")
+    monkeypatch.setenv("TF_SB_BODY", build_tape().exchanges[0][0].decode())
     branch = _fork(
-        sandbox_agents.conversation_agent,
-        step=1,
+        sandbox_agents.hostile_agent,
         post_fork_transport=Slow(list(TAIL)),
-        sandbox=SandboxOptions(timeout_s=3),
+        sandbox=SandboxOptions(
+            timeout_s=2, pass_env=("TF_SB_MODE", "TF_SB_BODY"), backend=StandIn()
+        ),
     )
     assert branch.tail_recorded == 1
 

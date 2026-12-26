@@ -15,6 +15,17 @@ def _frame(header: bytes, body: bytes = b"") -> bytes:
     return struct.pack(">II", len(header), len(body)) + header + body
 
 
+def _frames(data: bytes) -> int:
+    """How many whole frames `data` holds."""
+    count = 0
+    while len(data) >= 8:
+        header, body = struct.unpack_from(">II", data)
+        if len(data) < 8 + header + body:
+            break
+        data, count = data[8 + header + body :], count + 1
+    return count
+
+
 def misbehave(mode: str, wfd: int) -> None:
     def send(data: bytes) -> None:
         view = memoryview(data)
@@ -64,6 +75,16 @@ def misbehave(mode: str, wfd: int) -> None:
     }
     if mode in frames:
         send(_frame(frames[mode], b"[]" if mode == "forged_draws" else b""))
+    if mode == "two_requests":  # well behaved: each request answered, then done
+        body, pipe = os.environ["TF_SB_BODY"].encode(), int(sys.argv[1])
+        header = request()
+        replies = b""
+        for answered in range(1, 3):
+            send(struct.pack(">II", len(header), len(body)) + header + body)
+            while _frames(replies) < answered + 1:  # `init` is the first frame
+                replies += os.read(pipe, 65536)
+        send(_frame(b'{"kind":"done","served":null}'))
+        os._exit(0)
     if mode == "pickle":
         # A pickle that would create a file if anything ever loaded it.
         payload = b"cposix\nsystem\n(S'touch " + os.environ["TF_SB_OUT"].encode() + b"'\ntR."
