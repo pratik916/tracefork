@@ -28,8 +28,8 @@ experiments without cross-scenario masking:
                           either one and the failure reverts). This is the
                           fixture's necessary-not-sufficient case.
 
-                          It also surfaces a HONEST, documented LIMITATION:
-                          `shapley_rank`'s necessity check is a
+                          It also surfaces a HONEST, documented LIMITATION of
+                          the DEFAULT walk: `shapley_rank`'s necessity check is a
                           TEMPORAL-ORDER-RESTRICTED Shapley walk with exactly
                           one valid permutation (see its docstring) rather
                           than an average over permutations, so it can only
@@ -42,6 +42,10 @@ experiments without cross-scenario masking:
                           reads `necessity=False` despite being genuinely
                           necessary. This is exercised, not hidden, by
                           `tests/test_competing_faults.py::test_temporal_order_undercredits_the_earlier_half_of_a_conjunction`.
+                          `shapley_rank(detect_conjunctions=True)` closes it with
+                          an opt-in but-for check: step3 reads `necessity=True`
+                          (its `shapley_value` stays 0.0) and the inert steps
+                          before it do not. `tracefork bench` runs this mode.
 
   SCENARIO_ALL          -- all four fault roles active at once: ROOT alone
                           already determines failure (an over-determined
@@ -79,7 +83,7 @@ tapes through the existing `transport.py`/`tape.py` seam -- nothing here
 patches or extends those files.
 
 `build_concurrent_gate_payload_tape` / `run_shapley_concurrent`
-(`tracefork-bge.10`) answer the GATE_PAYLOAD limitation above directly: they
+(`tracefork-bge.10`) answer the default walk's GATE_PAYLOAD limitation a second way: they
 record the SAME GATE/PAYLOAD conjunction through `AsyncTraceforkTransport`
 with the two halves dispatched via a genuine `asyncio.gather` -- neither's
 request depends on the other's not-yet-returned reply -- so `tape.async_batches`
@@ -287,7 +291,13 @@ def build_competing_fault_tape() -> Tape:
     return tape
 
 
-def run_shapley(active: frozenset[StepRole], *, k: int = 3, m_samples: int = 2) -> ShapleyReport:
+def run_shapley(
+    active: frozenset[StepRole],
+    *,
+    k: int = 3,
+    m_samples: int = 2,
+    detect_conjunctions: bool = False,
+) -> ShapleyReport:
     """Record a fresh clean tape and run `BlameEngine.shapley_rank` over it
     with only `active`'s roles lit up. `budget_usd` is generous and fixed:
     this fixture is offline/$0 regardless (every tail is a fake transport)."""
@@ -302,6 +312,7 @@ def run_shapley(active: frozenset[StepRole], *, k: int = 3, m_samples: int = 2) 
         k=k,
         m_samples=m_samples,
         budget_usd=1_000_000.0,
+        detect_conjunctions=detect_conjunctions,
     )
 
 
@@ -310,7 +321,7 @@ def run_shapley(active: frozenset[StepRole], *, k: int = 3, m_samples: int = 2) 
 # The fixture above chains every turn's request through the full prior
 # transcript, so GATE (step3) and PAYLOAD (step4) are only NOMINALLY
 # concurrent -- `shapley_rank`'s single fixed ordering necessarily
-# under-credits the earlier half (see module docstring). Here the SAME
+# under-credits the earlier half by default (see module docstring). Here the SAME
 # conjunction is recorded with the two halves genuinely racing (a real
 # `asyncio.gather`, neither depending on the other's reply), so
 # `tape.async_batches` carries a REAL batch entry for the pair -- the input

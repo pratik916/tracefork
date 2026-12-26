@@ -240,3 +240,26 @@ def test_sequential_gate_payload_limitation_is_unaffected_by_the_fix():
     payload = _by_step(report, 4)
     assert gate.necessity is False
     assert payload.necessity is True
+
+
+# ── detect_conjunctions=True: the opt-in but-for check ─────────────────────
+
+
+def test_conjunction_check_credits_both_halves_and_no_inert_step():
+    report = run_shapley(SCENARIO_GATE_PAYLOAD, detect_conjunctions=True)
+    assert _by_step(report, 3).necessity is True
+    assert _by_step(report, 4).necessity is True
+    for inert in (0, 1, 2, 5):
+        assert _by_step(report, inert).necessity is False, f"step {inert} is inert"
+        assert _by_step(report, inert).but_for_score in (None, 0.0)
+    assert report.conjunction == (3, 4)
+
+
+@pytest.mark.parametrize("scenario", [SCENARIO_ROOT_ECHO, SCENARIO_ALL], ids=["echo", "all"])
+def test_conjunction_check_adds_no_credit_and_no_trials_when_the_root_is_the_pivot(scenario):
+    off = run_shapley(scenario)
+    on = run_shapley(scenario, detect_conjunctions=True)
+    for step in (1, 3, 4):
+        assert _by_step(on, step).necessity is False
+    assert on.total_forks == off.total_forks
+    assert on.conjunction == ()

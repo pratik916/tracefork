@@ -115,6 +115,14 @@ def test_n_way_conjunction_earlier_parts_never_necessary_or_sufficient():
         assert r.shapley_value == 0.0
 
 
+@pytest.mark.parametrize("arity", [2, 3, 4, 5], ids=lambda a: f"arity={a}")
+def test_n_way_conjunction_every_part_is_necessary_with_the_but_for_check(arity):
+    result = run_n_way_conjunction(arity, k=3, m_samples=2, detect_conjunctions=True)
+    assert all(_by_step(result.report, i).necessity for i in range(arity))
+    assert result.report.conjunction == tuple(range(arity))
+    assert result.matches_expected()
+
+
 def test_n_way_conjunction_rejects_arity_below_two():
     with pytest.raises(ValueError):
         run_n_way_conjunction(1)

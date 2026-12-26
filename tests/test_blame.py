@@ -1147,6 +1147,240 @@ def test_async_batches_credits_both_halves_of_a_symmetric_conjunction(m_samples)
     assert payload.shapley_value == pytest.approx(0.5)
 
 
+# ── detect_conjunctions: the opt-in but-for check ──────────────────────────
+
+
+def _conjunction_report(**kwargs):
+    kwargs.setdefault("perturb_factory", _and_conjunction_perturb_factory)
+    kwargs.setdefault("k", 1)
+    kwargs.setdefault("m_samples", 2)
+    return BlameEngine.shapley_rank(
+        _record_and_conjunction(),
+        _and_conjunction_agent,
+        StringMatchOracle(success_re=r"SUCCESS", failure_re=r"FAIL"),
+        **kwargs,
+    )
+
+
+def _step(report, i):
+    return next(r for r in report.results if r.step_index == i)
+
+
+@pytest.mark.parametrize("m_samples", [1, 2, 4])
+def test_conjunction_check_credits_both_halves_on_a_sequential_tape(m_samples):
+    report = _conjunction_report(m_samples=m_samples, detect_conjunctions=True)
+    gate = _step(report, 0)
+    assert gate.necessity is True
+    assert _step(report, 1).necessity is True
+    assert gate.shapley_value == 0.0
+    assert gate.but_for_score == 1.0
+    assert gate.necessity_score == 1.0
+    assert "not the cause" not in gate.interpretation
+    assert report.conjunction == (0, 1)
+
+
+def test_conjunction_check_is_off_by_default():
+    omitted = _conjunction_report()
+    off = _conjunction_report(detect_conjunctions=False)
+    assert omitted == off
+    assert omitted.conjunction == ()
+    assert all(r.but_for_score is None for r in omitted.results)
+    tape = _record_and_conjunction()
+    assert BudgetGovernor.estimate(tape, k=2, coalition_samples=2) == BudgetGovernor.estimate(
+        tape, k=2, coalition_samples=2, detect_conjunctions=False
+    )
+
+
+def _chain_agent(n: int):
+    def agent(client: anthropic.Anthropic) -> str:
+        messages: list[dict] = [{"role": "user", "content": "start"}]
+        text = ""
+        for turn in range(n):
+            resp = client.messages.create(
+                model="claude-sonnet-4-6", max_tokens=100, messages=list(messages)
+            )
+            text = resp.content[0].text
+            messages.append({"role": "assistant", "content": text})
+            if turn < n - 1:
+                messages.append({"role": "user", "content": "next"})
+        return text
+
+    return agent
+
+
+def _record_chain(n: int) -> Tape:
+    tape = Tape()
+    fake = ScriptedFakeLLM([NEUTRAL_RESP] * (n - 1) + [SUCCESS_RESP])
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.Client(transport=TraceforkTransport("record", tape, fake)),
+        max_retries=0,
+    )
+    _chain_agent(n)(client)
+    return tape
+
+
+class _RuleTail(httpx2.BaseTransport):
+    """FAIL iff `fails(request body)`; counts every real (billed) tail call."""
+
+    def __init__(self, fails, calls: list[int]) -> None:
+        self._fails = fails
+        self._calls = calls
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        self._calls.append(1)
+        content = FAIL_RESP if self._fails(request.content) else SUCCESS_RESP
+        return httpx2.Response(200, headers={"content-type": "application/json"}, content=content)
+
+
+def _chain_factory(marked: tuple[int, ...], fails, calls: list[int]):
+    def factory(step_idx: int) -> tuple[bytes, object]:
+        resp = make_text_response(f"<m{step_idx}>") if step_idx in marked else NEUTRAL_RESP
+        return resp, _RuleTail(fails, calls)
+
+    return factory
+
+
+def _all_marks(*steps: int):
+    return lambda body: all(f"<m{s}>".encode() in body for s in steps)
+
+
+def _chain_report(n: int, marked: tuple[int, ...], fails, calls: list[int], **kwargs):
+    kwargs.setdefault("k", 1)
+    kwargs.setdefault("m_samples", 2)
+    return BlameEngine.shapley_rank(
+        _record_chain(n),
+        _chain_agent(n),
+        StringMatchOracle(success_re=r"SUCCESS", failure_re=r"FAIL"),
+        perturb_factory=_chain_factory(marked, fails, calls),
+        budget_usd=1_000_000.0,
+        **kwargs,
+    )
+
+
+def test_conjunction_estimate_is_an_upper_bound_on_real_tail_calls():
+    n = 8
+    tape = _record_chain(n)
+    price = BudgetGovernor.estimate(tape, k=1).est_usd / sum(n - 1 - i for i in range(n))
+    exceeded_default = False
+    cases = [((0, p), None) for p in range(1, n - 1)]
+    cases += [((0, 3), [[2, 3]]), ((0, 1, 2, 3), [[2, 3, 4]])]
+    for marked, batches in cases:
+        calls: list[int] = []
+        report = _chain_report(
+            n,
+            marked,
+            _all_marks(*marked),
+            calls,
+            k=2,
+            async_batches=batches,
+            detect_conjunctions=True,
+        )
+        on = BudgetGovernor.estimate(
+            tape,
+            k=2,
+            coalition_samples=2,
+            async_batches=batches,
+            detect_conjunctions=True,
+        )
+        off = BudgetGovernor.estimate(tape, k=2, coalition_samples=2, async_batches=batches)
+        assert set(marked) <= set(report.conjunction)
+        assert len(calls) <= round(on.est_usd / price), (marked, batches)
+        assert report.total_forks <= on.n_forks
+        exceeded_default |= len(calls) > round(off.est_usd / price)
+    assert exceeded_default  # the new term is needed, not just slack
+
+
+def test_conjunction_check_pins_the_recorded_bytes_without_extra_tail_calls(monkeypatch):
+    from tracefork.fork import ForkEngine
+
+    seen: list[dict[int, bytes]] = []
+    original = ForkEngine.fork_coalition
+
+    def _spy(tape, spec, *args, **kwargs):
+        branch = original(tape, spec, *args, **kwargs)
+        seen.append({iv.step: iv.mutated_response for iv in spec.interventions})
+        assert len(branch.delta_tape.exchanges) == len(tape.exchanges) - spec.first_step
+        assert branch.tail_recorded == len(tape.exchanges) - spec.first_step - len(seen[-1])
+        return branch
+
+    monkeypatch.setattr(ForkEngine, "fork_coalition", staticmethod(_spy))
+    _conjunction_report(m_samples=1, detect_conjunctions=True)
+    reverted = seen[-1]  # walk, then control, then one reverted trial
+    assert sorted(reverted) == [0, 1]
+    assert reverted[0] == _record_and_conjunction().exchange(0)[1] == NEUTRAL_RESP
+    assert reverted[1] != NEUTRAL_RESP
+    assert seen[-2][0] != NEUTRAL_RESP
+
+
+def test_conjunction_check_budget_raises_before_any_trial():
+    tape = _record_and_conjunction()
+    off = BudgetGovernor.estimate(tape, k=1, coalition_samples=2)
+    on = BudgetGovernor.estimate(tape, k=1, coalition_samples=2, detect_conjunctions=True)
+    assert off.est_usd < on.est_usd
+    budget = (off.est_usd + on.est_usd) / 2
+    _conjunction_report(budget_usd=budget)
+
+    def _never(step_idx: int) -> tuple[bytes, object]:
+        raise AssertionError("no trial may run")
+
+    with pytest.raises(BudgetExceededError):
+        _conjunction_report(budget_usd=budget, detect_conjunctions=True, perturb_factory=_never)
+
+
+@pytest.mark.parametrize("broken", ["control", "reverted"])
+def test_conjunction_check_gives_no_credit_on_undefined_trials(monkeypatch, broken):
+    original = BlameEngine._run_coalition_trials
+    walk_calls = 3  # one per step per repeat, m_samples=1
+    seen: list[int] = []
+
+    def _spy(*args, **kwargs):
+        tally = original(*args, **kwargs)
+        seen.append(1)
+        is_control = len(seen) == walk_calls + 1
+        is_reverted = bool(kwargs.get("pinned"))
+        if (broken == "control" and is_control) or (broken == "reverted" and is_reverted):
+            return type(tally)(undefined=1)
+        return tally
+
+    monkeypatch.setattr(BlameEngine, "_run_coalition_trials", staticmethod(_spy))
+    report = _conjunction_report(m_samples=1, detect_conjunctions=True)
+    assert _step(report, 0).but_for_score is None
+    assert _step(report, 0).necessity is False
+    assert report.conjunction == ()
+
+
+def test_conjunction_check_leaves_interchangeable_causes_uncredited():
+    def fails(body: bytes) -> bool:
+        return (b"<m0>" in body or b"<m1>" in body) and b"<m2>" in body
+
+    report = _chain_report(4, (0, 1, 2), fails, [], detect_conjunctions=True)
+    assert _step(report, 0).necessity is False
+    assert _step(report, 1).necessity is False
+    assert _step(report, 2).necessity is True
+    assert report.conjunction == ()
+
+
+def test_conjunction_check_credits_an_earlier_step_before_an_async_batch():
+    report = _chain_report(
+        5, (0, 2), _all_marks(0, 2), [], async_batches=[[2, 3]], detect_conjunctions=True
+    )
+    assert _step(report, 0).necessity is True
+    assert _step(report, 0).but_for_score == 1.0
+    assert _step(report, 1).necessity is False
+    assert _step(report, 3).necessity is False
+    assert report.conjunction == (0, 2)
+
+
+def test_conjunction_check_progress_ticks_match_total_forks():
+    ticks: list[tuple[int, int]] = []
+    report = _conjunction_report(
+        k=2, detect_conjunctions=True, progress=lambda c, t: ticks.append((c, t))
+    )
+    assert [c for c, _ in ticks] == list(range(1, report.total_forks + 1))
+    assert all(c <= t for c, t in ticks)
+
+
 # ── request matcher (canonicalizing / redacting parent tapes) ────────────────
 #
 # `BlameEngine.rank()`/`shapley_rank()` fork every candidate step through

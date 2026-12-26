@@ -494,7 +494,9 @@ class ShapleyResult:
     # Necessity: would reverting step i's perturbation (dropping the coalition
     # back to the smaller prefix) restore the parent outcome? Read off the same
     # marginal jump: necessity_score IS the shapley_value (how much the
-    # coalition's flip-rate falls if step i is reverted).
+    # coalition's flip-rate falls if step i is reverted). Under
+    # `detect_conjunctions=True`, a step tested by the but-for check instead
+    # gets max(shapley_value, but_for_score).
     necessity: bool = False
     necessity_score: float = 0.0
     # Sufficiency: does injecting ONLY step i into an otherwise-clean run flip
@@ -502,6 +504,9 @@ class ShapleyResult:
     # per-step trial, reused rather than recomputed).
     sufficiency: bool = False
     sufficiency_score: float = 0.0
+    # How much the failing prefix's flip-rate falls when ONLY this step is put
+    # back to its recorded response. `None` means not tested.
+    but_for_score: float | None = None
 
 
 @dataclass
@@ -514,6 +519,9 @@ class ShapleyReport:
     est_cost_usd: float = 0.0
     confidence: float = 0.95
     confinement_risk: ConfinementRisk | None = None
+    # "Conjunction detected": the credited conjuncts plus the pivot block's
+    # necessary members, sorted. Empty if the but-for check credited nothing.
+    conjunction: tuple[int, ...] = ()
 
     def top(self) -> ShapleyResult | None:
         """Highest-Shapley-value step (argmax accessor, mirrors BlameReport.top())."""
@@ -634,6 +642,7 @@ class BudgetGovernor:
         cost_per_fork_usd: float | None = None,
         coalition_samples: int = 0,
         async_batches: list[list[int]] | None = None,
+        detect_conjunctions: bool = False,
     ) -> BlameEstimate:
         """Estimate the dollar cost of a blame run.
 
@@ -666,14 +675,30 @@ class BudgetGovernor:
         (a sum of individually-inflated terms) is never larger than this
         formula's own (uniformly-inflated) sum. Real spend never outruns this
         pre-flight estimate.
+
+        ``detect_conjunctions`` adds ``shapley_rank``'s but-for phase. It tests
+        one pivot: with ``c`` steps in the failing prefix, each repeat makes at
+        most ``c + 1`` coalition evaluations (a control plus one per candidate),
+        each with at most ``n - c`` tail calls. The pivot is unknown before the
+        run, so the term takes the worst ``c``: ``(n + 1)`` evaluations for the
+        fork count and ``max((c + 1) * (n - c))`` billed calls, both times
+        ``coalition_samples * k``. It is not multiplied by the batch factor.
         """
         n_candidates = len(tape.exchanges)
         multiplier = 1 + max(0, coalition_samples) * _block_cost_factor(async_batches)
         n_forks = n_candidates * k * multiplier
+        but_for_trials = 0
+        if detect_conjunctions and coalition_samples > 0 and n_candidates >= 2:
+            but_for_trials = coalition_samples * k
+        n_forks += but_for_trials * (n_candidates + 1)
         if cost_per_fork_usd is not None:
             est_usd = n_forks * cost_per_fork_usd
         else:
             billed_calls = sum(n_candidates - 1 - i for i in range(n_candidates)) * k * multiplier
+            if but_for_trials:
+                billed_calls += but_for_trials * max(
+                    (c + 1) * (n_candidates - c) for c in range(2, n_candidates + 1)
+                )
             resolved_model = model or _detect_model(tape)
             in_rate, out_rate = pricing.get_rates(resolved_model)
             cache_read_rate, cache_write_rate = pricing.get_cache_rates(resolved_model)
@@ -695,6 +720,7 @@ class BudgetGovernor:
         coalition_samples: int = 0,
         async_batches: list[list[int]] | None = None,
         confinement: ConfinementSpec | None = None,
+        detect_conjunctions: bool = False,
     ) -> ConfinementRisk:
         """Disclose the projected trial count and confinement status of a
         prospective blame run — pure disclosure, never a gate: unlike
@@ -710,7 +736,11 @@ class BudgetGovernor:
         CLI-echoable phrase spelling out the risk.
         """
         projected_trials = BudgetGovernor.estimate(
-            tape, k=k, coalition_samples=coalition_samples, async_batches=async_batches
+            tape,
+            k=k,
+            coalition_samples=coalition_samples,
+            async_batches=async_batches,
+            detect_conjunctions=detect_conjunctions,
         ).n_forks
         confined = confinement is not None
         if confined:
@@ -1118,6 +1148,7 @@ class BlameEngine:
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
         on_trial: Callable[[], None] | None = None,
+        pinned: frozenset[int] = frozenset(),
     ) -> _StepTally:
         """Run ``k`` coalition-fork trials for ``steps`` (a joint intervention
         set) and tally FLIP/NO_FLIP/UNDEFINED exactly like ``_run_trial``,
@@ -1139,6 +1170,11 @@ class BlameEngine:
         — a zero-argument tick, since the running-count/total bookkeeping
         belongs to the caller (`shapley_rank`), which spans many
         `_run_coalition_trials` calls under one shared total.
+
+        A member in ``pinned`` stays in the coalition but is forced to its
+        RECORDED response. Dropping it instead would send it to the live tail:
+        an extra billed call, and a regenerated reply that could itself change
+        the outcome. ``perturb_factory`` is still called for it.
         """
         tally = _StepTally()
         ordered = tuple(sorted(steps))
@@ -1146,7 +1182,10 @@ class BlameEngine:
         for _trial in range(k):
             try:
                 per_step = {s: perturb_factory(s) for s in ordered}
-                interventions = tuple(StepIntervention(s, per_step[s][0]) for s in ordered)
+                interventions = tuple(
+                    StepIntervention(s, tape.exchange(s)[1] if s in pinned else per_step[s][0])
+                    for s in ordered
+                )
                 tail_transport = cast("httpx2.BaseTransport | None", per_step[top_step][1])
                 spec = CoalitionSpec(interventions=interventions)
                 try:
@@ -1202,6 +1241,7 @@ class BlameEngine:
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
         progress: Callable[[int, int], None] | None = None,
+        detect_conjunctions: bool = False,
     ) -> ShapleyReport:
         """Temporal (order-restricted) Shapley blame — additive to `rank()`.
 
@@ -1224,10 +1264,31 @@ class BlameEngine:
         later request), so that restriction admits exactly ONE valid ordering
         — `(0, 1, ..., n-1)` — collapsing the usual multi-permutation
         Monte-Carlo estimator to a telescoping walk: `phi_i = v({0..i}) −
-        v({0..i-1})`. This is the ONE documented blind spot such a tape has:
-        for a SYMMETRIC two-part AND-conjunction, this single-ordering walk
-        can only detect the marginal contribution of the LATER-joining half
-        (see `competing_faults.py`'s module docstring for the concrete case).
+        v({0..i-1})`. This is the ONE documented blind spot of that default
+        walk: for a SYMMETRIC two-part AND-conjunction, it can only detect the
+        marginal contribution of the LATER-joining half (see
+        `competing_faults.py`'s module docstring for the concrete case).
+        `detect_conjunctions=True` (below) closes it.
+
+        `detect_conjunctions` (default `False`: results and cost unchanged)
+        adds a second phase after the walk, a but-for check. The PIVOT is the
+        block with the largest jump in flip-rate (earliest on ties); nothing
+        runs if that jump is below `necessity_threshold`. With `S` = every step
+        up to and including the pivot, each repeat evaluates a fresh control
+        `v(S)` (never the walk's value, which was selected for being high) and
+        then `v(S)` with one candidate step at a time put back to its recorded
+        response. Candidates are the steps of `S` whose `phi` is below the
+        threshold. A step whose reversion lowers the flip-rate by at least
+        `necessity_threshold` (`but_for_score`) is marked necessary, and listed
+        in `ShapleyReport.conjunction`.
+
+        What that measures: but-for necessity relative to the failing prefix.
+        It is NOT a Shapley value: `shapley_value`, its CI and the efficiency
+        axiom stay temporal, so only `necessity`/`necessity_score` widen.
+        Interchangeable causes stay uncredited (in `(a OR b) AND c`, reverting
+        `a` alone does not restore the run), only one pivot is tested, and the
+        threshold applies to a point estimate, so a stochastic agent with very
+        small `k`/`m_samples` can be noisy.
 
         `async_batches` (default `None`, pass `tape.async_batches`) closes that
         gap for tapes recorded through `AsyncTraceforkTransport`: a batch's
@@ -1273,7 +1334,8 @@ class BlameEngine:
         Cost is `(1 + m_samples)` times a single `rank()` pass (one pass for
         sufficiency, `m_samples` for the coalition walk; the walk term is
         further multiplied by the largest `b!` over `async_batches` as a loose
-        upper bound); `BudgetGovernor.estimate(
+        upper bound), plus, under `detect_conjunctions`, the but-for term (see
+        `estimate`); `BudgetGovernor.estimate(
         ..., coalition_samples=m_samples)` prices the whole run before any spend,
         and this raises the same `BudgetExceededError` `rank()` does if it's over
         `budget_usd`.
@@ -1305,7 +1367,8 @@ class BlameEngine:
         where `total` is this call's own `BudgetGovernor.estimate(...,
         coalition_samples=m_samples, async_batches=async_batches).n_forks`
         (exact for the common `async_batches=None` case; a documented loose
-        upper bound otherwise, same as `confinement_risk`'s `projected_trials`
+        upper bound otherwise or under `detect_conjunctions`, same as
+        `confinement_risk`'s `projected_trials`
         — see `estimate`'s own docstring). A single shared counter against one
         shared total, not two separately-scaled progress bars.
         """
@@ -1314,7 +1377,11 @@ class BlameEngine:
             return ShapleyReport(results=[], n_permutation_samples=m_samples, k=k, total_forks=0)
 
         est = BudgetGovernor.estimate(
-            tape, k=k, coalition_samples=m_samples, async_batches=async_batches
+            tape,
+            k=k,
+            coalition_samples=m_samples,
+            async_batches=async_batches,
+            detect_conjunctions=detect_conjunctions,
         )
         if est.est_usd > budget_usd:
             raise BudgetExceededError(
@@ -1328,6 +1395,7 @@ class BlameEngine:
             coalition_samples=m_samples,
             async_batches=async_batches,
             confinement=confinement,
+            detect_conjunctions=detect_conjunctions,
         )
 
         # A single running counter shared by BOTH phases below (the
@@ -1371,7 +1439,7 @@ class BlameEngine:
         # the exact pre-existing behavior, unconditionally.
         blocks = _batch_blocks(n, async_batches)
 
-        def _v(steps: tuple[int, ...]) -> float:
+        def _v(steps: tuple[int, ...], pinned: frozenset[int] = frozenset()) -> float:
             """`_run_coalition_trials`'s flip-rate for coalition `steps`,
             counting its forks toward the run's total. Reused unchanged; the
             SET is all that matters (it sorts its own argument internally)."""
@@ -1389,6 +1457,7 @@ class BlameEngine:
                 confinement,
                 matcher,
                 on_trial=_tick if progress is not None else None,
+                pinned=pinned,
             )
             coalition_forks += k
             return tally.flips / tally.valid if tally.valid > 0 else math.nan
@@ -1439,6 +1508,35 @@ class BlameEngine:
                 coalition |= set(block)
                 base_flip_rate = block_full_flip_rate
 
+        but_for: dict[int, float] = {}
+        pivot_block: list[int] = []
+        if detect_conjunctions and m_samples > 0:
+
+            def _jump(block: list[int]) -> float:
+                s = block[0]
+                return (sum(full_samples[s]) - sum(base_samples[s])) / len(full_samples[s])
+
+            # `max` keeps the first of equal jumps, i.e. the earliest block.
+            pivot = max(range(len(blocks)), key=lambda b: _jump(blocks[b]))
+            if _jump(blocks[pivot]) >= necessity_threshold:
+                pivot_block = blocks[pivot]
+                prefix = tuple(sorted(s for block in blocks[: pivot + 1] for s in block))
+                candidates = [
+                    s
+                    for s in prefix
+                    if sum(marginal_samples[s]) / len(marginal_samples[s]) < necessity_threshold
+                    and pivot_block != [s]
+                ]
+                drops: dict[int, list[float]] = {s: [] for s in candidates}
+                for _repeat in range(m_samples if candidates else 0):
+                    control = _v(prefix)
+                    for s in candidates:
+                        drop = control - _v(prefix, frozenset({s}))
+                        if not math.isnan(drop):
+                            drops[s].append(drop)
+                but_for = {s: sum(d) / len(d) for s, d in drops.items() if d}
+        credited = {s for s, score in but_for.items() if score >= necessity_threshold}
+
         results: list[ShapleyResult] = []
         for i in range(n):
             m_vals = marginal_samples[i]
@@ -1459,13 +1557,23 @@ class BlameEngine:
                     base_flip_rate=(
                         sum(base_samples[i]) / len(base_samples[i]) if base_samples[i] else 0.0
                     ),
-                    interpretation=_interpret(shapley_value),
-                    necessity=shapley_value >= necessity_threshold,
-                    necessity_score=shapley_value,
+                    interpretation=(
+                        "necessary conjunct — reverting it restores the parent outcome"
+                        if i in credited
+                        else _interpret(shapley_value)
+                    ),
+                    necessity=shapley_value >= necessity_threshold or i in credited,
+                    necessity_score=max(shapley_value, but_for.get(i, shapley_value)),
+                    but_for_score=but_for.get(i),
                     sufficiency=sufficiency_score >= sufficiency_threshold,
                     sufficiency_score=sufficiency_score,
                 )
             )
+
+        conjunction: tuple[int, ...] = ()
+        if credited:
+            necessary = {r.step_index for r in results if r.necessity}
+            conjunction = tuple(sorted(credited | (necessary & set(pivot_block))))
 
         results.sort(key=lambda r: (-r.shapley_value, r.step_index))
         return ShapleyReport(
@@ -1477,4 +1585,5 @@ class BlameEngine:
             est_cost_usd=est.est_usd,
             confidence=confidence,
             confinement_risk=risk,
+            conjunction=conjunction,
         )

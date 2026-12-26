@@ -16,24 +16,22 @@ def test_run_bench_scores_eleven_cases():
     assert len(report.cases) == 11
 
 
-def test_run_bench_matches_ground_truth_except_the_documented_limitation():
-    """10/11 cases resolve cleanly; the one that doesn't is the documented,
-    named limitation (`gate_half_of_conjunction`) of a strictly SEQUENTIAL
-    tape -- the two concurrent-tape cases (`tracefork-bge.10`) both resolve,
-    never a surprise miss."""
+def test_run_bench_resolves_every_planted_case():
     report = run_bench(k=3, m_samples=2)
-    unresolved = [c.name for c in report.cases if not c.resolved]
-    assert unresolved == ["gate_half_of_conjunction"]
-    assert report.n_resolved == 10
-    assert report.accuracy == 10 / 11
+    assert [c.name for c in report.cases if not c.resolved] == []
+    assert report.n_resolved == 11
+    assert report.accuracy == 1.0
     assert report.unexpected_failures() == []
 
 
-def test_known_limitation_case_carries_an_explanatory_note():
+def test_an_unresolved_gate_case_is_reported_as_unexpected():
+    """No case is excused any more: if the gate half stops being credited,
+    `unexpected_failures()` must say so."""
+    assert frozenset() == KNOWN_LIMITATION_CASES
     report = run_bench(k=3, m_samples=2)
-    limitation = next(c for c in report.cases if c.name in KNOWN_LIMITATION_CASES)
-    assert limitation.resolved is False
-    assert "LIMITATION" in limitation.note
+    gate = next(c for c in report.cases if c.name == "gate_half_of_conjunction")
+    gate.resolved = False
+    assert report.unexpected_failures() == [gate]
 
 
 def test_bench_report_is_a_plain_fixture_tally_not_a_wilson_ci():
@@ -60,11 +58,10 @@ def test_bench_cli_runs_offline_and_exits_zero(tmp_path):
     result = runner.invoke(app, ["bench", "--k", "2", "--m-samples", "1", "--output", str(out)])
     assert result.exit_code == 0, result.output
     assert "competing-fault discrimination" in result.output
-    assert "LIMITATION" in result.output
+    assert "LIMITATION" not in result.output
+    assert "MISS" not in result.output
 
     data = json.loads(out.read_text())
     assert data["n_cases"] == 11
-    assert data["n_resolved"] == 10
-    resolved_by_name = {c["name"]: c["resolved"] for c in data["cases"]}
-    assert resolved_by_name["gate_half_of_conjunction"] is False
-    assert all(v for name, v in resolved_by_name.items() if name != "gate_half_of_conjunction")
+    assert data["n_resolved"] == 11
+    assert all(c["resolved"] for c in data["cases"])

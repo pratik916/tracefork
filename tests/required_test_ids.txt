@@ -29,11 +29,13 @@ tests.test_tape::test_to_bytes_from_bytes_roundtrip
 tests.test_tape::test_provenance_roundtrips_through_to_bytes_from_bytes_exactly
 tests.test_tape::test_digest_excludes_provenance
 
-# bench's unexpected_failures regression test (tracefork-bge's competing-fault
-# benchmark) — 10/11 planted cases must resolve with zero UNEXPECTED misses;
-# the one documented limitation is asserted separately and must stay the only
-# miss.
-tests.test_bench::test_run_bench_matches_ground_truth_except_the_documented_limitation
+# bench's ground-truth regression test (tracefork-bge's competing-fault
+# benchmark) — all 11 planted cases must resolve; the but-for check behind the
+# sequential conjunction case must never credit an inert step, and its
+# pre-flight estimate must stay an upper bound on real tail calls.
+tests.test_bench::test_run_bench_resolves_every_planted_case
+tests.test_competing_faults::test_conjunction_check_credits_both_halves_and_no_inert_step
+tests.test_blame::test_conjunction_estimate_is_an_upper_bound_on_real_tail_calls
 
 # ReplayCertificate negative control (tracefork-bge.3) — a certificate must
 # never overclaim BIT_EXACT_FULL_REPLAY on a divergent replay.

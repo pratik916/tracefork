@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `BlameEngine.shapley_rank(detect_conjunctions=True)`: an opt-in but-for check that credits
+  the earlier half of a conjunction on a strictly sequential tape (`but_for_score`,
+  `ShapleyReport.conjunction`). It measures necessity relative to the failing prefix, not a
+  Shapley value; `shapley_value` is unchanged, only one pivot is tested, and it adds trials
+  that `BudgetGovernor.estimate` prices. Off by default. `tracefork bench` uses it and now
+  resolves 11/11. (#52)
 - The architecture self-audit now runs as its own step in `scripts/e2e.sh` and CI
   (`python -m tracefork.selfaudit`, exit 1 on an unsanctioned call or an empty scan).
 - The Forks panel now draws every fork-of-fork level as a collapsible,

@@ -580,6 +580,14 @@ The product lives in `src/tracefork/`:
   non-default provider adapter (see `providers/`) when Anthropic's own body-based detection
   finds nothing on any exchange, so a Bedrock/Gemini tape auto-resolves its real model via
   `request_urls` instead of defaulting to Sonnet pricing.
+  `shapley_rank(detect_conjunctions=True)` (default `False`) adds a but-for phase after the
+  unchanged temporal walk: the block with the largest flip-rate jump is the pivot, and each
+  earlier low-`phi` step is put alone back to its recorded response (pinned in the coalition,
+  never dropped, so no extra tail call) against a fresh control. It sets
+  `ShapleyResult.but_for_score`/`necessity`/`necessity_score` and `ShapleyReport.conjunction`;
+  `shapley_value` stays temporal. `estimate()`/`confinement_risk()` take the same flag, and the
+  estimate stays an upper bound on real tail calls. Single pivot only; interchangeable causes
+  stay uncredited. No CLI flag.
 - `narrative.py` — four pure functions (`explain_flip_result`/`explain_shapley_result`/
   `explain_blame_report`/`explain_shapley_report`) template `blame.py`'s
   `FlipRateResult`/`ShapleyResult`/`BlameReport`/`ShapleyReport` fields into deterministic
@@ -635,13 +643,13 @@ The product lives in `src/tracefork/`:
   7-exchange tape with several causally-DISTINCT faults planted at once (a root,
   a downstream echo, and a two-part necessary-not-sufficient AND-conjunction), scored
   against `blame.py`'s coalition/temporal-Shapley engine (`shapley_rank`) via `tracefork
-  bench`. 10/11 planted cases resolve correctly; the one that doesn't is a documented,
-  NOT hidden, limitation of single-ordering temporal Shapley over a strictly SEQUENTIAL
-  tape (it under-credits the earlier half of a symmetric conjunction) — see
-  `competing_faults.py`'s module docstring and README → Validation scope. Cites, but does
+  bench`. All 11 planted cases resolve; the sequential scenarios run with
+  `shapley_rank(detect_conjunctions=True)` because the default single-ordering temporal walk
+  still under-credits the earlier half of a symmetric conjunction on a strictly SEQUENTIAL
+  tape — see `competing_faults.py`'s module docstring and README → Validation scope. Cites, but does
   not reproduce, the published Who&When (ICML 2025) ~14.2% log-based step-attribution
   anchor as context only — no external dataset is ever downloaded (offline/$0 invariant
-  applies here too). Zero-diff over the engines: both modules only call `blame.py`'s
+  applies here too). Both modules only call `blame.py`'s
   existing public API. `shapley_rank`'s optional `async_batches` parameter
   (`tracefork-bge.10`) closes that limitation for tapes recorded through
   `AsyncTraceforkTransport`: a batch's members genuinely raced, so `_batch_blocks`/
