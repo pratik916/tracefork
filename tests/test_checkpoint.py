@@ -14,7 +14,9 @@ from tracefork import AsyncRecorder, Recorder
 from tracefork.checkpoint import (
     CheckpointPathNotAllowedError,
     CheckpointWriter,
+    checkpoint_status,
     parse_checkpoint_dirs_env,
+    read_new_exchanges,
     recover_checkpoint,
     resolve_confined_checkpoint_path,
 )
@@ -221,3 +223,83 @@ def test_parse_checkpoint_dirs_env_unset_is_empty_default_deny():
 
 def test_parse_checkpoint_dirs_env_parses_comma_separated_trimmed():
     assert parse_checkpoint_dirs_env(" /a/b , /c/d ,, ") == ["/a/b", "/c/d"]
+
+
+# ── checkpoint.py: read_new_exchanges ────────────────────────────────────────
+
+
+def test_read_new_exchanges_since_seq_zero_returns_all_rows_in_order(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer = CheckpointWriter(path, agent_name="agent-a")
+    writer.append_exchange(b"req-1", b"resp-1")
+    writer.append_exchange(b"req-2", b"resp-2")
+    writer.append_exchange(b"req-3", b"resp-3")
+
+    rows = read_new_exchanges(path, since_seq=0)
+    assert [seq for seq, _req, _resp in rows] == [1, 2, 3]
+    assert rows == [
+        (1, b"req-1", b"resp-1"),
+        (2, b"req-2", b"resp-2"),
+        (3, b"req-3", b"resp-3"),
+    ]
+
+
+def test_read_new_exchanges_since_seq_filters_to_newer_rows_only(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer = CheckpointWriter(path)
+    writer.append_exchange(b"req-1", b"resp-1")
+    writer.append_exchange(b"req-2", b"resp-2")
+    writer.append_exchange(b"req-3", b"resp-3")
+
+    rows = read_new_exchanges(path, since_seq=1)
+    assert [seq for seq, _req, _resp in rows] == [2, 3]
+    assert rows == [(2, b"req-2", b"resp-2"), (3, b"req-3", b"resp-3")]
+
+
+def test_read_new_exchanges_since_seq_default_is_zero(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer = CheckpointWriter(path)
+    writer.append_exchange(b"req-1", b"resp-1")
+
+    assert read_new_exchanges(path) == [(1, b"req-1", b"resp-1")]
+
+
+def test_read_new_exchanges_missing_file_raises(tmp_path):
+    path = str(tmp_path / "does-not-exist.db")
+    with pytest.raises(FileNotFoundError):
+        read_new_exchanges(path)
+
+
+# ── checkpoint.py: checkpoint_status ─────────────────────────────────────────
+
+
+def test_checkpoint_status_before_finalize(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer = CheckpointWriter(path, agent_name="agent-b")
+    writer.append_exchange(b"req-1", b"resp-1")
+    writer.append_exchange(b"req-2", b"resp-2")
+
+    status = checkpoint_status(path)
+    assert status["was_finalized"] is False
+    assert status["agent_name"] == "agent-b"
+    assert status["exchange_count"] == 2
+
+
+def test_checkpoint_status_after_finalize(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer = CheckpointWriter(path, agent_name="agent-c")
+    tape = Tape(agent_name="agent-c")
+    for req, resp in [(b"req-1", b"resp-1"), (b"req-2", b"resp-2")]:
+        writer.append_exchange(req, resp)
+        tape.append_exchange(req, resp)
+    writer.finalize(tape)
+
+    status = checkpoint_status(path)
+    assert status["was_finalized"] is True
+    assert status["exchange_count"] == 2
+
+
+def test_checkpoint_status_missing_file_raises(tmp_path):
+    path = str(tmp_path / "does-not-exist.db")
+    with pytest.raises(FileNotFoundError):
+        checkpoint_status(path)

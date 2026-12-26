@@ -16,7 +16,11 @@ from typer.testing import CliRunner
 
 from tracefork.blame import BlameReport, CIMethod, FlipRateResult, ShapleyReport, ShapleyResult
 from tracefork.cli import app
-from tracefork.corpus import build_corpus_blame_index, detect_regressions
+from tracefork.corpus import (
+    build_corpus_blame_index,
+    corpus_report_to_dict,
+    detect_regressions,
+)
 from tracefork.store import TapeStore
 from tracefork.tape import Tape
 
@@ -299,6 +303,19 @@ def test_corpus_blame_cli_exits_zero_and_writes_json(tmp_path):
     output = tmp_path / "corpus.json"
     result = runner.invoke(app, ["corpus-blame", "--store", str(db), "--output", str(output)])
     assert result.exit_code == 0, result.output
+
+    store = TapeStore(str(db))
+    expected = corpus_report_to_dict(build_corpus_blame_index(store), detect_regressions(store))
+    store.close()
+    assert output.read_text() == json.dumps(expected, indent=2)
+    assert list(expected) == [
+        "run_count",
+        "edge_count",
+        "by_method",
+        "top_responsible",
+        "regressions",
+    ]
+    assert expected["top_responsible"][0]["run_id"] == "run-1"
 
     data = json.loads(output.read_text())
     assert {"run_count", "edge_count", "regressions"}.issubset(data.keys())

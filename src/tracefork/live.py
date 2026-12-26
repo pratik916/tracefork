@@ -30,6 +30,14 @@ def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def _poll(path: str, seq: int) -> tuple[dict[str, Any], list[tuple[int, bytes, bytes]]]:
+    """Status FIRST, then rows: an exchange committed and finalized between the
+    two reads then shows up on the next poll, instead of being dropped behind a
+    ``done`` frame that already claimed it."""
+    status = checkpoint_status(path)
+    return status, read_new_exchanges(path, since_seq=seq)
+
+
 async def tail_checkpoint(
     path: str,
     *,
@@ -52,11 +60,16 @@ async def tail_checkpoint(
     bound in tests so a live-but-never-finalized checkpoint can't hang them.
     Raises ``FileNotFoundError`` on the first iteration if ``path`` was never
     a ``CheckpointWriter`` target (mirrors ``recover_checkpoint``'s contract).
+
+    ``path`` must already be confined by the caller
+    (``checkpoint.resolve_confined_checkpoint_path``): opening it writes to the
+    file. The only HTTP route is ``server.py``'s ``/api/checkpoint/tail``. The
+    blocking sqlite reads run in a worker thread, off the event loop.
     """
     seq = since_seq
     polls = 0
     while True:
-        rows = read_new_exchanges(path, since_seq=seq)
+        status, rows = await asyncio.to_thread(_poll, path, seq)
         for row_seq, req, resp in rows:
             throwaway = Tape()
             throwaway.append_exchange(req, resp)
@@ -64,7 +77,6 @@ async def tail_checkpoint(
             yield format_sse("exchange", {"seq": row_seq, **preview})
             seq = row_seq
 
-        status = checkpoint_status(path)
         if status["was_finalized"]:
             yield format_sse("done", {"exchange_count": status["exchange_count"]})
             return

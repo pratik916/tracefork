@@ -34,7 +34,7 @@ Usage::
 
 ``read_new_exchanges``/``checkpoint_status`` are the read-only, incremental
 counterpart to ``recover_checkpoint``'s full-prefix reconstruction: a live-tail
-consumer (see ``checkpoint_stream.py``'s SSE endpoint) polls them directly
+consumer (``live.py``'s ``tail_checkpoint``) polls them directly
 against the same file a ``CheckpointWriter`` is actively appending to, without
 paying to rebuild a ``Tape`` on every poll.
 """

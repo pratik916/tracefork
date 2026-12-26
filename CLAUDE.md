@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1694 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(1724 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1694 tests)
+uv run pytest -q                     # full offline suite (1724 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -226,16 +226,6 @@ The product lives in `src/tracefork/`:
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
-- `checkpoint_stream.py` — a standalone `fastapi.APIRouter` (`GET /api/checkpoint/stream?
-  path=&since_seq=`) live-tailing a `checkpoint.py`-backed in-progress recording as
-  Server-Sent Events, pushing only sha256 digests of each new exchange's request/response
-  bytes (never the raw bytes) plus a terminal `done` frame once `checkpoint_status` reports
-  `was_finalized`. Deliberately **not** mounted onto `server.py`'s app in this module — its
-  own tests mount `router` on a throwaway `FastAPI()` instance instead (and, unlike `live.py`'s
-  endpoint, it does NOT apply the checkpoint-directory allowlist); `live.py`'s
-  `tail_checkpoint` (below) is the function actually wired into `server.py`'s live endpoint.
-  No `run_id`-registry, no `web/report.html` wiring — each a separate, out-of-scope
-  follow-up per the module's own scope note.
 - `live.py` — `tail_checkpoint(path, since_seq=, poll_interval=, max_polls=)` is the async
   generator `server.py`'s `GET /api/checkpoint/tail` actually streams (the endpoint 403s any
   `path` outside an operator-allowlisted directory — `checkpoint.py`'s
@@ -246,9 +236,9 @@ The product lives in `src/tracefork/`:
   a throwaway single-exchange `Tape` — zero new summarization logic) plus a terminal
   `event: done` frame once finalized. Read-only observation of an already-recording (or
   already-recorded) checkpoint file — never controls the writer's process; true interactive
-  breakpoint-before-tool-call control is explicit future scope. `checkpoint_stream.py`'s
-  router (above) covers the same idea as a standalone, unmounted `APIRouter`; the two were
-  built independently and are not yet consolidated.
+  breakpoint-before-tool-call control is explicit future scope. It reads status BEFORE rows
+  (so an exchange committed and finalized mid-poll is never dropped behind `done`), in a
+  worker thread. `path` must already be confined; `server.py`'s route is the only one.
 - `fork.py` — `ForkTransport` runs three phases: prefix-replay ($0, request asserted to
   match the parent), mutation-injection (same request, swapped response), tail-record (the
   counterfactual continuation). `Branch` carries `prefix_replayed`/`tail_recorded` counts.
@@ -470,7 +460,8 @@ The product lives in `src/tracefork/`:
   on), and flags the latest point as a `RegressionFlag` when its z-score against that step's
   own prior history (population mean/stdev, stdlib `statistics`) clears the threshold —
   skipped for too-little history or zero-variance history. `tracefork corpus-blame` is the
-  CLI surface (a diagnostic, always exits 0); a full web panel is deferred.
+  CLI surface (a diagnostic, always exits 0); `corpus_report_to_dict()`
+  is the JSON view shared by `--output` and `server.py`'s `GET /api/corpus` (the `/runs` panel).
 - `cross_tape_blame.py` — deliberately NOT a joint cross-tape coalition-execution engine
   (that needs `fork.py`'s `CoalitionForkTransport` to relax its single-linear-causal-ordering
   assumption first — see `docs/session-cross-tape-design-spike.md`). What it ships instead:
@@ -787,12 +778,18 @@ The product lives in `src/tracefork/`:
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
   back-link redirecting to the report view, localhost-only); `GET /api/checkpoint/tail`
   (`live.py`'s `tail_checkpoint`, a live-tail SSE endpoint over an in-progress
-  `checkpoint.py` recording — read-only, no `web/report.html` wiring yet; `path` must resolve
+  `checkpoint.py` recording — read-only; `web/report.html` watches it at `/?checkpoint=<path>`; `path` must resolve
   inside a directory allowlisted via `serve --allow-checkpoint-dir`, repeatable, else 403 —
   `checkpoint.py`'s `resolve_confined_checkpoint_path`); and `GET /runs`
-  (`web/runs.html`, a plain multi-run dashboard/picker linking to `/?run_id=`).
+  (`web/runs.html`, a plain multi-run dashboard/picker linking to `/?run_id=`, plus a
+  checkpoint-path form and a corpus-blame panel fed by `GET /api/corpus`: both methods'
+  regressions at z>=2.0 with 3+ history points, and the top 20 responsible edges).
   `report_session.py`'s session fork-board (`web/session_report.html`) is a separate
   template reusing `report.py`'s helpers, not part of this file.
+  **Live tail.** `/?checkpoint=<path>` (ignored in static reports or with `run_id`) streams
+  into the Timeline through `EventSource`, closed on `done`, `error`, Stop and `pagehide`;
+  Resume reconnects from the last `seq`. Observation only. Its state lives in `_tail`, never
+  as new `DATA` keys.
   **Workbench shell (`<!-- TF:shell -->` in `web/report.html`).** The page is a
   three-region layout: a collapsible left rail (`#rail-left`, Timeline), a fixed
   center panel (`#detail-panel`, Exchange Detail), and a collapsible right rail

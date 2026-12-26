@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
+from tracefork import live
 from tracefork.checkpoint import CheckpointWriter
 from tracefork.live import tail_checkpoint
 from tracefork.server import app as fastapi_app
@@ -96,3 +98,54 @@ def test_server_tail_checkpoint_endpoint_streams_sse_and_404s_on_missing_path(tm
     )
     assert missing_resp.status_code == 404
     init_checkpoint_dirs([])  # reset default-deny for later tests
+
+
+def test_exchange_committed_and_finalized_mid_poll_is_sent_before_done(tmp_path, monkeypatch):
+    """A row appended and finalized between a poll's two reads must still
+    arrive: reading rows before status would send `done` and drop it."""
+    path = str(tmp_path / "checkpoint.sqlite")
+    writer = CheckpointWriter(path, agent_name="a")
+    writer.append_exchange(b"req1", b"resp1")
+    real_read = live.read_new_exchanges
+    calls = []
+
+    def read_then_finish(p, since_seq=0):
+        rows = real_read(p, since_seq=since_seq)
+        if not calls:
+            writer.append_exchange(b"req2", b"resp2")
+            writer.finalize(Tape(agent_name="a"))
+        calls.append(since_seq)
+        return rows
+
+    monkeypatch.setattr(live, "read_new_exchanges", read_then_finish)
+    frames = asyncio.run(_collect(tail_checkpoint(path, poll_interval=0, max_polls=5)))
+    assert [f.split("\n")[0] for f in frames] == [
+        "event: exchange",
+        "event: exchange",
+        "event: done",
+    ]
+    assert '"seq": 2' in frames[1]
+
+
+def test_sqlite_reads_run_off_the_event_loop_thread(tmp_path, monkeypatch):
+    path = str(tmp_path / "checkpoint.sqlite")
+    writer = CheckpointWriter(path, agent_name="a")
+    writer.append_exchange(b"req1", b"resp1")
+    writer.finalize(Tape(agent_name="a"))
+    threads = []
+    for name in ("checkpoint_status", "read_new_exchanges"):
+        real = getattr(live, name)
+
+        def spy(*args, _real=real, **kwargs):
+            threads.append(threading.get_ident())
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(live, name, spy)
+
+    async def run():
+        await _collect(tail_checkpoint(path))
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(run())
+    assert len(threads) == 2
+    assert loop_thread not in threads

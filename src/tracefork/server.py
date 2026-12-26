@@ -2,7 +2,7 @@
 
 Serves the report HTML at / and the runs dashboard at /runs, plus JSON
 endpoints (/api/runs, /api/run/{run_id}, /api/branch/{branch_id},
-/api/branch/{run_id}/related, /api/session/{session_id}), click-to-fork
+/api/branch/{run_id}/related, /api/session/{session_id}, /api/corpus), click-to-fork
 POSTs (/api/run/{run_id}/fork and .../fork/estimate), an allowlist-confined
 SSE checkpoint tail (/api/checkpoint/tail), and OTel back-link redirects
 (/otel/{trace_id}[/{span_id}]). Single-worker (the `serve` CLI command runs
@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from pydantic import BaseModel
 
 from .checkpoint import CheckpointPathNotAllowedError, resolve_confined_checkpoint_path
+from .corpus import build_corpus_blame_index, corpus_report_to_dict, detect_regressions
 from .cost_profile import compute_cost_profile, cost_profile_to_dict
 from .fork import BranchSpec, ForkEngine
 from .fork_allowlist import AgentNotAllowlistedError, estimate_single_fork_usd, resolve_agent_fn
@@ -50,6 +51,7 @@ __all__ = [
     "otel_locate_span",
     "tail_checkpoint_endpoint",
     "get_session",
+    "get_corpus",
 ]
 
 
@@ -259,6 +261,27 @@ async def list_runs() -> JSONResponse:
     return JSONResponse(store.list_runs())
 
 
+@app.get("/api/corpus")
+async def get_corpus() -> JSONResponse:
+    """Corpus-wide blame/Shapley index plus z-score regression flags for both
+    methods, over what `tracefork blame` already persisted. Read-only."""
+    store = get_store()
+    z_threshold, min_history = 2.0, 3
+    index = build_corpus_blame_index(store, top_n=20)
+    flags = [
+        flag
+        for method in ("blame", "shapley")
+        for flag in detect_regressions(
+            store, method=method, z_threshold=z_threshold, min_history=min_history
+        )
+    ]
+    flags.sort(key=lambda f: abs(f.z_score), reverse=True)
+    data = corpus_report_to_dict(index, flags)
+    data["z_threshold"] = z_threshold
+    data["min_history"] = min_history
+    return JSONResponse(data)
+
+
 @app.get("/api/run/{run_id}")
 async def get_run(run_id: str) -> JSONResponse:
     store = get_store()
@@ -416,7 +439,8 @@ async def tail_checkpoint_endpoint(
         real_path = resolve_confined_checkpoint_path(path, _checkpoint_dirs)
     except CheckpointPathNotAllowedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
-    if not os.path.exists(real_path):
+    # isfile, not exists: an allowlisted directory passes confinement itself.
+    if not os.path.isfile(real_path):
         raise HTTPException(status_code=404, detail=f"no checkpoint file at {path!r}")
     return StreamingResponse(
         tail_checkpoint(
