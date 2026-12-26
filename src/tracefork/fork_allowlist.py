@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, cast
 
 from . import pricing
@@ -24,6 +24,7 @@ from .tape import Tape
 __all__ = [
     "FORK_AGENTS_ENV",
     "AgentNotAllowlistedError",
+    "parse_allowlist_entries",
     "parse_allowlist_env",
     "resolve_agent_fn",
     "estimate_single_fork_usd",
@@ -39,24 +40,36 @@ class AgentNotAllowlistedError(RuntimeError, TraceforkError):
     """Raised when an `agent_name` isn't in the fork endpoint's allowlist."""
 
 
+def parse_allowlist_entries(entries: Iterable[str]) -> dict[str, str]:
+    """Parse `name=module:fn` entries into `{name: "module:fn"}`.
+
+    Raises `ValueError` naming the first malformed entry. Nothing is imported.
+    """
+    allowlist: dict[str, str] = {}
+    for entry in entries:
+        name, _, path = entry.partition("=")
+        name, path = name.strip(), path.strip()
+        module, _, fn_name = path.partition(":")
+        if not (
+            name
+            and fn_name.isidentifier()
+            and all(part.isidentifier() for part in module.split("."))
+        ):
+            raise ValueError(f"malformed agent entry {entry!r}: expected name=module:fn")
+        allowlist[name] = path
+    return allowlist
+
+
 def parse_allowlist_env(raw: str | None = None) -> dict[str, str]:
     """Parse `"name=module:fn,name2=module:fn2"` into `{name: "module:fn"}`.
 
     Reads `TRACEFORK_FORK_AGENTS` when `raw` is `None` (mirrors
     `plugins.py`'s `_env_allowlist` env-var pattern); an unset/empty value
-    parses to `{}` — opt-in only, never a default-open allowlist.
+    parses to `{}` — opt-in only, never a default-open allowlist. Blank entries
+    are skipped; a malformed one raises `ValueError`.
     """
     text = os.environ.get(FORK_AGENTS_ENV, "") if raw is None else raw
-    allowlist: dict[str, str] = {}
-    for entry in text.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        name, sep, path = entry.partition("=")
-        if not sep or not path.strip():
-            continue
-        allowlist[name.strip()] = path.strip()
-    return allowlist
+    return parse_allowlist_entries(e.strip() for e in text.split(",") if e.strip())
 
 
 def resolve_agent_fn(agent_name: str, allowlist: dict[str, str]) -> Callable[..., Any]:

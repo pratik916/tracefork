@@ -241,6 +241,60 @@ def _exit_on_divergence(exc: BaseException) -> None:
     raise typer.Exit(1) from exc
 
 
+def _gate_fork_spend(tape: Tape, step: int, live_calls: int, budget: float) -> None:
+    """Print what a fork's `live_calls` tail calls should cost, and exit 1 before
+    the agent runs if that is over `budget`. `step` is only the estimator's way
+    of naming that call count."""
+    from tracefork.fork_allowlist import estimate_single_fork_usd
+
+    est_usd = estimate_single_fork_usd(tape, step)
+    typer.echo(f"  Fork estimate: {live_calls} live call(s), ~${est_usd:.4f}")
+    if not est_usd <= budget:
+        _err(f"  Estimated cost ${est_usd:.4f} exceeds budget ${budget:.4f}.")
+        _err("  Use --budget to increase it, or fork at a later step.")
+        raise typer.Exit(1)
+
+
+def _require_step_in_range(tape: Tape, step: int, option: str) -> None:
+    n = len(tape.exchanges)
+    if not 0 <= step < n:
+        raise typer.BadParameter(f"{option} step {step} out of range [0, {n})")
+
+
+def _exit_on_live_tail_error(exc: BaseException) -> None:
+    """One clean line for a fork whose live tail could not be recorded.
+
+    An API error's body, cause and traceback are never printed: an upstream may
+    echo the credential back.
+    """
+    import anthropic
+
+    from tracefork.fork import MissingCredentialError
+
+    if isinstance(exc, MissingCredentialError):
+        _err(str(exc))
+    elif isinstance(exc, anthropic.APIError):
+        status = getattr(exc, "status_code", None)
+        suffix = f" (HTTP {status})" if status is not None else ""
+        _err(f"live tail failed: {type(exc).__name__}{suffix}")
+    else:
+        return
+    raise typer.Exit(1) from None
+
+
+_FORK_BUDGET_OPTION = typer.Option(
+    _DEFAULT_CONFIG.budget_usd,
+    "--budget",
+    help="USD limit on the fork's estimated cost. An estimate check, not a hard cap: "
+    "a changed agent may make more calls than were recorded.",
+)
+
+_FORK_BILLING_HELP = (
+    "Steps before the fork point are free. Forking before the last step calls the live "
+    "API with your credentials and is billed."
+)
+
+
 def _fork_matcher_or_exit(tape: Tape, spec: str | None) -> RequestMatcher | None:
     """`_matcher_or_exit` for a command that persists new exchanges: an assumed
     redactor may be weaker than the recording's own, so it is refused."""
@@ -360,11 +414,17 @@ def _confinement_violation_from(exc: BaseException) -> ConfinementViolationError
 
 def _load_branch_or_exit(db: TapeStore, branch_id: str, store_path: str) -> dict[str, Any]:
     """Load a branch by `branch_id` from an open `TapeStore`, or print an
-    actionable stderr message and exit 1 instead of a raw `KeyError`."""
+    actionable stderr message and exit 1 instead of a raw `KeyError` (or
+    `ForkPointDriftError`)."""
+    from tracefork.store import ForkPointDriftError
+
     try:
         return db.load_branch(branch_id)
     except KeyError as exc:
         _err(f"branch {branch_id!r} not found in {store_path!r}")
+        raise typer.Exit(1) from exc
+    except ForkPointDriftError as exc:
+        _err(str(exc))
         raise typer.Exit(1) from exc
 
 
@@ -568,7 +628,7 @@ def _run_store_fsck(store_path: Path) -> None:
     raise typer.Exit(0 if result.all_ok else 1)
 
 
-@app.command()
+@app.command(epilog=_FORK_BILLING_HELP)
 def fork(
     run_id: str = typer.Argument(..., help="Parent run_id to fork from"),
     step: int = typer.Option(..., "--step", "-s", help="Exchange index to diverge at"),
@@ -594,6 +654,7 @@ def fork(
         help="Hostname or IP a ConfinementSpec permits connecting to (repeatable)",
     ),
     matcher_spec: str | None = _MATCHER_OPTION,
+    budget: float = _FORK_BUDGET_OPTION,
 ) -> None:
     """Fork a run at a step with a mutated response, record the new branch."""
 
@@ -615,6 +676,8 @@ def fork(
 
         _refuse_content_redacted(parent_tape)
         matcher = _fork_matcher_or_exit(parent_tape, matcher_spec)
+        _require_step_in_range(parent_tape, step, "--step")
+        _gate_fork_spend(parent_tape, step, len(parent_tape.exchanges) - 1 - step, budget)
 
         mutated_response = response_file.read_bytes()
 
@@ -640,6 +703,7 @@ def fork(
             violation = _confinement_violation_from(exc)
             if violation is None:
                 _exit_on_divergence(exc)
+                _exit_on_live_tail_error(exc)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -660,6 +724,9 @@ def fork(
             delta_tape=branch.delta_tape,
             mutation_desc=desc,
             branch_digest=branch.branch_digest,
+            parent_tape_digest=branch.parent_tape_digest,
+            divergence_exchange_digest=branch.divergence_exchange_digest,
+            intervened_steps=branch.intervened_steps,
             confinement_tier=branch.confinement_tier,
         )
 
@@ -673,7 +740,7 @@ def fork(
         db.close()
 
 
-@app.command()
+@app.command(epilog=_FORK_BILLING_HELP)
 def coalition_fork(
     run_id: str = typer.Argument(..., help="Parent run_id to coalition-fork from"),
     intervene: list[str] = typer.Option(  # noqa: B008
@@ -702,6 +769,7 @@ def coalition_fork(
         help="Hostname or IP a ConfinementSpec permits connecting to (repeatable)",
     ),
     matcher_spec: str | None = _MATCHER_OPTION,
+    budget: float = _FORK_BUDGET_OPTION,
 ) -> None:
     """Fork a run at a SET of steps forced jointly, record the new branch.
 
@@ -760,6 +828,12 @@ def coalition_fork(
 
         _refuse_content_redacted(parent_tape)
         matcher = _fork_matcher_or_exit(parent_tape, matcher_spec)
+        for step in spec_obj.steps:
+            _require_step_in_range(parent_tape, step, "--intervene")
+        # Every step after the first intervention that is not itself forced.
+        n = len(parent_tape.exchanges)
+        live_calls = n - 1 - spec_obj.first_step - (len(spec_obj.steps) - 1)
+        _gate_fork_spend(parent_tape, n - 1 - live_calls, live_calls, budget)
 
         agent_fn = _resolve_agent(agent)
 
@@ -779,6 +853,7 @@ def coalition_fork(
             violation = _confinement_violation_from(exc)
             if violation is None:
                 _exit_on_divergence(exc)
+                _exit_on_live_tail_error(exc)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -806,6 +881,9 @@ def coalition_fork(
             delta_tape=branch.delta_tape,
             mutation_desc=mutation_desc_json,
             branch_digest=branch.branch_digest,
+            parent_tape_digest=branch.parent_tape_digest,
+            divergence_exchange_digest=branch.divergence_exchange_digest,
+            intervened_steps=branch.intervened_steps,
             confinement_tier=branch.confinement_tier,
         )
 
@@ -1447,27 +1525,43 @@ def serve(
         [],
         "--allow-fork-agent",
         help="'name=module:fn', repeatable — allowlists an agent for the "
-        "click-to-fork server endpoints. Omit for today's "
-        "default: no agent allowlisted, every fork endpoint 403s.",
+        "click-to-fork server endpoints, in addition to TRACEFORK_FORK_AGENTS "
+        "(this flag wins on a name clash). With neither set, no agent is "
+        "allowlisted and every fork endpoint 403s.",
     ),
     allow_checkpoint_dir: list[str] = typer.Option(  # noqa: B008
         [],
         "--allow-checkpoint-dir",
         help="Directory path, repeatable — allowlists a directory "
-        "GET /api/checkpoint/tail may read checkpoint files from. Omit for "
-        "today's default: no directory allowlisted, the endpoint 403s every "
+        "GET /api/checkpoint/tail may read checkpoint files from, in addition "
+        "to TRACEFORK_CHECKPOINT_DIRS. With neither set, the endpoint 403s every "
         "request (see checkpoint.py's resolve_confined_checkpoint_path).",
     ),
 ) -> None:
     """Start the tracefork web UI server on 127.0.0.1 (--port, default 7777)."""
     import uvicorn
 
+    from tracefork.checkpoint import parse_checkpoint_dirs_env
+    from tracefork.fork_allowlist import (
+        FORK_AGENTS_ENV,
+        parse_allowlist_entries,
+        parse_allowlist_env,
+    )
     from tracefork.server import app as fastapi_app
     from tracefork.server import init_checkpoint_dirs, init_fork_allowlist, init_store
 
+    source = FORK_AGENTS_ENV
+    try:
+        allowlist = parse_allowlist_env()
+        source = "--allow-fork-agent"
+        allowlist.update(parse_allowlist_entries(allow_fork_agent))
+    except ValueError as exc:
+        _err(f"invalid {source}: {exc}")
+        raise typer.Exit(1) from exc
+
     init_store(str(store))
-    init_fork_allowlist(dict(entry.split("=", 1) for entry in allow_fork_agent if "=" in entry))
-    init_checkpoint_dirs(list(allow_checkpoint_dir))
+    init_fork_allowlist(allowlist)
+    init_checkpoint_dirs([*parse_checkpoint_dirs_env(), *allow_checkpoint_dir])
     typer.echo(f"  tracefork serve → http://127.0.0.1:{port}")
     uvicorn.run(fastapi_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 
@@ -1524,10 +1618,10 @@ def blame(
         raise typer.BadParameter("run_id must be alphanumeric (with '-' or '_')")
 
     import json
-    import os
 
     from tracefork import narrative
     from tracefork.blame import BlameEngine, BudgetGovernor, CIMethod, Oracle, StringMatchOracle
+    from tracefork.fork import MissingCredentialError
     from tracefork.store import TapeStore
     from tracefork.wire import make_text_response
 
@@ -1572,21 +1666,24 @@ def blame(
             # tail_transport=None → the counterfactual tail hits the real API.
             return mutated, None
 
-        report = BlameEngine.rank(
-            tape,
-            agent_fn,
-            oracle,
-            perturb_factory=perturb_factory,
-            k=k,
-            budget_usd=budget,
-            api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-            ci_method=method,
-            confidence=confidence,
-            null_flip_rate=null_flip_rate,
-            fdr_q=fdr_q,
-            matcher=matcher,
-            progress=_trial_progress_printer("blame"),
-        )
+        try:
+            report = BlameEngine.rank(
+                tape,
+                agent_fn,
+                oracle,
+                perturb_factory=perturb_factory,
+                k=k,
+                budget_usd=budget,
+                ci_method=method,
+                confidence=confidence,
+                null_flip_rate=null_flip_rate,
+                fdr_q=fdr_q,
+                matcher=matcher,
+                progress=_trial_progress_printer("blame"),
+            )
+        except MissingCredentialError as exc:
+            _err(str(exc))
+            raise typer.Exit(1) from exc
 
         ci_pct = round(confidence * 100)
         typer.echo(
@@ -2445,9 +2542,9 @@ def tournament(
         raise typer.BadParameter("run_id must be alphanumeric (with '-' or '_')")
 
     import json
-    import os
 
     from tracefork.blame import BudgetExceededError, CIMethod, StringMatchOracle
+    from tracefork.fork import MissingCredentialError
     from tracefork.store import TapeStore
     from tracefork.tournament import TournamentEngine, Variant
     from tracefork.wire import make_text_response
@@ -2498,7 +2595,6 @@ def tournament(
             oracle=oracle,
             k=k,
             budget_usd=budget,
-            api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
             ci_method=method,
             confidence=confidence,
             fdr_q=fdr_q,
@@ -2507,6 +2603,9 @@ def tournament(
         )
     except BudgetExceededError as exc:
         typer.echo(f"  {exc}")
+        raise typer.Exit(1) from exc
+    except MissingCredentialError as exc:
+        _err(str(exc))
         raise typer.Exit(1) from exc
 
     ci_pct = round(confidence * 100)
@@ -2614,7 +2713,7 @@ def locate(
         _print_locate_receipt(heading, hit, branch_id=None, depth=None)
         raise typer.Exit(0 if hit is not None else 1)
 
-    from tracefork.store import TapeStore
+    from tracefork.store import ForkPointDriftError, TapeStore
 
     heading = f"tracefork locate {value!r} {run_id}"
     db = TapeStore(str(store))
@@ -2622,6 +2721,9 @@ def locate(
         hits = locate_in_lineage(db, run_id, value, follow_lineage=not no_lineage)
     except KeyError as exc:
         typer.echo(str(exc))
+        raise typer.Exit(1) from exc
+    except ForkPointDriftError as exc:
+        _err(str(exc))
         raise typer.Exit(1) from exc
     finally:
         db.close()
@@ -3476,7 +3578,7 @@ def session_replay_cmd(
     raise typer.Exit(1)
 
 
-@session_app.command("fork")
+@session_app.command("fork", epilog=_FORK_BILLING_HELP)
 def session_fork(
     session_id: str = typer.Argument(..., help="Session id RUN_ID must belong to"),
     run_id: str = typer.Argument(..., help="Parent run_id (member of session_id) to fork from"),
@@ -3501,6 +3603,7 @@ def session_fork(
         help="Hostname or IP a ConfinementSpec permits connecting to (repeatable)",
     ),
     matcher_spec: str | None = _MATCHER_OPTION,
+    budget: float = _FORK_BUDGET_OPTION,
 ) -> None:
     """Fork RUN_ID within SESSION_ID, guarding session membership first.
 
@@ -3531,6 +3634,7 @@ def session_fork(
         writable_root=writable_root,
         allowed_host=allowed_host,
         matcher_spec=matcher_spec,
+        budget=budget,
     )
 
 

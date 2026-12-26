@@ -24,8 +24,9 @@ spike finding: `SPIKE0.md`.
 ## Commands
 
 Python is **3.12 via uv**. The tests, the spike, `validate`, the demo, and
-record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**. Only
-`blame` against a *real* run hits the live API (budget-capped). Always prefix `uv run`.
+record/replay are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**, as is a fork at the
+last step. A fork before the last step, `blame` and `tournament` against a *real* run hit the
+live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
@@ -283,7 +284,15 @@ The product lives in `src/tracefork/`:
 - `fork.py` — `ForkTransport` runs three phases: prefix-replay ($0, request asserted to
   match the parent), mutation-injection (same request, swapped response), tail-record (the
   counterfactual continuation). `Branch` carries `prefix_replayed`/`tail_recorded` counts.
-  `ForkEngine.fork()` re-runs the **same** agent that produced the tape. Every `Branch` also
+  `ForkEngine.fork()` re-runs the **same** agent that produced the tape. With no
+  `post_fork_transport` and no `api_key` (default `None`), the SDK resolves
+  `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` and the base URL, so the tail is billed; an
+  environment credential is never handed to a supplied transport. With no credential the
+  client carries a placeholder that `_LiveTail` refuses to send, raising
+  `MissingCredentialError` (also when the agent swallows the error), so a fork with no tail
+  call stays $0 and key-free. Error output for a failed tail carries the type and status only.
+  The CLI fork commands check `fork_allowlist.estimate_single_fork_usd` against `--budget`
+  first. Every `Branch` also
   carries a content-addressed `branch_digest` (`compute_branch_digest`): `sha256(parent_tape
   .digest() + delta_tape.digest() + repr(intervened_steps))`, computed in `fork()`/
   `fork_coalition()` right before constructing the returned `Branch` — Merkle-DAG identity
@@ -767,12 +776,12 @@ The product lives in `src/tracefork/`:
   surface (exit 0 pass/report-only, 1 fail or error, 3 inconclusive).
 - `fork_allowlist.py` — the security gate for `server.py`'s click-to-fork endpoints: nothing
   is fork-able through `POST /api/run/{id}/fork[/estimate]` unless the operator explicitly
-  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable; `parse_allowlist_env`
-  also parses a `TRACEFORK_FORK_AGENTS` env var, but `serve` does not currently call it, so
-  only the flag reaches the server) — the same opt-in-only posture `plugins.py`'s entry-point
+  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable, merged over the
+  comma-separated `TRACEFORK_FORK_AGENTS` env var; the flag wins on a name clash, and a
+  malformed entry from either source stops `serve`) — the same opt-in-only posture `plugins.py`'s entry-point
   registry already establishes; merely running the server must never be enough to let a
-  request re-execute arbitrary agent code. `parse_allowlist_env`/`resolve_agent_fn` parse and
-  resolve it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
+  request re-execute arbitrary agent code. `parse_allowlist_env`/`parse_allowlist_entries`
+  parse it and `resolve_agent_fn` resolves it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
   bare `KeyError`/`ImportError`. `estimate_single_fork_usd(tape, step)` prices ONE targeted
   fork (k=1, only the `n - 1 - step` tail calls a real click-to-fork bills) via the existing
   `providers.get_adapter`/`pricing.get_rates` seams — deliberately not
@@ -840,7 +849,8 @@ The product lives in `src/tracefork/`:
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
   409 for a content-redacted or redactor-recorded tape, an unresolvable matcher or a diverging
-  agent; never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
+  agent; never on by default; 400 for an out-of-range step or invalid base64, 503 with no credential for
+  a live tail, 502 with type and status only when that API call fails); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
   back-link redirecting to the report view, localhost-only); `GET /api/checkpoint/tail`
@@ -1023,7 +1033,8 @@ The product lives in `src/tracefork/`:
   plus the `branch` sub-app (`descendants`/`ancestors`/`siblings`, see `store.py`) and the
   `session` sub-app (`create`/`spawn`/`show`/`board`/`cost`/`divergence`/`record`/`replay`/
   `fork`/`blame`/`cross-blame`/`chaos`/`serve`) for `store.py`'s orchestration-session/
-  spawn-lineage schema. `fork`/`coalition-fork` gain repeatable `--writable-root`/
+  spawn-lineage schema. `fork`/`coalition-fork`/`session fork` take `--budget` (an estimate
+  check run before the agent, not a hard cap). `fork`/`coalition-fork` gain repeatable `--writable-root`/
   `--allowed-host` flags building a `ConfinementSpec` (forwarded as `confinement=`), catching
   `ConfinementViolationError` and printing `confinement_diagnostics.diagnose_confinement`'s
   fields before exiting 1. `blame` gains `--field <path>` (routes to
@@ -1091,7 +1102,7 @@ change, or the sentinel correctly starts failing.
 - **Offline and $0 is non-negotiable** for the whole test suite, the spike, `validate`,
   and the demo — no key, no network. The synthetic transports (`synthetic.py`) are the
   seam; add to them rather than reaching for the real API. Two documented exceptions:
-  `blame` on a real run (budget-capped), and `tests/test_wheel_smoke.py` (no key, but a
+  a real run's live tail (`blame`, `tournament`, a fork before the last step), and `tests/test_wheel_smoke.py` (no key, but a
   real `pip install` of the wheel's dependencies by design — see
   `scripts/wheel_smoke.py`'s module docstring for why `--offline` doesn't work there).
 - **The agent must read time/ids/random only through `NondetSource`** — any direct
