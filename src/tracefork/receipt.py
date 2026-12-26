@@ -117,9 +117,11 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
         (a detected divergence).
       * ``brightgreen`` — replay is present and bit-exact AND validate is
         present with `overall_top1_precision` >= `_HIGH_PRECISION_THRESHOLD`
-        and `negative_control_max_flip` < `VALIDATE_CONTROL_THRESHOLD`.
+        and `negative_control_max_flip` < `VALIDATE_CONTROL_THRESHOLD`, and
+        `fingerprints_match` is not `False`.
       * ``yellow`` — every other case (missing replay/validate evidence, a
-        missing or failed negative control, or precision below the bar).
+        missing or failed negative control, precision below the bar, or a
+        replayed fingerprint that differs from the recorded one).
 
     The message always embeds the receipt's `tape_fingerprint` prefix so a
     stale badge (regenerated tape, unrefreshed badge) is visible at a glance.
@@ -131,6 +133,8 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
     replay_available = bool(replay.get("available"))
     bit_exact = replay_available and replay.get("bit_exact") is True
     drift_detected = replay_available and replay.get("bit_exact") is False
+    # An older receipt has no such key, so only an explicit `False` counts.
+    fingerprint_differs = replay.get("fingerprints_match") is False
 
     validate_available = bool(validate.get("available"))
     precision = validate.get("overall_top1_precision") if validate_available else None
@@ -145,7 +149,7 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
     elif drift_detected:
         color = "red"
         message = f"replay drift · {fp8}"
-    elif bit_exact and high_precision and control_passed:
+    elif bit_exact and high_precision and control_passed and not fingerprint_differs:
         color = "brightgreen"
         message = f"bit-exact · {precision:.0%} precision · {fp8}"
     else:
@@ -157,7 +161,9 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
             )
             if not available
         ]
-        if missing:
+        if fingerprint_differs:
+            message = f"fingerprint differs · {fp8}"
+        elif missing:
             message = f"unverified ({', '.join(missing)}) · {fp8}"
         elif control is None:
             message = f"unverified (negative control) · {fp8}"

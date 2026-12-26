@@ -105,6 +105,15 @@ from .recorder import AsyncRecorder, Recorder
 from .redact import Redactor, safe_defaults, with_content_redaction
 from .replay import ReplayVerifier, VerificationResult
 from .report import generate_report
+from .sandbox import (
+    ConfinementBackend,
+    SandboxAgentError,
+    SandboxError,
+    SandboxOptions,
+    SandboxProtocolError,
+    SandboxTimeoutError,
+    SandboxUnavailableError,
+)
 from .session_chaos import session_chaos_release_orders, session_sibling_chaos_order
 from .store import ForkPointDriftError, TapeConflictError, TapeStore
 from .tape import Tape, TapeSerializer
@@ -213,6 +222,13 @@ __all__ = [
     "StringMatchOracle",
     "ConfinementSpec",
     "ConfinementViolationError",
+    "ConfinementBackend",
+    "SandboxOptions",
+    "SandboxError",
+    "SandboxUnavailableError",
+    "SandboxTimeoutError",
+    "SandboxProtocolError",
+    "SandboxAgentError",
     "CertificateStrength",
     "ReplayCertificate",
     "Branch",

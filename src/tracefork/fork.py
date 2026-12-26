@@ -69,6 +69,14 @@ prefix and prior interventions verbatim, only pay for genuinely new/changed
 continuation. `ForkTransport`/`CoalitionForkTransport`/`fork()`/
 `fork_coalition()` are completely unchanged; `rebase` is a new, parallel
 static method.
+
+All three hand the re-executed agent its nondeterminism the way
+`ReplayVerifier` does (`_with_draws`): the parent's recorded draws up to the
+divergence point, fresh ones after it, kept on `delta_tape.draws`. A rebase
+first reuses the old branch's fresh draws, so ids in a prompt do not defeat
+tail reuse. `branch_digest` folds in `delta_tape.digest()`, which covers
+draws: two forks differing only in fresh draws are different branches, and a
+branch without delta draws keeps the digest it always had.
 """
 
 from __future__ import annotations
@@ -83,7 +91,12 @@ from typing import Any
 import anthropic
 import httpx2
 
-from .boundary_guard import BoundaryGuard, ConfinementSpec
+from .boundary_guard import (
+    BoundaryGuard,
+    ConfinementSpec,
+    ConfinementViolationError,
+    _normalize_host,
+)
 from .constants import (
     CONFINEMENT_TIER_DECLARED,
     CONFINEMENT_TIER_GUARDED,
@@ -91,9 +104,17 @@ from .constants import (
 )
 from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher
-from .nondet import DivergenceError
+from .nondet import (
+    SDK_IDS_PROVENANCE_KEY,
+    BranchNondet,
+    DivergenceError,
+    run_with_nondet,
+    takes_nondet,
+)
 from .observability import instrument
-from .redact import mark_derived, stored_response
+from .redact import capture_redactor, mark_derived, stored_response
+from .sandbox import SandboxDraws, SandboxOptions, run_sandboxed
+from .sandbox_policy import RequestPolicy
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -138,8 +159,28 @@ class _LiveTail(httpx2.BaseTransport):
     def __init__(self) -> None:
         self._inner = httpx2.HTTPTransport()
         self.refused = False
+        self._hosts: tuple[str, ...] | None = None
+
+    def restrict(self, allowed_hosts: tuple[str, ...]) -> None:
+        """For a sandboxed agent, which is spending the user's credential from
+        outside this process: a declared host only."""
+        self._hosts = allowed_hosts
+
+    def _check_restriction(self, request: httpx2.Request) -> None:
+        if self._hosts is None:
+            return
+        host = request.url.host
+        if _normalize_host(host) in {_normalize_host(h) for h in self._hosts}:
+            return
+        raise ConfinementViolationError(
+            f"live call from the sandbox denied: host {host!r} is not in allowed_hosts",
+            violation_kind="connect",
+            attempted=host,
+            declared_allowed_hosts=self._hosts,
+        )
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        self._check_restriction(request)
         sent = {
             name: _PLACEHOLDER_KEY in request.headers[name]
             for name in ("authorization", "x-api-key")
@@ -156,6 +197,17 @@ class _LiveTail(httpx2.BaseTransport):
 
     def close(self) -> None:
         self._inner.close()
+
+
+class _CheckedTail(httpx2.BaseTransport):
+    """A sandboxed agent's tail: nothing reaches `inner` before the policy."""
+
+    def __init__(self, policy: RequestPolicy, inner: httpx2.BaseTransport) -> None:
+        self._policy = policy
+        self._inner = inner
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        return self._inner.handle_request(self._policy.check(request))
 
 
 def find_api_error(exc: BaseException | None) -> anthropic.APIError | None:
@@ -197,6 +249,69 @@ def _fork_client(
     )
 
 
+def _require_callable(
+    agent_fn: Callable[[anthropic.Anthropic], Any] | str, sandbox: SandboxOptions | None
+) -> None:
+    if isinstance(agent_fn, str) and sandbox is None:
+        raise TypeError("a 'module:fn' agent string is only accepted together with sandbox=")
+
+
+def _run_sandboxed(
+    agent_fn: Callable[..., Any] | str,
+    client: anthropic.Anthropic,
+    transport: ForkTransport | CoalitionForkTransport,
+    parent: Tape,
+    step: int,
+    confinement: ConfinementSpec | None,
+    sandbox: SandboxOptions,
+) -> str:
+    """Run the agent in an OS-confined child whose requests come back through
+    `transport`, and return the confinement tier that engaged."""
+    spec = confinement or ConfinementSpec()
+    if isinstance(transport.inner, _LiveTail):
+        transport.inner.restrict(spec.allowed_hosts)
+    policy = RequestPolicy(
+        (request for request, _ in parent.exchanges),
+        client.base_url,
+        allow_server_side=sandbox.allow_server_side,
+        allowed_betas=sandbox.allowed_betas,
+    )
+    transport.inner = _CheckedTail(policy, transport.inner)
+    capture = capture_redactor(transport.matcher)
+    draws = SandboxDraws(
+        parent.draws,
+        parent.provenance,
+        step,
+        redact_fn=capture.apply_request if capture is not None else None,
+    )
+    tier = run_sandboxed(
+        agent_fn,
+        client=client,
+        transport=transport,
+        confinement=spec,
+        options=sandbox,
+        draws=draws,
+    )
+    if draws.applied:
+        marked = parent.provenance.get(SDK_IDS_PROVENANCE_KEY) == "true"
+        _record_draws(transport.delta, parent, step, draws.served, draws.fresh, marked)
+    return tier
+
+
+def _record_draws(
+    delta: Tape,
+    parent: Tape,
+    step: int,
+    served: int,
+    fresh: list[tuple[str, str]],
+    marked: bool,
+) -> None:
+    delta.draws = [*(parent.draws[:served] if step == 0 else ()), *fresh]
+    delta.provenance[_PREFIX_DRAWS_KEY] = str(0 if step == 0 else served)
+    if marked:
+        delta.provenance[SDK_IDS_PROVENANCE_KEY] = "true"
+
+
 def _run_agent(
     agent_fn: Callable[[anthropic.Anthropic], Any],
     client: anthropic.Anthropic,
@@ -221,6 +336,43 @@ def _run_agent(
         raise
     if isinstance(inner, _LiveTail) and inner.refused:
         raise MissingCredentialError(_MISSING_CREDENTIAL)
+
+
+#: `delta_tape.provenance` key: how many of the parent's draws the prefix used.
+_PREFIX_DRAWS_KEY = "fork_prefix_draws"
+
+
+def _with_draws(
+    agent_fn: Callable[..., Any],
+    transport: ForkTransport | CoalitionForkTransport | RebaseTransport,
+    parent: Tape,
+    step: int,
+    reuse: list[tuple[str, str]] | None = None,
+) -> Callable[[anthropic.Anthropic], Any]:
+    """`agent_fn` bound to this fork's draws (see `nondet.BranchNondet`), which
+    end up on `transport.delta`. `parent.draws[:fork_prefix_draws]` plus
+    `delta.draws` are the whole run's draws; a step-0 delta holds the whole run,
+    so it carries its prefix draws itself and counts `0`. An unmarked tape with
+    an agent that takes no required `nondet` gets `agent_fn` back unchanged."""
+    capture = capture_redactor(transport.matcher)
+    delta = transport.delta
+    nondet = BranchNondet(
+        parent.draws,
+        parent.provenance,
+        diverged=lambda: transport._i > step,
+        redact_fn=capture.apply_request if capture is not None else None,
+        reuse=reuse,
+        reuse_has_prefix=step == 0,
+    )
+    marked = nondet.sdk_ids_excluded
+    if not (marked or takes_nondet(agent_fn, marked=marked)):
+        return agent_fn
+
+    def run(client: anthropic.Anthropic) -> None:
+        run_with_nondet(agent_fn, client, nondet=nondet, patch_uuid=marked, scoped=True)
+        _record_draws(delta, parent, step, nondet.prefix_draws, nondet.draws, marked)
+
+    return run
 
 
 @dataclass
@@ -293,7 +445,11 @@ def compute_branch_digest(
     return sha256_hex(payload)
 
 
-def compute_confinement_tier(boundary_guard: bool, confinement: ConfinementSpec | None) -> str:
+def compute_confinement_tier(
+    boundary_guard: bool,
+    confinement: ConfinementSpec | None,
+    sandbox_tier: str | None = None,
+) -> str:
     """The confinement tier for a fork whose re-executed agent ran under the
     given `boundary_guard`/`confinement` kwargs (see `fork()`/
     `fork_coalition()`; `rebase()` takes no `confinement` and so always
@@ -304,9 +460,14 @@ def compute_confinement_tier(boundary_guard: bool, confinement: ConfinementSpec 
     `boundary_guard`'s value, since passing it FORCES the guard active
     (see `fork()`'s docstring); a bare `boundary_guard=True` with no
     `confinement` is the middle tier; neither is the unconfined default.
+    `sandbox_tier` is what `sandbox.run_sandboxed` returned once its OS
+    confinement had engaged, and wins over both.
+
     Purely additive metadata, same discipline as `compute_branch_digest`:
     never fed into `Tape.digest()`.
     """
+    if sandbox_tier is not None:
+        return sandbox_tier
     if confinement is not None:
         return CONFINEMENT_TIER_DECLARED
     if boundary_guard:
@@ -680,13 +841,14 @@ class ForkEngine:
     def fork(
         parent_tape: Tape,
         spec: BranchSpec,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any] | str,  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
+        sandbox: SandboxOptions | None = None,
     ) -> Branch:
         """Fork `parent_tape` at `spec.divergence_step`.
 
@@ -722,9 +884,19 @@ class ForkEngine:
         fingerprints the tape actually stores, not raw request bytes a
         canonicalizing/redacting matcher never persisted.
 
+        `sandbox` (default `None`) runs the agent in an OS-confined child
+        process instead of this one (see `sandbox.py`). `agent_fn` must then be
+        a `"module:fn"` string or an importable module-level function, and the
+        live tail is limited to `confinement.allowed_hosts`, the Messages
+        endpoints and what `parent_tape`'s requests already used (see
+        `sandbox.py`, which also lists what a sandboxed agent may not do:
+        it runs under `BoundaryGuard`). An unavailable or unengaged backend raises
+        `SandboxUnavailableError`; it never falls back to running here.
+
         Returns a `Branch` whose `delta_tape` holds only the exchanges from the
         divergence step onward.
         """
+        _require_callable(agent_fn, sandbox)
         step = spec.divergence_step
         n = len(parent_tape.exchanges)
         if step < 0 or step >= n:
@@ -741,7 +913,15 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
-        _run_agent(agent_fn, client, inner, boundary_guard, confinement)
+        sandbox_tier = None
+        if sandbox is None:
+            assert not isinstance(agent_fn, str)
+            agent = _with_draws(agent_fn, fork_transport, parent_tape, step)
+            _run_agent(agent, client, inner, boundary_guard, confinement)
+        else:
+            sandbox_tier = _run_sandboxed(
+                agent_fn, client, fork_transport, parent_tape, step, confinement, sandbox
+            )
 
         intervened_steps = (step,)
         divergence_request, _ = parent_tape.exchange(step)
@@ -758,7 +938,7 @@ class ForkEngine:
             divergence_exchange_digest=compute_divergence_exchange_digest(
                 divergence_request, spec.mutated_response
             ),
-            confinement_tier=compute_confinement_tier(boundary_guard, confinement),
+            confinement_tier=compute_confinement_tier(boundary_guard, confinement, sandbox_tier),
         )
 
     @staticmethod
@@ -766,13 +946,14 @@ class ForkEngine:
     def fork_coalition(
         parent_tape: Tape,
         spec: CoalitionSpec,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any] | str,  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
+        sandbox: SandboxOptions | None = None,
     ) -> Branch:
         """Fork `parent_tape` at a coalition of steps, forcing each to its own response.
 
@@ -793,12 +974,16 @@ class ForkEngine:
         `agent_fn(client)` call even when `boundary_guard` is left `False`,
         same as `fork()`.
 
+        `sandbox` (default `None`) runs the agent in an OS-confined child, same
+        as `fork()`.
+
         `matcher` (default `None`, byte-identical to before when left off) is
         the same `RequestMatcher` seam `fork()` accepts — pass the SAME
         matcher `parent_tape` was recorded with so the prefix/first-
         intervention divergence assertions compare fingerprints the tape
         actually stores, same rationale as `fork()`'s own `matcher` param.
         """
+        _require_callable(agent_fn, sandbox)
         n = len(parent_tape.exchanges)
         for step in spec.steps:
             if step < 0 or step >= n:
@@ -815,7 +1000,15 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
-        _run_agent(agent_fn, client, inner, boundary_guard, confinement)
+        sandbox_tier = None
+        if sandbox is None:
+            assert not isinstance(agent_fn, str)
+            agent = _with_draws(agent_fn, fork_transport, parent_tape, spec.first_step)
+            _run_agent(agent, client, inner, boundary_guard, confinement)
+        else:
+            sandbox_tier = _run_sandboxed(
+                agent_fn, client, fork_transport, parent_tape, spec.first_step, confinement, sandbox
+            )
 
         first_request, _ = parent_tape.exchange(spec.first_step)
         first_mutated_response = spec.interventions[0].mutated_response
@@ -832,7 +1025,7 @@ class ForkEngine:
             divergence_exchange_digest=compute_divergence_exchange_digest(
                 first_request, first_mutated_response
             ),
-            confinement_tier=compute_confinement_tier(boundary_guard, confinement),
+            confinement_tier=compute_confinement_tier(boundary_guard, confinement, sandbox_tier),
         )
 
     @staticmethod
@@ -840,7 +1033,7 @@ class ForkEngine:
     def rebase(
         old_branch: Branch,
         new_parent_tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
@@ -896,7 +1089,10 @@ class ForkEngine:
         )
 
         client = _fork_client(rebase_transport, api_key, live=post_fork_transport is None)
-        _run_agent(agent_fn, client, inner, boundary_guard, None)
+        agent = _with_draws(
+            agent_fn, rebase_transport, new_parent_tape, step, old_branch.delta_tape.draws
+        )
+        _run_agent(agent, client, inner, boundary_guard, None)
 
         # The fork point's own (request, forced-response) pair — same shape
         # as fork()/fork_coalition()'s divergence_exchange_digest input — is

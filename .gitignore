@@ -23,6 +23,8 @@ __pycache__/
 /examples/demo_report.html
 /junit.xml
 /export.json
+/mutants/
+/mutation-results.txt
 
 # Build, coverage, and tool caches (regenerated on demand)
 /dist/

@@ -47,12 +47,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import Any, Protocol, cast
 
 import httpx2
-
-if TYPE_CHECKING:
-    import anthropic
 
 from . import pricing
 from .boundary_guard import ConfinementSpec
@@ -1027,6 +1024,20 @@ class _StepTally:
         return self.flips + self.no_flips
 
 
+#: Runs one coalition somewhere other than `ForkEngine` (`joint_blame.py`) and
+#: returns the tape whose last response is graded.
+_CoalitionFork = Callable[[CoalitionSpec, "httpx2.BaseTransport | None"], Tape]
+
+
+def _check_coalition_fork(
+    coalition_fork: _CoalitionFork | None,
+    boundary_guard: bool,
+    confinement: ConfinementSpec | None,
+) -> None:
+    if coalition_fork is not None and (boundary_guard or confinement is not None):
+        raise ValueError("boundary_guard and confinement do not apply to a coalition_fork")
+
+
 class BlameEngine:
     """Ranks exchanges by causal flip-rate."""
 
@@ -1034,7 +1045,7 @@ class BlameEngine:
     @instrument("tracefork.blame.rank")
     def rank(
         tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         oracle: Oracle,
         *,
         perturb_factory: Callable[[int], tuple[bytes, object]],
@@ -1051,6 +1062,7 @@ class BlameEngine:
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
         progress: Callable[[int, int], None] | None = None,
+        coalition_fork: _CoalitionFork | None = None,
     ) -> BlameReport:
         """Fork each exchange `k` times with a perturbed response and measure how
         often the graded outcome flips relative to the parent run.
@@ -1101,7 +1113,13 @@ class BlameEngine:
         `total` exactly at the end. A silent, sequential, potentially
         real-money `n x k` loop otherwise gives the caller no way to tell
         progress from a hang.
+
+        `coalition_fork` (default `None`: `ForkEngine`) runs each trial somewhere
+        else and returns the tape whose last response is graded. Everything here
+        (grading, intervals, FDR, budget from `tape`) is unchanged; `agent_fn`,
+        `api_key` and `matcher` are then not used.
         """
+        _check_coalition_fork(coalition_fork, boundary_guard, confinement)
         est = BudgetGovernor.estimate(tape, k=k)
         if est.est_usd > budget_usd:
             raise BudgetExceededError(
@@ -1132,6 +1150,7 @@ class BlameEngine:
                     boundary_guard,
                     confinement,
                     matcher,
+                    coalition_fork,
                 )
                 total_forks += 1
                 if outcome is TrialOutcome.FLIP:
@@ -1206,13 +1225,14 @@ class BlameEngine:
         tape: Tape,
         step_idx: int,
         perturb_factory: Callable[[int], tuple[bytes, object]],
-        agent_fn: Callable[[anthropic.Anthropic], Any],
+        agent_fn: Callable[..., Any],
         oracle: Oracle,
         parent_outcome: bool | None,
         api_key: str | None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
+        coalition_fork: _CoalitionFork | None = None,
     ) -> tuple[TrialOutcome, bool]:
         """Run one fork trial; return ``(outcome, diverged)``.
 
@@ -1234,16 +1254,20 @@ class BlameEngine:
         tail_transport = cast("httpx2.BaseTransport | None", tail_transport_obj)
         spec = BranchSpec(divergence_step=step_idx, mutated_response=mutated_resp)
         try:
-            branch = ForkEngine.fork(
-                tape,
-                spec,
-                agent_fn,
-                post_fork_transport=tail_transport,
-                api_key=api_key,
-                boundary_guard=boundary_guard,
-                confinement=confinement,
-                matcher=matcher,
-            )
+            if coalition_fork is not None:
+                single = CoalitionSpec.single(step_idx, mutated_resp)
+                delta = coalition_fork(single, tail_transport)
+            else:
+                delta = ForkEngine.fork(
+                    tape,
+                    spec,
+                    agent_fn,
+                    post_fork_transport=tail_transport,
+                    api_key=api_key,
+                    boundary_guard=boundary_guard,
+                    confinement=confinement,
+                    matcher=matcher,
+                ).delta_tape
         except MissingCredentialError:
             raise  # not a trial outcome: every live trial would fail the same way
         except Exception as exc:
@@ -1253,10 +1277,9 @@ class BlameEngine:
             # systematically under-blame deep steps.
             return TrialOutcome.UNDEFINED, find_divergence(exc) is not None
 
-        if branch.delta_tape.exchanges:
-            graded = oracle.grade(_outcome_text(branch.delta_tape.exchanges[-1][1]))
-        else:
-            graded = None
+        graded = None
+        if delta.exchanges:
+            graded = oracle.grade(_outcome_text(delta.exchanges[-1][1]))
         if graded is None or parent_outcome is None:
             return TrialOutcome.UNDEFINED, False
         outcome = TrialOutcome.FLIP if graded != parent_outcome else TrialOutcome.NO_FLIP
@@ -1267,7 +1290,7 @@ class BlameEngine:
         tape: Tape,
         steps: tuple[int, ...],
         perturb_factory: Callable[[int], tuple[bytes, object]],
-        agent_fn: Callable[[anthropic.Anthropic], Any],
+        agent_fn: Callable[..., Any],
         oracle: Oracle,
         parent_outcome: bool | None,
         api_key: str | None,
@@ -1277,6 +1300,7 @@ class BlameEngine:
         matcher: RequestMatcher | None = None,
         on_trial: Callable[[], None] | None = None,
         pinned: frozenset[int] = frozenset(),
+        coalition_fork: _CoalitionFork | None = None,
     ) -> _StepTally:
         """Run ``k`` coalition-fork trials for ``steps`` (a joint intervention
         set) and tally FLIP/NO_FLIP/UNDEFINED exactly like ``_run_trial``,
@@ -1317,16 +1341,19 @@ class BlameEngine:
                 tail_transport = cast("httpx2.BaseTransport | None", per_step[top_step][1])
                 spec = CoalitionSpec(interventions=interventions)
                 try:
-                    branch = ForkEngine.fork_coalition(
-                        tape,
-                        spec,
-                        agent_fn,
-                        post_fork_transport=tail_transport,
-                        api_key=api_key,
-                        boundary_guard=boundary_guard,
-                        confinement=confinement,
-                        matcher=matcher,
-                    )
+                    if coalition_fork is not None:
+                        delta = coalition_fork(spec, tail_transport)
+                    else:
+                        delta = ForkEngine.fork_coalition(
+                            tape,
+                            spec,
+                            agent_fn,
+                            post_fork_transport=tail_transport,
+                            api_key=api_key,
+                            boundary_guard=boundary_guard,
+                            confinement=confinement,
+                            matcher=matcher,
+                        ).delta_tape
                 except MissingCredentialError:
                     raise
                 except Exception as exc:
@@ -1335,8 +1362,8 @@ class BlameEngine:
                         tally.divergences += 1
                     continue
 
-                if branch.delta_tape.exchanges:
-                    graded = oracle.grade(_outcome_text(branch.delta_tape.exchanges[-1][1]))
+                if delta.exchanges:
+                    graded = oracle.grade(_outcome_text(delta.exchanges[-1][1]))
                 else:
                     graded = None
                 if graded is None or parent_outcome is None:
@@ -1355,7 +1382,7 @@ class BlameEngine:
     @instrument("tracefork.blame.shapley_rank")
     def shapley_rank(
         tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         oracle: Oracle,
         *,
         perturb_factory: Callable[[int], tuple[bytes, object]],
@@ -1372,6 +1399,7 @@ class BlameEngine:
         matcher: RequestMatcher | None = None,
         progress: Callable[[int, int], None] | None = None,
         detect_conjunctions: bool = False,
+        coalition_fork: _CoalitionFork | None = None,
     ) -> ShapleyReport:
         """Temporal (order-restricted) Shapley blame — additive to `rank()`.
 
@@ -1501,7 +1529,10 @@ class BlameEngine:
         `confinement_risk`'s `projected_trials`
         — see `estimate`'s own docstring). A single shared counter against one
         shared total, not two separately-scaled progress bars.
+
+        `coalition_fork` runs every trial of both phases, as in `rank()`.
         """
+        _check_coalition_fork(coalition_fork, boundary_guard, confinement)
         n = len(tape.exchanges)
         if n == 0:
             return ShapleyReport(results=[], n_permutation_samples=m_samples, k=k, total_forks=0)
@@ -1555,6 +1586,7 @@ class BlameEngine:
             confinement=confinement,
             matcher=matcher,
             progress=(lambda _c, _t: _tick()) if progress is not None else None,
+            coalition_fork=coalition_fork,
         )
         sufficiency_by_step = {r.step_index: r for r in single_step.results}
         parent_outcome = single_step.parent_outcome
@@ -1588,6 +1620,7 @@ class BlameEngine:
                 matcher,
                 on_trial=_tick if progress is not None else None,
                 pinned=pinned,
+                coalition_fork=coalition_fork,
             )
             coalition_forks += k
             return tally.flips / tally.valid if tally.valid > 0 else math.nan

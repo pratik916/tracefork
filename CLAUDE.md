@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(3050 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(3313 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -30,7 +30,7 @@ live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (3050 tests)
+uv run pytest -q                     # full offline suite (3313 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -48,6 +48,9 @@ uv run tracefork replay --check experiments/replay_fixtures   # replay-as-regres
 bash scripts/e2e.sh                  # single-receipt gate: sync, ruff check+format, mypy, README link check, tests+coverage,
                                       # test-count claims vs junit.xml, executed-evidence check, validate --check,
                                       # replay --check, bench, build+twine, wheel smoke, one PASS banner
+bash scripts/mutation.sh             # mutation pass (slow; nightly mutation.yml). Survivors exit 0; a broken
+                                      # tool or a run that tests no mutant exits non-zero. Bounded run:
+                                      # bash scripts/mutation.sh --max-children 2 'tracefork.matcher.*'
 ```
 
 ## Architecture (the parts that span files)
@@ -95,6 +98,12 @@ The product lives in `src/tracefork/`:
   `find_divergence()` unwraps a
   `DivergenceError` from the `APIConnectionError` the SDK wraps transport exceptions in —
   **keep this; without it a real divergence looks like a network blip.**
+  `takes_nondet`/`run_with_nondet` are the one way an agent is handed its draws (replay, fork,
+  eval). `BranchNondet` is the re-run source that leaves the recording: recorded draws until
+  `diverged()` (over-draw or a different kind/env name/path raises `DivergenceError`,
+  under-draw is undetectable), then fresh recorded ones; a rebase first reuses the old
+  branch's. Forks run in server worker threads, so their `UuidPatch` is `scoped=True` (a
+  `ContextVar`; raw `threading.Thread`s see the real `uuid4`); replay stays unscoped.
 - `boundary_guard.py` — `BoundaryGuard`, an **opt-in** (default off) record-mode guard:
   hard-errors on `threading.Thread.start`/`subprocess.Popen` (crossing the single-process
   boundary) and direct `random.random`/`time.monotonic`/`time.sleep` (bypassing
@@ -130,8 +139,8 @@ The product lives in `src/tracefork/`:
   args (the confused-deputy hole). It is not an OS sandbox (`ctypes`, C extensions,
   `mkfifo`/`mknod`, SQLite `ATTACH`/`VACUUM INTO`, writes through earlier-opened
   descriptors, earlier-started workers and DNS trust are outside it; see the module
-  docstring) — Landlock/Seatbelt-grade backends are an explicit future
-  tier.
+  docstring) — for kernel-enforced confinement of a fork see
+  `sandbox.py` below.
   `ForkEngine.fork()`/`fork_coalition()` (`fork.py`) take a matching `confinement=`
   kwarg that forces the guard active for the re-executed agent even when
   `boundary_guard=False`, confining a fork's tail-record phase to a declared
@@ -148,6 +157,31 @@ The product lives in `src/tracefork/`:
   `confinement_diagnostic_to_dict()` is the CLI/web JSON view. Read-only: builds nothing new,
   changes no raise site. `cli.py`'s `fork`/`coalition-fork` commands catch
   `ConfinementViolationError` and print this diagnostic before exiting 1.
+- `sandbox.py` / `_sandbox_child.py` / `sandbox_policy.py` — the opt-in OS sandbox tier for
+  fork re-execution (`ForkEngine.fork(..., sandbox=SandboxOptions())`, `fork`/
+  `coalition-fork`/`session fork --sandbox`; `rebase`, blame, tournament, eval and the server
+  do not use it). The agent runs in a child (`python -I -S -B _sandbox_child.py`) under macOS
+  Seatbelt or Linux Landlock (ABI 3+) plus a seccomp **denylist** (x86_64/aarch64; syscalls
+  newer than `_LAST_SYSCALL` get `ENOSYS`; capabilities are dropped), with no network and no
+  credentials, and proves a forbidden read and socket are refused before importing the agent.
+  An unavailable or unengaged backend raises; it never runs the agent in-process. The child
+  is hostile: the parent parses bounded, exact-shape frames (never pickle). `_sandbox_child.py`
+  is stdlib-only until confined. **What the parent sends** (`sandbox_policy.RequestPolicy`,
+  wrapped round the fork transport's tail only): `POST` to the Messages endpoints on the real
+  client's base URL, the body parsed and re-serialized, and no server-side tool, MCP server,
+  provider-fetched URL, file id or unrecognised body key that the parent tape's requests did
+  not use (`allow_server_side`); `anthropic-beta` only from `allowed_betas` (a tape records no
+  headers); `_LiveTail` also enforces `allowed_hosts`. The prompt text itself still reaches
+  the provider. **Writable roots** (`check_writable_root`) must be empty directories of
+  the user's own, away from the project and anything run or imported: a fixed rule, because a
+  list of dangerous file kinds is never complete. The CLI lists what was left there. **Draws**: the child builds the same
+  `BranchNondet` an in-process fork does and reports fresh draws in its `done` frame, which
+  the parent validates (`nondet.check_draw`) and redacts; a recorded env/file draw the child
+  could not make itself (`pass_env`, readable roots) refuses the fork. The agent also runs
+  under `BoundaryGuard`. The child dies with its parent (`PR_SET_PDEATHSIG` on Linux; on
+  macOS a watcher thread that hostile code can defeat). Bypass attacks, each with an
+  unsandboxed control, are in `tests/sandbox_attacks.py`; `tests/sandbox_hostile.py` is the
+  stand-in hostile child.
 - `transport.py` — `TraceforkTransport` (sync) + `AsyncTraceforkTransport` (async) are the
   capture seam, streaming-SSE capable (buffer via `.read()`/`.aread()`). Record mode tees
   request+response bytes into the tape; replay mode serves recorded bytes and
@@ -312,6 +346,11 @@ The product lives in `src/tracefork/`:
 - `fork.py` — `ForkTransport` runs three phases: prefix-replay ($0, request asserted to
   match the parent), mutation-injection (same request, swapped response), tail-record (the
   counterfactual continuation). `Branch` carries `prefix_replayed`/`tail_recorded` counts.
+  `fork`/`fork_coalition`/`rebase` wrap the agent in `_with_draws` (`nondet.BranchNondet`):
+  fresh draws land on `delta_tape.draws`, `delta_tape.provenance["fork_prefix_draws"]` counts
+  the parent draws the prefix used (parent prefix + delta rebuilds the run), and a step-0
+  delta holds all its draws itself. `branch_digest` covers them through `delta_tape.digest()`;
+  an unmarked tape with no required-`nondet` agent behaves as before.
   `ForkEngine.fork()` re-runs the **same** agent that produced the tape. With no
   `post_fork_transport` and no `api_key` (default `None`), the SDK resolves
   `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` and the base URL, so the tail is billed; an
@@ -334,7 +373,7 @@ The product lives in `src/tracefork/`:
   citable fork point, re-verified independently on every `store.py` `load_branch` (see
   below) rather than trusted once at write time. Every `Branch` also carries
   `confinement_tier` (`compute_confinement_tier(boundary_guard, confinement)`, one of
-  `constants.CONFINEMENT_TIER_NONE`/`_GUARDED`/`_DECLARED`) — an axis orthogonal to a tape's
+  `constants.CONFINEMENT_TIER_NONE`/`_GUARDED`/`_DECLARED`/`_SEATBELT`/`_LANDLOCK`) — an axis orthogonal to a tape's
   own `boundary` tiers, describing how confined the re-executed agent was during the fork's
   tail-record phase; a declared `ConfinementSpec` wins regardless of `boundary_guard`'s value
   (passing it forces the guard active). Branch/store-level metadata only, same discipline as
@@ -594,6 +633,18 @@ The product lives in `src/tracefork/`:
   tape's already-persisted `causal_edges` rows in that cross-tape order — zero new execution,
   a read-only view over data the graph store already has. `tracefork session cross-blame
   <session_id>` is the CLI surface.
+- `joint_blame.py` — a two-tape PROTOTYPE of joint cross-tape coalition blame (one parent,
+  one child, one spawn edge; `docs/cross-tape-blame-spec.md`). `load_joint_session` refuses
+  any other shape; agents are `parent(client, spawn)`/`spawn(task)->str`/`child(client,
+  task)->str`. A step is a `RunRef`; each run stays request-checked and replayed for $0 until
+  its own forced response differs or the value crossing the spawn edge changed, and only then
+  calls the tail. `joint_shapley_rank` requires a bit-exact no-intervention joint replay,
+  then runs the unchanged `BlameEngine.shapley_rank` (walk, but-for check, budget) over the
+  flattened steps through its `coalition_fork` hook (`rank`/`shapley_rank`, `None` = the
+  `ForkEngine` path). Offline only; `CoalitionForkTransport` is untouched.
+  `joint_validate.py` is its planted-cause fixture (conjunctions spanning both tapes,
+  single-tape causes, true negatives); `tests/test_joint_blame.py` also proves it fails when
+  the engine is broken.
 - `session_ops.py` — small, directly-testable helpers backing `cli.py`'s `session` sub-app,
   zero engine-module changes: `parse_spawn_spec`/`record_session` batch-parse `--spawn
   PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one
@@ -835,7 +886,9 @@ The product lives in `src/tracefork/`:
   names) and their runner. `add_case` saves only a minimised tape (`_minimise_tape`:
   exchanges, status/content type, URLs without query/fragment/userinfo, matcher name,
   boundary) as `tapes/<digest>.tape`, never `*.tape.sqlite` (gitignored), and refuses
-  content-redacted tapes. Comparison tests successes out of `k`, so undefined trials count
+  content-redacted tapes. A case with `start_step > 0` also keeps draws (and the SDK-id
+  marker) unless any is `env`/`read_file`; `run_dataset` hands them to the agent through
+  `run_with_nondet`. Comparison tests successes out of `k`, so undefined trials count
   against their version. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
   copy of the tape prefix `[:start_step]`; oracles are a closed set (`string_match`,
   `field_diff`); budget math goes through `blame.exchange_costs`; comparison is per-case
@@ -934,7 +987,8 @@ The product lives in `src/tracefork/`:
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
   409 for a content-redacted or redactor-recorded tape, an unresolvable matcher or a diverging
-  agent; never on by default; 400 for an out-of-range step or invalid base64, 503 with no credential for
+  agent; never on by default; 400 for an out-of-range step, invalid base64 or a replacement that
+  is neither a JSON object nor SSE, 422 (error type only) when the agent fails on it, 503 with no credential for
   a live tail, 502 with type and status only when that API call fails); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
@@ -989,7 +1043,12 @@ The product lives in `src/tracefork/`:
   check: if the tape's `provenance` (see `tape.py`) is non-empty and recorded a
   `matcher_name`, a mismatch against the matcher actually used at replay raises a distinct
   `ProvenanceMismatchError` instead of a generic byte-diff divergence; empty provenance
-  skips the check entirely. `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
+  skips the check entirely. `replayed_fingerprint` is `Tape.digest()` over the requests
+  made (in the matcher's stored form) and responses served, with draws and tool frames
+  copied from the recording, so `fingerprints_match` can be false while `bit_exact` is true
+  (changed bytes a coarse matcher accepted; a refused extra request is a divergence even if
+  the agent swallows the error); both HTML
+  templates then show "matched, fingerprint differs". `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
   and session rollup pick the matcher: supplied (names must agree), else registered, else
   an ASSUMED `safe_defaults().matcher()` for a `"redacted"` tape (redactor rules are never
   stored; hashes still have to match exactly). `verify_for_artifact` raises
@@ -1001,6 +1060,7 @@ The product lives in `src/tracefork/`:
   (`UNVERIFIED`/`HASH_MATCHED`/`BIT_EXACT_FULL_REPLAY`) is constructor-enforced against its
   own `matched`/`total`/fingerprint fields (`ProofEnvelopeError` on overclaim) — a typed
   ceiling on the bit-exactness claim instead of a bare boolean a caller could misreport.
+  `HASH_MATCHED` requires `0 < matched <= total`.
   `certificate_from_verification(result, tape)` is the sole producer wired to real data,
   recomputing the recorded fingerprint from `tape.digest()` rather than trusting `result`'s
   own field. Additive only: `VerificationResult.certificate` defaults to `None` and
@@ -1020,7 +1080,7 @@ The product lives in `src/tracefork/`:
   endpoint-badge dict: green (`brightgreen`) only when replay is bit-exact
   AND validate's `overall_top1_precision` clears the same 0.7 bar
   `cli.py`'s `validate` command already prints against AND its negative control is present
-  and below `constants.VALIDATE_CONTROL_THRESHOLD`, red on a detected
+  and below `constants.VALIDATE_CONTROL_THRESHOLD` AND `fingerprints_match` is not `False`, red on a detected
   replay divergence, yellow otherwise — a `content_redacted` tape (see
   `redact.py` / tracefork-bge.20) never badges green regardless of the
   other evidence. The badge message embeds the receipt's own fingerprint
@@ -1040,7 +1100,8 @@ The product lives in `src/tracefork/`:
   `Tape.digest()`/`fork.py`'s `branch_digest`. `sign_release_receipt(receipt, signing_key=)`
   HMAC-SHA256-signs it when `TRACEFORK_RELEASE_SIGNING_KEY` is set — documented honestly as
   a symmetric attestation, **not** a DSSE/asymmetric signature; `verify_release_receipt_
-  signature()` checks one back. `tracefork release-receipt <version>` writes the signed
+  signature()` recomputes the digest from the body before checking the HMAC, so an edited
+  receipt fails. `tracefork release-receipt <version>` writes the signed
   receipt to `docs/release_receipts/<version>.json` (exit 1 if the replay corpus or
   calibration sweep isn't clean).
 - `proxy.py` — `RecordProxy`/`ReplayProxy` (wired into FastAPI apps via
@@ -1107,7 +1168,9 @@ The product lives in `src/tracefork/`:
   stubbed in replay; Live/websocket calls are not covered — + a
   `BasePlugin` registered once on the `Runner` for agent/model/tool before/after boundaries) are the concrete adapters, each its
   own optional extra with every framework import guarded, so `import tracefork`
-  and the whole offline suite work with none of them installed. Where a
+  and the whole offline suite work with none of them installed. CI's `adapter-extras` job
+  runs each extra's module plus `tests/test_adapters_real_packages.py`, and fails a leg unless
+  the real-package tests in its `required` matrix field ran and passed. Where a
   framework's exact internal attribute names/event shapes aren't a documented
   stable API, injection is defensive (a short candidate list, never one
   hard-coded name) — see each module's docstring. `pydantic_ai.py` (Pydantic AI: `bind()` injects into the async openai/anthropic client its
@@ -1139,8 +1202,9 @@ The product lives in `src/tracefork/`:
   direct calls to the exact 5 call-shapes `BoundaryGuard` patches
   (`Thread.start`/`Popen.__init__`/`random.random`/`time.monotonic`/`time.sleep`) plus
   `uuid.uuid4` (patched globally by `recorder.py`, not `BoundaryGuard`, but the same class of
-  violation), outside a tiny, comment-justified `SANCTIONED_CALL_SITES` allowlist (today:
-  only `store.py`'s `uuid.uuid4().hex[:12]` id-generator calls). Turns the prose invariant
+  violation), outside a tiny, comment-justified `SANCTIONED_CALL_SITES` allowlist
+  (`store.py`'s `uuid.uuid4().hex[:12]` id generators, the sandbox broker's `Popen`/
+  `time.monotonic`, and the sandboxed child's parent-watch thread). Turns the prose invariant
   ("tracefork's own source never bypasses `NondetSource`/`BoundaryGuard`") into a
   machine-checked one, reusing `coverage.py`'s existing `_call_path` dotted-path resolver
   rather than duplicating it. Same best-effort scope limits as `coverage.py`'s own lint

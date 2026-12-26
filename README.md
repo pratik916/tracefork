@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (3050 tests, $0)
+uv run pytest -q                       # full offline suite (3313 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -132,6 +132,58 @@ on a name clash, and a malformed entry stops `serve`).
 > is an estimate, not a hard cap. `blame` and `tournament` on a *real* run also call the live
 > API and are budget-checked; the offline, $0 proof that blame works is `tracefork validate`.
 
+### Sandboxed forks (opt-in)
+
+A fork re-executes agent code. `--sandbox` on `fork`, `coalition-fork` and `session fork`
+(`sandbox=SandboxOptions()` from Python) runs that code in a child process the kernel confines:
+macOS Seatbelt, or Linux Landlock (ABI 3 or later) with a seccomp filter on x86_64 and aarch64.
+The child has no network and no credentials. The parent keeps the tape and your key, and sends
+the child's model calls itself, only to an `--allowed-host` and only as `POST` to the Messages
+endpoints. It refuses a request that uses a server-side tool, an MCP server, a URL or file id the
+provider would fetch, or another request key that the recorded run did not use
+(`--sandbox-allow-server-side` lifts this), and any `anthropic-beta` value not named with
+`--sandbox-beta`.
+
+```bash
+uv run tracefork fork <run_id> --step 2 --response new.json --agent myproj.agent:run \
+  --sandbox --allowed-host api.anthropic.com --writable-root "$(mktemp -d)"
+```
+
+A writable root has to be an empty directory of your own, outside your project, any git
+repository or Python package, dot directories, `sys.path` and `PATH` entries, the Python install,
+system directories and the trace store. After the run the command lists what the agent left there.
+Copy back what you want to keep once you have looked at it.
+
+The child can read the Python environment, `sys.path`, the working directory, the writable roots,
+each `--readable-root` and the system libraries; never `/`, your home directory or anything above
+it. It gets an empty environment plus each `--sandbox-env NAME`. If the sandbox is unavailable or
+does not engage, the fork fails and nothing is saved; a sandboxed branch records
+`os-seatbelt-v1` or `os-landlock-seccomp-v1` as its confinement tier.
+
+Know the limits before relying on it:
+
+- Your project is readable, `.env` and `store.db` included, and what the agent reads it can send
+  to the allowed model host.
+- The prompt itself reaches the provider. The child writes it and picks the model and
+  `max_tokens`, and a server tool that the recorded run used can be steered by it.
+- What the agent leaves in a writable root is untrusted.
+- `--budget` is an estimate from the recorded run, not a cap: the child can make up to 1,000 live
+  calls (`SandboxOptions.max_requests`), on any model.
+- The agent also runs under `BoundaryGuard`: threads, `time.sleep`, `time.monotonic` and direct
+  `random` are refused.
+- A recorded `get_env` or `read_file` draw is served only if the child could make it itself
+  (`--sandbox-env`, `--readable-root`); otherwise the fork is refused.
+- If the parent is killed, Linux kills the child. On macOS the child notices from a thread, which
+  hostile code can defeat; a child left behind stays confined.
+- The kernel is shared, so a kernel bug escapes. Memory and CPU are not strongly limited.
+- Apple has deprecated `sandbox-exec`; if a macOS release rejects the profile, forks fail closed.
+- On macOS one `ioctl` can still send SIGIO to another process (ignored by default).
+- On Linux `chmod`, `chown`, `utime` and extended attributes are denied even inside writable roots.
+- The agent must be an importable module-level function, and a `--matcher module:fn` is still
+  imported unsandboxed in the parent.
+- `blame`, `tournament`, `eval` and the server's click-to-fork do not use the sandbox. Windows has
+  no backend. gVisor is not one: it needs its own runtime and an OCI image.
+
 ### Eval cases from recorded runs
 
 A blamed run can become a regression test. A dataset is a committable directory
@@ -148,8 +200,9 @@ uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --baseline 
 `propose` reads the results `blame` already stored ($0) and writes a **draft**; `run` skips
 drafts. The dataset gets a minimised copy of the tape: request and response bodies, response
 status and content type, request URLs without query, fragment or userinfo, the matcher name
-and the boundary label. Nondeterminism draws (environment values, file contents) and
-tool-exchange frames are left out. Bodies are **not** redacted (prefix matching needs them,
+and the boundary label. A case with `start_step` above 0 also keeps the clock, id and random
+draws its prefix needs; a tape with any environment or file draw keeps none, so an agent that
+puts those in its prefix needs `start_step` 0. Tool-exchange frames are left out. Bodies are **not** redacted (prefix matching needs them,
 and a canonicalizing matcher's request body also holds URL query values and matched headers),
 so a human has to check them, and `dataset.json`, for secrets before committing.
 Content-redacted tapes are refused.
@@ -157,7 +210,8 @@ Content-redacted tapes are refused.
 `run` re-executes the agent: exchanges before the case's `start_step` come from the tape,
 later calls are fresh, and the last response is graded (`string_match` or `field_diff`).
 A case with `start_step` above 0 only works while the agent rebuilds the same prefix
-requests; to evaluate a prompt change, use `start_step` 0 (`eval propose --step 0`).
+requests (how many ids or clock reads it draws may differ); to evaluate a prompt change, use
+`start_step` 0 (`eval propose --step 0`).
 The agent is `fn(client)`, or `fn(client, input)` when the case has an `input`. Instead of
 `--live`, `--transport pkg.mod:factory` supplies `factory(case_id, trial)` returning an
 `httpx2` transport, priced at $0.
@@ -280,8 +334,10 @@ opt-in `BoundaryGuard` turns the catchable violations into a loud error at recor
 **Your agent's own draws.** Take the recorder's source as `rec.nondet` and declare it on the
 agent, `def agent(client, nondet): ...`; `replay` and `verify` then pass the recorded draws
 back as `nondet=`, and serve direct `uuid.uuid4()` calls from the tape too. Keep only the agent
-inside the `with` block. `fork`, `blame`, `tournament` and `eval` do not supply a source yet, so
-an agent that requires `nondet` cannot be forked. To read a tape's draws yourself, use
+inside the `with` block. `fork`, `coalition-fork`, `blame`, `tournament` and `eval` supply it
+too: recorded draws up to the divergence point, fresh ones after it, which a fork keeps on its
+`delta_tape` (so two forks with different fresh draws have different digests). Asking for more
+or different draws than were recorded before that point is a divergence. To read a tape's draws yourself, use
 `tracefork.nondet.replay_nondet(tape.draws, tape.provenance)`. Tapes recorded before the SDK's
 idempotency-key uuids were left out mix them with yours; re-record to read those directly.
 
@@ -467,6 +523,7 @@ src/tracefork/        transport, tape, nondet, recorder, replay, matcher, redact
                       release_receipt, ci_calibration, tournament, interop, observability,
                       proxy, bedrock_transport, eventstream, boundary_guard, plugins,
                       session_* (ops, replay, cost, chaos), cross_tape_blame, locate, query,
+                      joint_blame (two-tape prototype), joint_validate,
                       cli, adapters/, providers/ (and more -- see the directory)
 src/tracefork_spike/  the original bit-exact record/replay spike
 web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, and a
@@ -474,15 +531,16 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
                       web/runs.html and web/session_report.html are the runs index / session report
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
-docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                3050 offline tests ($0, no key)
+docs/                 stability, plugin API, packaging decisions, session design spike and
+                      cross-tape blame spec, release receipts
+tests/                3313 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 3050 offline tests
+uv run pytest -q                       # all 3313 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

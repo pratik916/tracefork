@@ -175,8 +175,8 @@ machine's own name.
 * The guard is process-wide, so other threads are confined during the window.
 * `/dev/null` is a write like any other; declare it as a writable root.
 
-Landlock/Seatbelt-grade backends are an explicitly out-of-scope future
-escalation tier.
+For confinement the kernel enforces, see `sandbox.py`: it runs the agent in a
+child process under Seatbelt or Landlock plus seccomp, with this guard inside it.
 """
 
 from __future__ import annotations

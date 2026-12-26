@@ -5,6 +5,8 @@ tests/test_spike0.py's pattern, for the production package)."""
 from __future__ import annotations
 
 import random
+import threading
+import uuid
 
 import anthropic
 import httpx2
@@ -16,6 +18,7 @@ from tracefork.nondet import (
     DriftingNondet,
     RecordingNondet,
     ReplayNondet,
+    UuidPatch,
     find_divergence,
 )
 from tracefork.tape import Tape
@@ -155,3 +158,34 @@ def test_random_channel_negative_control_drift_is_detected():
     divergence = find_divergence(exc_info.value)
     assert divergence is not None
     assert isinstance(divergence, DivergenceError)
+
+
+# ── scoped UuidPatch ─────────────────────────────────────────────────────────
+
+
+def test_scoped_uuid_patch_is_invisible_to_another_thread():
+    source = RecordingNondet()
+    seen: list[uuid.UUID] = []
+    patch = UuidPatch(source, scoped=True)
+    patch.install()
+    try:
+        thread = threading.Thread(target=lambda: seen.append(uuid.uuid4()))
+        thread.start()
+        thread.join()
+        assert source.draws == []
+        mine = uuid.uuid4()
+    finally:
+        patch.restore()
+    assert source.draws == [("uuid", mine.hex)]
+    assert len(seen) == 1
+
+
+def test_scoped_uuid_patches_restored_out_of_order_end_at_the_real_uuid4():
+    real = uuid.uuid4
+    first = UuidPatch(RecordingNondet(), scoped=True)
+    second = UuidPatch(RecordingNondet(), scoped=True)
+    first.install()
+    second.install()
+    first.restore()
+    second.restore()
+    assert uuid.uuid4 is real

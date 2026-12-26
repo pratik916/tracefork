@@ -1,5 +1,6 @@
 """Replay + DriftDoctor tests — all offline, no API keys."""
 
+import contextlib
 import json
 import uuid
 from pathlib import Path
@@ -9,9 +10,10 @@ import httpx2
 import pytest
 
 from tests.fakes import ScriptedFakeLLM, make_text_response, make_tool_use_response
-from tracefork.matcher import bedrock_matcher
+from tracefork.matcher import IdentityMatcher, bedrock_matcher
 from tracefork.nondet import NondetSource
 from tracefork.recorder import Recorder
+from tracefork.redact import safe_defaults
 from tracefork.replay import (
     DriftCause,
     DriftDoctor,
@@ -381,3 +383,86 @@ def test_unmarked_tape_leaves_uuid4_and_optional_nondet_alone():
 
     assert ReplayVerifier(tape, agent).verify().bit_exact
     assert seen == [None, True]
+
+
+# ── replayed fingerprint is computed from what was requested and served ──────
+
+
+def _ask(client: anthropic.Anthropic, content: str) -> None:
+    client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=100,
+        messages=[{"role": "user", "content": content}],
+    )
+
+
+def test_swallowed_extra_request_changes_the_replayed_fingerprint():
+    tape = _record_tape([TEXT_RESP])
+
+    def swallow(client):
+        _agent_fn(client)
+        with contextlib.suppress(Exception):
+            _ask(client, "EXTRA")
+
+    result = ReplayVerifier(tape, swallow).verify()
+    assert result.bit_exact is False  # hiding the refusal does not undo it
+    assert result.divergence is not None and result.divergence.step_index == 1
+    assert result.fingerprints_match is False
+    assert result.replayed_fingerprint not in ("", result.recorded_fingerprint)
+
+
+def test_coarse_matcher_accepting_changed_bytes_changes_the_fingerprint():
+    class Coarse(IdentityMatcher):
+        def live_fingerprint(self, request):
+            return "same"
+
+        def stored_fingerprint(self, stored):
+            return "same"
+
+    tape = _record_tape([TEXT_RESP])
+    result = ReplayVerifier(tape, lambda c: _ask(c, "Changed"), matcher=Coarse()).verify()
+    assert result.bit_exact is True
+    assert result.fingerprints_match is False
+
+
+def test_draw_divergence_after_all_exchanges_keeps_fingerprints_matching():
+    tape = _record_tape([TEXT_RESP])
+
+    def extra_draw(client, nondet):
+        _agent_fn(client)
+        nondet.now_iso()
+
+    result = ReplayVerifier(tape, extra_draw).verify()
+    assert result.bit_exact is False
+    assert result.fingerprints_match is True
+
+
+@pytest.mark.parametrize("make", [bedrock_matcher, lambda: safe_defaults().matcher()])
+def test_clean_replay_under_a_rewriting_matcher_still_matches(make):
+    matcher = make()
+    tape = Tape()
+    transport = TraceforkTransport("record", tape, ScriptedFakeLLM([TEXT_RESP]), matcher=matcher)
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.Client(transport=transport),
+        max_retries=0,
+    )
+    _agent_fn(client)
+
+    result = ReplayVerifier(tape, _agent_fn, matcher=matcher).verify()
+    assert result.bit_exact is True
+    assert result.fingerprints_match is True
+
+
+def test_altered_served_response_is_detected(monkeypatch):
+    tape = _record_tape([TEXT_RESP])
+    serve = TraceforkTransport.handle_request
+
+    def altered(self, request):
+        response = serve(self, request)
+        return httpx2.Response(200, headers=response.headers, content=response.read() + b" ")
+
+    monkeypatch.setattr(TraceforkTransport, "handle_request", altered)
+    result = ReplayVerifier(tape, _agent_fn).verify()
+    assert result.bit_exact is True
+    assert result.fingerprints_match is False

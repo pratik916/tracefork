@@ -70,7 +70,6 @@ from .observability import instrument
 from .tape import Tape
 
 if TYPE_CHECKING:
-    import anthropic
     import httpx2
 
 __all__ = [
@@ -196,7 +195,7 @@ class TournamentEngine:
         *,
         step_index: int,
         variants: list[Variant],
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         oracle: Oracle,
         k: int = 10,
         budget_usd: float = 5.0,
@@ -348,7 +347,7 @@ class TournamentEngine:
         tape: Tape,
         step_index: int,
         variant: Variant,
-        agent_fn: Callable[[anthropic.Anthropic], Any],
+        agent_fn: Callable[..., Any],
         oracle: Oracle,
         api_key: str | None,
         boundary_guard: bool,

@@ -1,169 +1,136 @@
 #!/usr/bin/env python3
-"""scripts/mutation_summary.py — offline `mutmut junitxml` summarizer
-(tracefork-bge.49).
+"""scripts/mutation_summary.py — offline summarizer of `mutmut
+export-cicd-stats` (tracefork-bge.49).
 
 `mutmut` (see the optional `mutation` extra + `[tool.mutmut]` in
-`pyproject.toml`) mutates `transport.py`/`tape.py`/`matcher.py`/`blame.py` —
-the four modules this bead's mutation-testing pass proof-bears — and reports
-one `<testcase>` per mutant via `mutmut junitxml`. A killed mutant (the test
-suite genuinely caught the injected bug) has no `<failure>` child; a mutant
-that survived, timed out, or came back "suspicious" (an inconsistent/flaky
-run) does carry one, tagged via the failure's `type` attribute. This script
-turns that report into a small `MutationSummary` — killed/survived/timeout/
-suspicious counts plus a `killed / total` mutation score — the same
-"parse the JUnit report a prior step already wrote" pattern
-`scripts/check_executed_evidence.py` (tracefork-bge.25) established.
+`pyproject.toml`) mutates `transport.py`/`tape.py`/`matcher.py`/`blame.py` and
+writes its counts to `mutants/mutmut-cicd-stats.json`. This script prints them
+with a `killed / checked` mutation score.
 
-Deliberately informational, never a merge gate: `scripts/mutation.sh` and
-`.github/workflows/mutation.yml` (nightly cron + `workflow_dispatch` only,
-never `push`/`pull_request`) invoke this script's CLI with no `--fail-under`,
-so it always exits 0 regardless of how many mutants survived — the report is
-for human review, not for blocking a PR on a coverage-detection technique
-still being calibrated. `--fail-under` exists for a future, deliberate
-opt-in tightening; nothing in this repo's wiring passes it today.
+Surviving mutants are informational: without `--fail-under` they exit 0. A
+broken tool is not: `mutmut run` can exit 0 having tested nothing, so a
+missing or malformed report, or one in which no mutant was tested, exits 1.
 
-Offline/$0 — pure local file parsing, no network, no subprocess spawned by
-this module itself. Uses stdlib `xml.etree.ElementTree` deliberately (no new
-dependency), for the same trust-boundary reason `check_executed_evidence.py`
-does: the XML parsed here is `mutmut-junit.xml`, freshly written by `mutmut`
-itself in the very same run that then invokes this script — never an
-externally-sourced or attacker-controlled document.
+Offline/$0 — pure local file parsing.
 
-    uv run python scripts/mutation_summary.py --junit-xml mutmut-junit.xml
+    uv run python scripts/mutation_summary.py
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
-DEFAULT_JUNIT_XML = Path("mutmut-junit.xml")
+DEFAULT_STATS = Path("mutants/mutmut-cicd-stats.json")
 
-_FAILURE_STATUSES = ("survived", "timeout", "suspicious")
+#: mutmut's `total` also counts mutants it never ran; the rest add up to it.
+_COUNTS = (
+    "killed",
+    "survived",
+    "no_tests",
+    "skipped",
+    "suspicious",
+    "timeout",
+    "check_was_interrupted_by_user",
+    "segfault",
+)
 
 
 class MutationSummaryError(RuntimeError):
-    """Raised when the mutmut JUnit report can't be read as evidence."""
+    """Raised when the mutmut stats report can't be read as evidence."""
 
 
 @dataclass(frozen=True)
 class MutationSummary:
-    """Aggregate counts parsed from a `mutmut junitxml` report.
-
-    `score` is the classic mutation-score ratio, `killed / total` (`0.0` for
-    an empty report — never a `ZeroDivisionError`): `1.0` means every mutant
-    introduced into the scoped modules was caught by the test suite.
-    """
+    """Counts from `mutmut export-cicd-stats`, plus the derived `not_checked`."""
 
     total: int
     killed: int
     survived: int
-    timeout: int
+    no_tests: int
+    skipped: int
     suspicious: int
-    score: float
+    timeout: int
+    check_was_interrupted_by_user: int
+    segfault: int
+
+    @property
+    def not_checked(self) -> int:
+        return self.total - sum(getattr(self, name) for name in _COUNTS)
+
+    @property
+    def tested(self) -> int:
+        """Mutants a test run actually gave a verdict on."""
+        return self.killed + self.survived + self.timeout + self.suspicious + self.segfault
+
+    @property
+    def score(self) -> float:
+        """`killed / checked`, leaving out skipped mutants; 0.0 when none."""
+        checked = self.total - self.not_checked - self.skipped
+        return self.killed / checked if checked else 0.0
 
 
-def _status_of(testcase: ET.Element) -> str:
-    """Return one of `"killed"`/`"survived"`/`"timeout"`/`"suspicious"` for
-    one `mutmut junitxml` `<testcase>` element.
+def summarize_mutmut_stats(path: Path) -> MutationSummary:
+    """Read the stats JSON at `path`.
 
-    A mutant mutmut could not kill carries a `<failure>` child whose `type`
-    attribute names which of the three it is; a killed mutant (the test
-    suite genuinely caught it) has no `<failure>` child at all. An
-    unrecognized or missing `type` on a present `<failure>` still counts as
-    a failure — conservatively bucketed as `"survived"`, the worse-case
-    default — rather than being silently dropped from the total.
-    """
-    failure = testcase.find("failure")
-    if failure is None:
-        return "killed"
-    status = (failure.get("type") or "").strip().lower()
-    return status if status in _FAILURE_STATUSES else "survived"
-
-
-def parse_mutmut_junit(path: Path) -> list[str]:
-    """Parse a `mutmut junitxml` report into a list of per-mutant statuses.
-
-    Raises `MutationSummaryError` if `path` is missing or the XML fails to
-    parse — a missing/malformed report is a hard failure here too, never a
-    silent empty-summary pass-through.
+    Raises `MutationSummaryError` if it is missing or malformed, never
+    returning an empty summary in its place.
     """
     if not path.is_file():
-        raise MutationSummaryError(f"mutmut junit xml report not found: {path}")
+        raise MutationSummaryError(f"mutmut stats report not found: {path}")
     try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError as exc:
-        raise MutationSummaryError(f"mutmut junit xml report is malformed: {path} ({exc})") from exc
-    return [_status_of(testcase) for testcase in root.iter("testcase")]
-
-
-def summarize_mutmut_junit(path: Path) -> MutationSummary:
-    """Summarize the `mutmut junitxml` report at `path` into a `MutationSummary`.
-
-    Raises `MutationSummaryError` under the same conditions as
-    `parse_mutmut_junit`.
-    """
-    statuses = parse_mutmut_junit(path)
-    total = len(statuses)
-    killed = statuses.count("killed")
-    survived = statuses.count("survived")
-    timeout = statuses.count("timeout")
-    suspicious = statuses.count("suspicious")
-    score = killed / total if total else 0.0
-    return MutationSummary(
-        total=total,
-        killed=killed,
-        survived=survived,
-        timeout=timeout,
-        suspicious=suspicious,
-        score=score,
-    )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        counts = {name: data[name] for name in ("total", *_COUNTS)}
+    except (ValueError, KeyError, TypeError) as exc:
+        raise MutationSummaryError(f"mutmut stats report is malformed: {path} ({exc!r})") from exc
+    if not all(type(value) is int for value in counts.values()):
+        raise MutationSummaryError(f"mutmut stats report is malformed: {path} (non-integer)")
+    return MutationSummary(**counts)
 
 
 def format_summary(summary: MutationSummary) -> str:
     """Render a `MutationSummary` as one human-readable line."""
     return (
-        f"mutation summary: {summary.killed}/{summary.total} killed "
-        f"(survived={summary.survived}, timeout={summary.timeout}, "
-        f"suspicious={summary.suspicious}, score={summary.score:.2%})"
+        f"mutation summary: total={summary.total}, killed={summary.killed}, "
+        f"survived={summary.survived}, no tests={summary.no_tests}, "
+        f"timeout={summary.timeout}, suspicious={summary.suspicious}, "
+        f"segfault={summary.segfault}, not checked={summary.not_checked}, "
+        f"score={summary.score:.2%}"
     )
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point. Returns a process exit code (0 or 1).
-
-    Informational by default: exits 0 even when mutants survived. Only
-    exits 1 when `--fail-under` is explicitly passed AND the observed score
-    falls short of it — nothing in this repo's nightly/local wiring passes
-    `--fail-under`, so the default invocation can never fail the job.
-    """
+    """CLI entry point. Returns a process exit code (0 or 1)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--junit-xml",
+        "--stats",
         type=Path,
-        default=DEFAULT_JUNIT_XML,
-        help=f"path to the mutmut junitxml report (default: {DEFAULT_JUNIT_XML})",
+        default=DEFAULT_STATS,
+        help=f"path to the mutmut stats JSON (default: {DEFAULT_STATS})",
     )
     parser.add_argument(
         "--fail-under",
         type=float,
         default=None,
         help="optional mutation-score floor (0.0-1.0); exit 1 if the observed score is "
-        "lower. Omitted by default everywhere in this repo's CI/nightly wiring, keeping "
-        "this script purely informational.",
+        "lower. Omitted by default, keeping surviving mutants informational.",
     )
     args = parser.parse_args(argv)
 
     try:
-        summary = summarize_mutmut_junit(args.junit_xml)
+        summary = summarize_mutmut_stats(args.stats)
     except MutationSummaryError as exc:
         print(f"mutation summary: {exc}", file=sys.stderr)
         return 1
 
     print(format_summary(summary))
+
+    if not summary.tested:
+        print("mutation summary: FAILED (no mutant was tested)", file=sys.stderr)
+        return 1
 
     if args.fail_under is not None and summary.score < args.fail_under:
         print(

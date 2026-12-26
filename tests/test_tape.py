@@ -56,6 +56,22 @@ def test_save_load_roundtrip():
         os.unlink(path)
 
 
+def test_saved_tape_has_no_schema_version_row_and_a_legacy_row_is_ignored(tmp_path):
+    import sqlite3
+
+    tape = _make_tape()
+    path = str(tmp_path / "t.tape.sqlite")
+    tape.save(path)
+    con = sqlite3.connect(path)
+    query = "SELECT COUNT(*) FROM meta WHERE key = 'schema_version'"
+    (rows,) = con.execute(query).fetchone()
+    assert rows == 0
+    con.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+    con.commit()
+    con.close()
+    assert Tape.load(path).digest() == tape.digest()
+
+
 def test_dedup_identical_blobs():
     tape = Tape()
     tape.append_exchange(b"same-request", b"same-response")

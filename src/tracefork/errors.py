@@ -31,7 +31,7 @@ class TraceforkError(Exception):
     ``QueryError``, ``TapeConflictError``, ``ForkPointDriftError``,
     ``AgentNotAllowlistedError``, ``OtlpExportError``, ``EvalDatasetError``,
     ``MissingCredentialError``, ``IngestError``, ``PluginLoadError``,
-    ``DiffInputError``).
+    ``DiffInputError``, ``SandboxError`` and its subclasses).
     Catch this to handle any tracefork-raised error generically; catch a specific
     subclass to handle just that one.
     """

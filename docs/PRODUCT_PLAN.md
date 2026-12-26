@@ -97,8 +97,9 @@ Ordered by the build sequence in §5. Each item names what exists and what's mis
   response. The engine and a local click-to-fork exist; the hosted, multi-tenant version doesn't.
 - A **sandboxed** compute tier for replay and fork. Forking re-executes customer agent code, so it's
   remote code execution by design. `ConfinementSpec` (declared writable roots and allowed hosts)
-  is the beginning, but it is not an OS sandbox. This needs gVisor, Firecracker or Landlock-grade
-  isolation before any untrusted code runs.
+  is not an OS sandbox. The CLI and `ForkEngine` now have an opt-in one (`sandbox.py`: Seatbelt,
+  Landlock plus seccomp), which the server's click-to-fork does not use and which shares the host
+  kernel. A hosted tier still needs that wired in, or gVisor/Firecracker, before untrusted code runs.
 
 ### Evaluate
 - **Datasets:** versioned eval cases, with a one-click "turn this failing run into a case" (input +

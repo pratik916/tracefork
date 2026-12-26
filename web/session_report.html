@@ -199,6 +199,9 @@ function replayBadgeHtml(replay) {
   if (replay.forensic_only) {
     return `<span class="tag tag-neutral">replay ${replay.matched}/${replay.total} forensic only</span>`;
   }
+  if (replay.bit_exact && replay.fingerprints_match === false) {
+    return `<span class="tag tag-neutral">replay ${replay.matched}/${replay.total} matched, fingerprint differs</span>`;
+  }
   if (replay.bit_exact) {
     return `<span class="tag tag-pass">replay ${replay.matched}/${replay.total} bit-exact</span>`;
   }
