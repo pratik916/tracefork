@@ -58,8 +58,10 @@ jobs:
   # otherwise only ever exercised against a synthetic double (the main `test`
   # job above installs none of these extras -- every adapter test module
   # importorskips on its real package). This job installs each optional
-  # framework extra IN ISOLATION and runs that adapter's test module against
-  # the real import. Deliberately NOT a `needs:` of (or `needs:`-ed by) the
+  # framework extra IN ISOLATION and runs that adapter's test module, plus
+  # tests/test_adapters_real_packages.py, against the real import. Each leg
+  # then fails unless the `required` real-package tests for its extra ran and
+  # passed, so a leg cannot go green by skipping everything. Deliberately NOT a `needs:` of (or `needs:`-ed by) the
   # main `test` job -- they run independently, so a red leg here never blocks
   # it -- and `continue-on-error: true` per leg means a fast-moving pre-1.0
   # upstream going red doesn't fail this job/workflow either, only surfaces
@@ -75,16 +77,29 @@ jobs:
         include:
           - extra: frameworks
             test_path: tests/test_adapters_langchain.py
+            required: |
+              tests.test_adapters_real_packages::test_langchain_openai_records_then_replays
+              tests.test_adapters_real_packages::test_langchain_anthropic_records_then_replays
           - extra: openai-agents
             test_path: tests/test_adapters_openai_agents.py
+            required: |
+              tests.test_adapters_real_packages::test_agents_two_turn_tool_run_replays
           - extra: crewai
             test_path: tests/test_adapters_crewai.py
+            required: |
+              tests.test_adapters_crewai::test_real_crew_replays_and_every_step_has_outputs
           - extra: autogen
             test_path: tests/test_adapters_autogen.py
+            required: |
+              tests.test_adapters_real_packages::test_autogen_records_then_replays
           - extra: adk
             test_path: tests/test_adapters_adk.py
+            required: |
+              tests.test_adapters_adk::test_real_adk_runner_with_a_string_model_agent_replays
           - extra: pydantic-ai
             test_path: tests/test_adapters_base.py
+            required: |
+              tests.test_adapters_real_packages::test_pydantic_ai_openai_stays_on_tracefork_across_agent_reentry
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -103,4 +118,13 @@ jobs:
           CLIENT_MODULE: ${{ matrix.extra == 'crewai' && 'litellm' || 'autogen_ext.models.openai' }}
         run: uv run python -c "import importlib, os; importlib.import_module(os.environ['CLIENT_MODULE'])"
       - name: Adapter tests against the real framework
-        run: uv run pytest "${{ matrix.test_path }}" -q
+        run: >-
+          uv run pytest "${{ matrix.test_path }}" tests/test_adapters_real_packages.py
+          -q --junit-xml=junit.xml
+      - name: Check the real-framework tests ran and passed
+        env:
+          REQUIRED_TESTS: ${{ matrix.required }}
+        run: |
+          printf '%s\n' "$REQUIRED_TESTS" > "$RUNNER_TEMP/required.txt"
+          uv run python scripts/check_executed_evidence.py \
+            --junit-xml junit.xml --manifest "$RUNNER_TEMP/required.txt"
