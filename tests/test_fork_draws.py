@@ -404,3 +404,26 @@ def test_eval_from_step_zero_supplies_a_required_nondet(tmp_path):
     assert dataset.cases[0].tape.draws == []
     case = _run(dataset, agent_fn)
     assert (case.undefined, case.successes) == (0, 2), case.first_error
+
+
+def test_an_eval_of_a_changed_agent_may_draw_differently_in_the_prefix(tmp_path):
+    """Evals compare versions of an agent: the requests are what must match."""
+
+    def recorded(client):
+        a = _ask(client, "q")
+        _ask(client, f"{a} {uuid.uuid4().hex}")
+
+    def changed(client):
+        for _ in range(3):  # ids that never reach a request
+            uuid.uuid4()
+        a = _ask(client, "q")
+        _ask(client, f"{a} {uuid.uuid4().hex}")
+
+    dataset = _case(tmp_path, _record(recorded), 1)
+    case = _run(dataset, changed)
+    assert (case.undefined, case.successes) == (0, 2), case.first_error
+
+    def changed_prefix(client):
+        _ask(client, "other")
+
+    assert _run(dataset, changed_prefix).undefined == 2

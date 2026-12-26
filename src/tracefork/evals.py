@@ -650,6 +650,7 @@ def run_dataset(
                     case.tape.draws,
                     case.tape.provenance,
                     diverged=_past_prefix(fresh, case.start_step),
+                    lenient=True,
                 )
                 run_with_nondet(
                     agent_fn,

@@ -158,7 +158,8 @@ Content-redacted tapes are refused.
 `run` re-executes the agent: exchanges before the case's `start_step` come from the tape,
 later calls are fresh, and the last response is graded (`string_match` or `field_diff`).
 A case with `start_step` above 0 only works while the agent rebuilds the same prefix
-requests; to evaluate a prompt change, use `start_step` 0 (`eval propose --step 0`).
+requests (how many ids or clock reads it draws may differ); to evaluate a prompt change, use
+`start_step` 0 (`eval propose --step 0`).
 The agent is `fn(client)`, or `fn(client, input)` when the case has an `input`. Instead of
 `--live`, `--transport pkg.mod:factory` supplies `factory(case_id, trial)` returning an
 `httpx2` transport, priced at $0.
