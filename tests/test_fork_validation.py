@@ -123,7 +123,7 @@ def test_replacement_that_is_not_an_object_or_sse_is_400(db, suffix, raw):
 def test_replacement_the_agent_cannot_use_is_422(db, step, raw):
     resp = _post("", step=step, b64=_b64(raw))
     assert resp.status_code == 422, resp.text
-    assert resp.json()["detail"].startswith("the agent failed on the replacement response (")
+    assert resp.json()["detail"].startswith("the agent failed while running the fork (")
     assert _branches(db) == []
 
 
@@ -132,11 +132,12 @@ def test_agent_error_text_is_not_echoed_or_logged(db, caplog):
     resp = _post("")
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"] == (
-        "the agent failed on the replacement response (RuntimeError); "
-        "check that it is a complete model response"
+        "the agent failed while running the fork (RuntimeError); check that "
+        "the replacement is a complete model response, or see the server log"
     )
     assert SECRET not in resp.text
     assert SECRET not in caplog.text
+    assert "in leaky_agent" in caplog.text  # the operator can still find the bug
 
 
 def test_sse_replacement_passes_the_estimate(db):

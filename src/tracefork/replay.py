@@ -15,9 +15,9 @@ Forks and evals make the same call (`nondet.run_with_nondet`) with a
 
 **The replayed fingerprint** is `Tape.digest()` over the requests the agent made
 (in the matcher's stored form) and the responses it was served, so it can differ
-from the recorded digest while `bit_exact` is true: a refused extra request the
-agent swallowed, or changed bytes a coarse matcher accepted. It covers LLM
-requests and responses only. Draws and tool frames are copied from the
+from the recorded digest while `bit_exact` is true: changed bytes a coarse matcher
+accepted. (A refused extra request is a divergence even if the agent hides the
+error.) It covers LLM requests and responses only. Draws and tool frames are copied from the
 recording, because this verifier does not re-execute them.
 
 Before replaying, an opt-in provenance check
@@ -190,6 +190,8 @@ class _LastRequestTransport(httpx2.BaseTransport):
         self._inner = inner
         self.last_request: httpx2.Request | None = None
         self.served: list[tuple[bytes, bytes]] = []
+        #: The first request replay refused, even if the agent hid the error.
+        self.refused: tuple[DivergenceError, httpx2.Request] | None = None
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         self.last_request = request
@@ -200,7 +202,11 @@ class _LastRequestTransport(httpx2.BaseTransport):
         # return a real `httpx.Response` — see its docstring), but this class
         # is only ever constructed here wrapping the default-flavored
         # (httpx2) transport, so the cast is accurate, not just convenient.
-        response = self._inner.handle_request(request)
+        try:
+            response = self._inner.handle_request(request)
+        except DivergenceError as exc:
+            self.refused = self.refused or (exc, request)
+            raise
         # Served: a later divergence (a draw) is not about this request.
         self.last_request = None
         self.served[index] = (stored, response.read())
@@ -255,6 +261,15 @@ class ReplayVerifier:
                 )
             else:
                 raise
+
+        if divergence is None and transport.refused is not None:
+            error, request = transport.refused
+            divergence = DivergenceReport(
+                step_index=inner._i,
+                cause_hint=str(error),
+                error=error,
+                diag=self._diagnose(inner._i, request),
+            )
 
         recorded_fp = self._tape.digest()
 
