@@ -184,6 +184,12 @@ Framework adapters are separate extras so one library's version churn can't bloc
 (`openai`, `google-genai`) come via `providers`; AWS via `bedrock`. Every framework import is
 guarded — `import tracefork` and the full test suite run with none of them installed.
 
+An adapter's `bind()` patches `uuid.uuid4` in record and replay mode (`patch_uuid=False` opts
+out), so call `teardown()` after either. Match the recording's settings on replay (tracing draws
+uuids too), and bind a tape once per replay. With the OpenAI Agents SDK's
+`bind_default_client`, pass `adapter=OpenAIAgentsAdapter()` so its random `prompt_cache_key`
+replays. Agents SDK tapes recorded before this do not hold that key and must be re-recorded.
+
 > Single-quote bracketed installs — unquoted `[...]` is glob-expanded by zsh into `no matches found`.
 
 ## Record your own agent

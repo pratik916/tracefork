@@ -628,11 +628,10 @@ class LangChainAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (a ``ChatOpenAI`` / ``ChatAnthropic``) through tracefork.
 
-        ``replay`` mode needs no inner transport and no live client; ``record``
-        mode reuses the model's current underlying httpx transport as the inner
-        so live calls still reach the network (that path needs the real SDK and
-        is not offline-testable). On replay, a ``ReplayNondet``-backed uuid patch
-        (``patch_uuid=True``) makes framework-generated ids match the tape.
+        ``replay`` mode needs no inner transport and no live client; ``record`` mode
+        reuses the model's current underlying httpx transport as the inner so live calls
+        still reach the network. With ``patch_uuid=True``, record logs ``uuid4`` draws
+        to the tape and replay serves them back, so call ``teardown`` after either.
         """
         family = self._family(target)
         inner = inner_async = None
@@ -662,12 +661,7 @@ class LangChainAdapter(BaseFrameworkAdapter):
         else:
             injected = []
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
             ""

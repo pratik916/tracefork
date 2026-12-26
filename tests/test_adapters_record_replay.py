@@ -1,0 +1,383 @@
+"""Record-then-replay through each adapter with default arguments, offline.
+
+The doubles hold their HTTP client the way the real SDK clients do (under
+``_client``) and call ``uuid.uuid4`` directly, as frameworks do.
+"""
+
+import sys
+import types
+import uuid
+
+import httpx2
+import pytest
+
+from tracefork.adapters.adk import AdkAdapter
+from tracefork.adapters.autogen import AutoGenAdapter
+from tracefork.adapters.base import BaseFrameworkAdapter, build_http_clients
+from tracefork.adapters.crewai import CrewAIAdapter
+from tracefork.adapters.openai_agents import OpenAIAgentsAdapter
+from tracefork.adapters.pydantic_ai import PydanticAIAdapter
+from tracefork.adapters.shepherd import ShepherdAdapter
+from tracefork.nondet import (
+    SDK_IDS_PROVENANCE_KEY,
+    DivergenceError,
+    RecordingNondet,
+    UuidPatch,
+)
+from tracefork.recorder import Recorder
+from tracefork.tape import Tape
+
+_REAL_UUID4 = uuid.uuid4
+_URL = "https://api.openai.invalid/v1/chat/completions"
+
+
+def _upstream(request: httpx2.Request) -> httpx2.Response:
+    return httpx2.Response(200, content=b'{"ok":true}')
+
+
+class _SyncSDK:
+    """``openai.OpenAI``-shaped: ``_client`` is the HTTP client."""
+
+    def __init__(self, http_client=None):
+        self._client = http_client or httpx2.Client(transport=httpx2.MockTransport(_upstream))
+
+    def copy(self, *, http_client):
+        assert hasattr(http_client, "close"), "a sync SDK client needs a sync HTTP client"
+        return _SyncSDK(http_client)
+
+    async def call(self, body: bytes) -> bytes:
+        return self._client.post(_URL, content=body).content
+
+
+class _AsyncSDK:
+    """``openai.AsyncOpenAI``-shaped."""
+
+    def __init__(self, http_client=None):
+        self._client = http_client or httpx2.AsyncClient(transport=httpx2.MockTransport(_upstream))
+
+    def copy(self, *, http_client):
+        assert hasattr(http_client, "aclose"), "an async SDK client needs an async HTTP client"
+        return _AsyncSDK(http_client)
+
+    async def call(self, body: bytes) -> bytes:
+        return (await self._client.post(_URL, content=body)).content
+
+
+class _Holder:
+    def __init__(self, client):
+        self._client = client
+
+
+_ADAPTERS = [OpenAIAgentsAdapter, AutoGenAdapter, ShepherdAdapter]
+
+
+async def _run(holder, prompt: str = "hi") -> bytes:
+    body = f'{{"prompt":"{prompt}","id":"{uuid.uuid4().hex}"}}'.encode()
+    return await holder._client.call(body)
+
+
+@pytest.mark.parametrize("sdk", [_SyncSDK, _AsyncSDK])
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+async def test_one_sided_target_records_then_replays_with_defaults(adapter_cls, sdk):
+    tape = Tape()
+    adapter, holder = adapter_cls(), _Holder(sdk())
+    adapter.bind(holder, tape, mode="record")
+    try:
+        assert await _run(holder) == b'{"ok":true}'
+    finally:
+        adapter.teardown()
+    assert uuid.uuid4 is _REAL_UUID4
+    assert len(tape.exchanges) == 1
+    assert [kind for kind, _ in tape.draws] == ["uuid"]
+    assert tape.provenance[SDK_IDS_PROVENANCE_KEY] == "true"
+
+    tape = Tape.from_bytes(tape.to_bytes())
+    for prompt, diverges in (("hi", False), ("CHANGED", True)):
+        adapter, holder = adapter_cls(), _Holder(sdk())
+        adapter.bind(holder, tape, mode="replay")
+        try:
+            if diverges:
+                with pytest.raises(DivergenceError):
+                    await _run(holder, prompt)
+            else:
+                assert await _run(holder, prompt) == b'{"ok":true}'
+        finally:
+            adapter.teardown()
+
+
+# ── build_http_clients with one side missing ────────────────────────────────
+
+
+async def test_missing_async_inner_fails_only_when_used():
+    tape = Tape()
+    sync_c, async_c, _, _ = build_http_clients(
+        tape, "record", inner=httpx2.MockTransport(_upstream)
+    )
+    assert sync_c.post(_URL, content=b"a").content == b'{"ok":true}'
+    with pytest.raises(RuntimeError, match="no async client transport"):
+        await async_c.post(_URL, content=b"b")
+    assert len(tape.exchanges) == 1
+
+
+async def test_missing_sync_inner_fails_only_when_used():
+    tape = Tape()
+    sync_c, async_c, _, _ = build_http_clients(
+        tape, "record", async_inner=httpx2.MockTransport(_upstream)
+    )
+    assert (await async_c.post(_URL, content=b"a")).content == b'{"ok":true}'
+    with pytest.raises(RuntimeError, match="no sync client transport"):
+        sync_c.post(_URL, content=b"b")
+    assert len(tape.exchanges) == 1
+
+
+# ── uuid draws on the adapter seam ──────────────────────────────────────────
+
+
+def test_record_logs_a_uuid_that_replay_returns_after_a_round_trip():
+    tape, adapter = Tape(), BaseFrameworkAdapter()
+    source = adapter._bind_nondet(tape, "record", None, True)
+    recorded = uuid.uuid4()
+    adapter.teardown()
+    assert isinstance(source, RecordingNondet)
+
+    adapter = BaseFrameworkAdapter()
+    adapter._bind_nondet(Tape.from_bytes(tape.to_bytes()), "replay", None, True)
+    try:
+        assert uuid.uuid4() == recorded
+    finally:
+        adapter.teardown()
+
+
+@pytest.mark.parametrize(
+    "adapter_cls", [OpenAIAgentsAdapter, AutoGenAdapter, AdkAdapter, CrewAIAdapter]
+)
+def test_unmarked_tape_without_uuid_draws_leaves_uuid4_real(adapter_cls):
+    tape = Tape()
+    tape.append_exchange(b"q", b"a")
+    adapter = adapter_cls()
+    adapter.bind(object(), tape, mode="replay")
+    try:
+        assert uuid.uuid4 is _REAL_UUID4
+    finally:
+        adapter.teardown()
+
+
+@pytest.mark.parametrize(
+    "provenance", [{SDK_IDS_PROVENANCE_KEY: "true"}, {"nondet_mode": "recording"}]
+)
+def test_tape_that_covered_uuids_still_rejects_an_extra_draw(provenance):
+    tape = Tape()
+    tape.provenance.update(provenance)
+    adapter = BaseFrameworkAdapter()
+    adapter._bind_nondet(tape, "replay", None, True)
+    try:
+        with pytest.raises(DivergenceError):
+            uuid.uuid4()
+    finally:
+        adapter.teardown()
+
+
+def test_record_does_not_start_logging_partway_through_an_unmarked_tape():
+    tape = Tape()
+    tape.append_exchange(b"q", b"a")
+    adapter = BaseFrameworkAdapter()
+    assert adapter._bind_nondet(tape, "record", None, True) is None
+    assert uuid.uuid4 is _REAL_UUID4
+    assert tape.provenance == {}
+
+
+def test_patch_uuid_false_neither_logs_nor_marks():
+    tape, adapter = Tape(), BaseFrameworkAdapter()
+    adapter._bind_nondet(tape, "record", None, False)
+    assert uuid.uuid4 is _REAL_UUID4
+    assert tape.draws == [] and tape.provenance == {}
+
+
+def test_supplied_nondet_sharing_the_tape_draws_is_installed_and_marked():
+    tape, adapter = Tape(), BaseFrameworkAdapter()
+    supplied = RecordingNondet()
+    supplied.draws = tape.draws
+    assert adapter._bind_nondet(tape, "record", supplied, True) is supplied
+    try:
+        uuid.uuid4()
+    finally:
+        adapter.teardown()
+    assert len(tape.draws) == 1
+    assert tape.provenance[SDK_IDS_PROVENANCE_KEY] == "true"
+
+
+def test_no_double_logging_inside_recorder():
+    anthropic = pytest.importorskip("anthropic")
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_upstream)),
+    )
+    with Recorder(client) as rec:
+        adapter = BaseFrameworkAdapter()
+        adapter._bind_nondet(rec.tape, "record", None, True)
+        uuid.uuid4()
+        adapter.teardown()
+        assert len(rec.tape.draws) == 1
+    assert uuid.uuid4 is _REAL_UUID4
+
+
+# ── Pydantic AI: read-only ``client`` properties and client re-creation ──────
+
+
+class _Provider:
+    """``pydantic_ai`` ``Provider``-shaped: read-only ``client`` over ``_client``."""
+
+    def __init__(self):
+        self._client = _AsyncSDK()
+
+    @property
+    def client(self):
+        return self._client
+
+    def _set_http_client(self, http_client):
+        self._client._client = http_client
+
+
+class _Model:
+    def __init__(self):
+        self._provider = _Provider()
+
+    @property
+    def provider(self):
+        return self._provider
+
+    @property
+    def client(self):
+        return self._provider.client
+
+
+class _Agent:
+    def __init__(self):
+        self.model = _Model()
+
+
+@pytest.mark.parametrize(
+    ("target_cls", "path", "provider_of"),
+    [
+        (_Provider, "_client", lambda t: t),
+        (_Model, "provider._client", lambda t: t.provider),
+        (_Agent, "model.provider._client", lambda t: t.model.provider),
+    ],
+)
+def test_pydantic_bind_writes_past_read_only_client(target_cls, path, provider_of):
+    target, adapter = target_cls(), PydanticAIAdapter()
+    result = adapter.bind(target, Tape(), mode="replay")
+    try:
+        assert result.injected_fields == (path,)
+        assert provider_of(target).client._client is result.http_async_client
+    finally:
+        adapter.teardown()
+
+
+def test_pydantic_replay_survives_the_provider_recreating_its_http_client():
+    provider, adapter = _Provider(), PydanticAIAdapter()
+    result = adapter.bind(provider, Tape(), mode="replay")
+    try:
+        provider._set_http_client(httpx2.AsyncClient())
+        assert provider.client._client is result.http_async_client
+    finally:
+        adapter.teardown()
+
+
+async def test_pydantic_record_follows_the_provider_recreating_its_http_client():
+    provider, adapter, tape = _Provider(), PydanticAIAdapter(), Tape()
+    result = adapter.bind(provider, tape, mode="record")
+    try:
+        provider._set_http_client(
+            httpx2.AsyncClient(
+                transport=httpx2.MockTransport(lambda r: httpx2.Response(200, content=b"new"))
+            )
+        )
+        assert provider.client._client is result.http_async_client
+        assert await provider.client.call(b"q") == b"new"
+    finally:
+        adapter.teardown()
+    assert len(tape.exchanges) == 1
+
+
+# ── UuidPatch ───────────────────────────────────────────────────────────────
+
+
+def _recording_patch(**kwargs):
+    source = RecordingNondet(sdk_ids_excluded=True)
+    return source, UuidPatch(source, **kwargs)
+
+
+@pytest.fixture
+def fake_framework(monkeypatch):
+    """A loaded module that did ``from uuid import uuid4``."""
+    module = types.ModuleType("fakefw.run_grouping")
+    module.uuid4 = uuid.uuid4
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+def test_uuid_patch_rebinds_and_restores_named_packages(fake_framework):
+    source, patch = _recording_patch(packages=("fakefw",))
+    patch.install()
+    try:
+        fake_framework.uuid4()
+    finally:
+        patch.restore()
+    assert len(source.draws) == 1
+    assert fake_framework.uuid4 is _REAL_UUID4
+
+
+def test_uuid_patch_restores_cleanly_out_of_order(fake_framework):
+    first_source, first = _recording_patch(packages=("fakefw",))
+    _, second = _recording_patch(packages=("fakefw",))
+    first.install()
+    second.install()
+    first.restore()
+    second.restore()
+    assert uuid.uuid4 is _REAL_UUID4
+    assert fake_framework.uuid4 is _REAL_UUID4
+    assert first_source.draws == []
+
+
+def test_rebinding_an_adapter_without_teardown_replaces_its_patch():
+    adapter = BaseFrameworkAdapter()
+    first, second = Tape(), Tape()
+    adapter._bind_nondet(first, "record", None, True)
+    adapter._bind_nondet(second, "record", None, True)
+    uuid.uuid4()
+    adapter.teardown()
+    assert first.draws == [] and len(second.draws) == 1
+    assert uuid.uuid4 is _REAL_UUID4
+
+
+def test_nested_sdk_idempotency_key_is_logged_to_neither_tape():
+    outer_source, outer = _recording_patch()
+    inner_source, inner = _recording_patch()
+    namespace = {"__name__": "somesdk._base_client"}
+    exec("import uuid\ndef _idempotency_key():\n    return uuid.uuid4()", namespace)
+    outer.install()
+    inner.install()
+    try:
+        namespace["_idempotency_key"]()
+    finally:
+        inner.restore()
+        outer.restore()
+    assert outer_source.draws == [] and inner_source.draws == []
+
+
+def test_package_uuid4_reaches_a_recorder_already_logging_the_tape(fake_framework):
+    tape = Tape()
+    outer_source, outer = _recording_patch()
+    outer_source.draws = tape.draws
+    outer.install()
+    try:
+        adapter = BaseFrameworkAdapter()
+        adapter.uuid_packages = ("fakefw",)
+        adapter._bind_nondet(tape, "record", None, True)
+        fake_framework.uuid4()
+        adapter.teardown()
+        assert len(tape.draws) == 1
+        assert fake_framework.uuid4 is _REAL_UUID4
+    finally:
+        outer.restore()

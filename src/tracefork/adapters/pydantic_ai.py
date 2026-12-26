@@ -17,8 +17,10 @@ Two seams, both reusing tracefork's *existing* byte capture -- never a second on
   a ``Model``-shaped ``.provider``/``._provider``, and both combined) and a
   short list of candidate client attribute names (``client``, ``_client``,
   ``openai_client``, ``_openai_client``, ``anthropic_client``,
-  ``_anthropic_client``) -- the same defensive-search style
-  ``adapters/openai_agents.py``'s ``_inject`` and ``adapters/adk.py``'s
+  ``_anthropic_client``), skipping read-only properties (every real
+  ``Model``/``Provider`` exposes ``client`` as one; the writable slot is
+  ``Provider._client``) -- the same defensive-search style
+  ``adapters/base.py``'s ``inject_sdk_clients`` and ``adapters/adk.py``'s
   candidate-path walk already use, for exactly the same "not a frozen public
   API" reason. Pydantic AI's model/provider clients are async-first, so
   ``bind`` only searches for (and injects) the async client; record mode's
@@ -44,14 +46,14 @@ Two seams, both reusing tracefork's *existing* byte capture -- never a second on
 it at module load: the availability guard is the only place a real import
 happens, so ``import tracefork`` and the whole offline test suite run with it
 NOT installed. ``bind``'s candidate-path/candidate-attr injection is duck-
-typed and fully offline-testable with a synthetic client double (mirroring
-``tests/test_adapters_openai_agents.py``'s ``_FakeAsyncOpenAIClient``).
-Honesty over coverage: this is a synthetic-interface validation of the
-binding logic, not a live-framework integration test.
+typed and offline-testable with synthetic doubles;
+``tests/test_adapters_real_packages.py`` also runs it against the installed
+package (skipped when absent), with fake transports and no network.
 """
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from typing import Any
 
@@ -175,12 +177,19 @@ def _client_family(current: Any) -> str:
     return "anthropic" if "anthropic" in module else "openai"
 
 
+def _read_only(holder: Any, name: str) -> bool:
+    """Whether ``name`` is a property with no setter, as ``client`` is on every
+    real Pydantic AI ``Model`` and ``Provider``."""
+    attr = inspect.getattr_static(type(holder), name, None)
+    return isinstance(attr, property) and attr.fset is None
+
+
 def _find_client_attr(target: Any) -> tuple[Any, tuple[str, ...], str] | None:
     """Find the first (holder, path, attr_name) holding a client-shaped value.
 
     "Client-shaped" means it exposes ``.copy`` (the ``openai``/``anthropic``
     SDK client contract every ``.copy(http_client=...)`` injection in this
-    codebase relies on).
+    codebase relies on) and can be reassigned.
     """
     for path in _HOLDER_PATHS:
         holder = _resolve_holder(target, path)
@@ -188,7 +197,7 @@ def _find_client_attr(target: Any) -> tuple[Any, tuple[str, ...], str] | None:
             continue
         for name in _CLIENT_ATTRS:
             current = getattr(holder, name, None)
-            if current is not None and hasattr(current, "copy"):
+            if current is not None and hasattr(current, "copy") and not _read_only(holder, name):
                 return holder, path, name
     return None
 
@@ -206,6 +215,24 @@ def _inject(target: Any, async_client: Any) -> list[str]:
     holder, path, name = found
     _set_attr(holder, name, getattr(holder, name).copy(http_client=async_client))
     return [".".join((*path, name)) if path else name]
+
+
+def _keep_injected(target: Any, mode: str, transport: Any) -> None:
+    """Stop a ``Provider`` that owns its HTTP client from replacing ours when it
+    is re-entered (``_set_http_client``). Record follows the new client's
+    transport; replay needs nothing from it."""
+    found = _find_client_attr(target)
+    if found is None:
+        return
+    holder = found[0]
+    if not callable(getattr(holder, "_set_http_client", None)):
+        return
+
+    def _set_http_client(http_client: Any) -> None:
+        if mode == "record":
+            transport.inner = http_client._transport
+
+    _set_attr(holder, "_set_http_client", _set_http_client)
 
 
 def _underlying_transports(target: Any) -> tuple[Any, Any]:  # pragma: no cover - needs real package
@@ -267,12 +294,11 @@ class PydanticAIAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (an ``Agent`` or an already-resolved ``Model``) through tracefork.
 
-        ``replay`` mode needs no inner transport and no live client; ``record``
-        mode reuses the target's current underlying async httpx transport as
-        the inner so live calls still reach the network (that path needs the
-        real package and is not offline-testable). On replay, a
-        ``ReplayNondet``-backed uuid patch (``patch_uuid=True``) makes
-        framework-generated ids match the tape.
+        ``replay`` mode needs no inner transport and no live client; ``record`` mode
+        reuses the target's current underlying async httpx transport as the inner so
+        live calls still reach the network. With ``patch_uuid=True``, record logs
+        ``uuid4`` draws to the tape and replay serves them back, so call ``teardown``
+        after either.
         """
         # Determine the found client's own SDK family BEFORE building the
         # client tracefork will inject: AnthropicProvider's client is the
@@ -301,13 +327,9 @@ class PydanticAIAdapter(BaseFrameworkAdapter):
             client_lib="httpx2" if family == "anthropic" else "httpx",
         )
         injected = _inject(target, async_client)
+        _keep_injected(target, mode, async_t)
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
             ""
