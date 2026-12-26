@@ -264,11 +264,13 @@
   /* Causal heatmap overlay on fork-tree nodes: a branch's divergence_step
      cross-referenced against data.causal_edges.
      `-responsible` (blame's FDR-selected set) wins the fill color;
-     `-necessary`/`-sufficient` (Shapley) are stroke-only encodings so both
-     can be visible on the same node at once. */
+     `-necessary`/`-sufficient` (Shapley) are stroke-only encodings: necessary
+     is a solid yellow ring, sufficient a thin dashed grey one, and a node that
+     is both gets a thick dashed yellow ring from the compound rule. */
   .forktree-node-responsible { fill: var(--red); }
   .forktree-node-necessary { stroke: var(--yellow); stroke-width: 3; }
   .forktree-node-sufficient { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2,2; }
+  .forktree-node-necessary.forktree-node-sufficient { stroke: var(--yellow); stroke-width: 3; stroke-dasharray: 4,2; }
   .forktree-row:focus-visible .forktree-node { stroke: var(--text); stroke-width: 3; }
 
   /* Right rail — Cost tab (Cost Profile) */
