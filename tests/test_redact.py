@@ -19,14 +19,27 @@ Offline, zero API keys.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import sqlite3
+from urllib.parse import quote
 
 import anthropic
 import httpx2
+import pytest
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
-from tracefork.matcher import CanonicalizingMatcher, IdentityMatcher
+from tracefork.bedrock_transport import BedrockTransport
+from tracefork.checkpoint import CheckpointWriter, recover_checkpoint
+from tracefork.matcher import (
+    CanonicalizingMatcher,
+    IdentityMatcher,
+    bedrock_matcher,
+    gemini_matcher,
+)
+from tracefork.providers.bedrock import BedrockAdapter
+from tracefork.providers.gemini import GeminiAdapter
 from tracefork.recorder import Recorder
 from tracefork.redact import (
     REDACTED,
@@ -39,8 +52,14 @@ from tracefork.redact import (
     secret_value_redactor,
     with_content_redaction,
 )
+from tracefork.synthetic import (
+    FakeAWSPreparedRequest,
+    FakeEventEmitter,
+    ScriptedBedrockSender,
+    first_non_none_response,
+)
 from tracefork.tape import Tape, sha256_hex
-from tracefork.transport import TraceforkTransport
+from tracefork.transport import AsyncTraceforkTransport, TraceforkTransport
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -483,3 +502,154 @@ def test_redacting_matcher_stored_fingerprint_matches_sha256_of_stored_bytes():
     m = redactor.matcher()
     stored = m.stored_request(_req(b'{"model": "m"}'))
     assert m.stored_fingerprint(stored) == sha256_hex(stored)
+
+
+# ── secrets in request URLs never reach a tape ──────────────────────────────
+
+URL_SECRET = "ab/cd+ef==gh-SECRET12"
+URL_SECRET_FORMS = (URL_SECRET, quote(URL_SECRET, safe=""), quote(URL_SECRET, safe="").lower())
+GEMINI_PATH = "/v1beta/models/gemini-2.0-flash:generateContent"
+
+
+def _secret_url(*, path_secret: str) -> str:
+    enc = quote(URL_SECRET, safe="")
+    path = f"/k/{path_secret}{GEMINI_PATH}" if path_secret else GEMINI_PATH
+    return f"https://user:{enc}@h.test{path}?key={enc}&raw={URL_SECRET}#{enc}"
+
+
+class _AsyncInner(httpx2.AsyncBaseTransport):
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=b"{}")
+
+
+def _capture(seam: str, url: str, redactor: Redactor | None, checkpoint: str) -> Tape:
+    tape = Tape()
+    writer = CheckpointWriter(checkpoint)
+    matcher = redactor.matcher(gemini_matcher()) if redactor else gemini_matcher()
+    if seam == "bedrock":
+        transport = BedrockTransport(
+            "record", tape, matcher=matcher, sender=ScriptedBedrockSender([b"{}"])
+        )
+        emitter = FakeEventEmitter()
+        transport.register(emitter)
+        request = FakeAWSPreparedRequest(method="POST", url=url, headers={}, body=b"{}")
+        event = "before-send.bedrock-runtime.InvokeModel"
+        first_non_none_response(emitter.emit(event, request=request))
+    elif seam == "async":
+
+        async def _go() -> None:
+            t = AsyncTraceforkTransport(
+                "record", tape, _AsyncInner(), matcher=matcher, redactor=redactor
+            )
+            async with httpx2.AsyncClient(transport=t) as client:
+                await client.post(url, content=b"{}")
+
+        asyncio.run(_go())
+    else:
+        t = TraceforkTransport(seam, tape, _SyncInner([b"{}"]), matcher=matcher, redactor=redactor)
+        t.handle_request(_req(b"{}", url=url))
+    for req, resp in tape.exchanges:
+        writer.append_exchange(req, resp)
+    writer.finalize(tape)
+    return tape
+
+
+def _persisted_bytes(tape: Tape, tmp_path, checkpoint: str) -> bytes:
+    saved = str(tmp_path / "tape.sqlite")
+    tape.save(saved)
+    out = json.dumps(tape.request_urls).encode()
+    for path in (saved, checkpoint):
+        con = sqlite3.connect(path)
+        try:
+            out += repr(con.execute("SELECT key, value FROM meta").fetchall()).encode()
+        finally:
+            con.close()
+    recovered, finalized = recover_checkpoint(checkpoint)
+    assert finalized
+    out += json.dumps(recovered.request_urls).encode()
+    header = tape.to_bytes()
+    return out + header + json.dumps(Tape.from_bytes(header).request_urls).encode()
+
+
+def test_url_secret_never_persisted(tmp_path, monkeypatch):
+    for seam in ("record", "new_episodes", "async", "bedrock"):
+        for with_redactor in (True, False):
+            case = tmp_path / f"{seam}-{with_redactor}"
+            case.mkdir()
+            _assert_url_secret_not_persisted(seam, with_redactor, case, monkeypatch)
+
+
+def _assert_url_secret_not_persisted(seam, with_redactor, tmp_path, monkeypatch):
+    monkeypatch.setenv("TF_URL_SECRET", URL_SECRET)
+    redactor = safe_defaults(secret_env_vars=["TF_URL_SECRET"]) if with_redactor else None
+    # A path secret is only scrubbable with a redactor that knows it.
+    url = _secret_url(path_secret=quote(URL_SECRET, safe="") if with_redactor else "")
+    checkpoint = str(tmp_path / "ckpt.db")
+    tape = _capture(seam, url, redactor, checkpoint)
+
+    blob = _persisted_bytes(tape, tmp_path, checkpoint)
+    for form in URL_SECRET_FORMS:
+        assert form.encode() not in blob, (seam, with_redactor, form)
+    stored = tape.request_urls[0]
+    assert "@" not in stored and "?" not in stored and "#" not in stored
+    assert GeminiAdapter().detect_model(b"{}", request_url=stored) == "gemini-2.0-flash"
+
+
+@pytest.mark.parametrize("path_secret", [URL_SECRET, quote(URL_SECRET, safe="")])
+def test_apply_url_scrubs_raw_and_encoded_path_secret(path_secret, monkeypatch):
+    monkeypatch.setenv("TF_URL_SECRET", URL_SECRET)
+    redactor = safe_defaults(secret_env_vars=["TF_URL_SECRET"])
+    out = redactor.apply_url(f"https://h.test/k/{path_secret}{GEMINI_PATH}")
+    assert not any(form in out for form in URL_SECRET_FORMS)
+    assert out.endswith(GEMINI_PATH)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "path", "model"),
+    [
+        (GeminiAdapter(), GEMINI_PATH, "gemini-2.0-flash"),
+        (
+            BedrockAdapter(),
+            "/model/anthropic.claude-haiku-4-5-v1%3A0/invoke",
+            "anthropic.claude-haiku-4-5-v1:0",
+        ),
+    ],
+)
+def test_apply_url_keeps_model_detection_under_content_redaction(adapter, path, model, monkeypatch):
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    out = with_content_redaction().apply_url(f"https://h.test{path}?key=abc")
+    assert out == f"https://h.test{path}"
+    assert adapter.detect_model(b"{}", request_url=out) == model
+
+
+def test_apply_url_fails_closed_when_a_filter_returns_none():
+    redactor = Redactor(request_filters=(lambda _data: None,))
+    assert redactor.apply_url("https://h.test/v1") == REDACTED_STR
+
+
+def test_bedrock_redacting_matcher_redacts_url_without_a_redactor_argument(monkeypatch):
+    monkeypatch.setenv("TF_URL_SECRET", URL_SECRET)
+    redactor = safe_defaults(secret_env_vars=["TF_URL_SECRET"])
+    tape = Tape()
+    transport = BedrockTransport(
+        "record",
+        tape,
+        matcher=redactor.matcher(bedrock_matcher()),
+        sender=ScriptedBedrockSender([b"{}"]),
+    )
+    emitter = FakeEventEmitter()
+    transport.register(emitter)
+    url = f"https://h.test/model/{quote(URL_SECRET, safe='')}/invoke"
+    request = FakeAWSPreparedRequest(method="POST", url=url, headers={}, body=b"{}")
+    first_non_none_response(
+        emitter.emit("before-send.bedrock-runtime.InvokeModel", request=request)
+    )
+    assert not any(form in tape.request_urls[0] for form in URL_SECRET_FORMS)
+
+
+def test_digest_is_identical_with_and_without_a_url_query():
+    a, b = Tape(), Tape()
+    a.append_exchange(b"q", b"r", request_url="https://h.test/v1?key=abc")
+    b.append_exchange(b"q", b"r", request_url="https://h.test/v1")
+    assert a.digest() == b.digest()
+    assert a.request_urls == b.request_urls == ["https://h.test/v1"]

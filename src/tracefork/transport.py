@@ -56,7 +56,7 @@ import httpx2
 
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
-from .redact import Redactor
+from .redact import Redactor, stored_url
 from .tape import Tape
 
 __all__ = [
@@ -136,7 +136,7 @@ class TraceforkTransport(httpx2.BaseTransport):
             self.tape.append_exchange(
                 stored_req,
                 stored_resp,
-                request_url=str(request.url),
+                request_url=stored_url(str(request.url), self.matcher, self.redactor),
                 response_status=inner_resp.status_code,
                 response_content_type=resp_content_type,
             )
@@ -179,7 +179,7 @@ class TraceforkTransport(httpx2.BaseTransport):
             self.tape.append_exchange(
                 stored_req,
                 stored_resp,
-                request_url=str(request.url),
+                request_url=stored_url(str(request.url), self.matcher, self.redactor),
                 response_status=inner_resp.status_code,
                 response_content_type=resp_content_type,
             )
@@ -337,7 +337,7 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
         self.tape.append_exchange(
             stored_req,
             stored_resp,
-            request_url=str(request.url),
+            request_url=stored_url(str(request.url), self.matcher, self.redactor),
             response_status=inner_resp.status_code,
             response_content_type=resp_content_type,
         )

@@ -24,7 +24,10 @@ user PII. Redaction here is:
   same deterministic transform is applied to the bytes that get stored *and*
   to the bytes re-derived at replay time for fingerprinting, so
   ``stored_fingerprint(stored_request(R)) == live_fingerprint(R)`` continues
-  to hold and replay verifies cleanly — see `matcher.py`. Redacting
+  to hold and replay verifies cleanly — see `matcher.py`. A tape records that a
+  redactor was used, never its rules (they can name secrets), so replaying it
+  means supplying the same redactor again. Request URLs are scrubbed by the same
+  `request_filters` (`Redactor.apply_url`). Redacting
   agent-visible RESPONSE CONTENT, by contrast, changes what the agent
   *reads back* on replay (and weakens the request-side divergence check, since
   genuinely different redacted prompts can collapse to the same placeholder),
@@ -48,11 +51,12 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote, unquote
 
 import httpx2
 
 from .matcher import IDENTITY_MATCHER, RequestMatcher
-from .tape import sha256_hex
+from .tape import bare_url, sha256_hex
 
 __all__ = [
     "RedactorFn",
@@ -67,6 +71,7 @@ __all__ = [
     "Redactor",
     "safe_defaults",
     "with_content_redaction",
+    "stored_url",
 ]
 
 
@@ -260,6 +265,10 @@ class RedactingMatcher:
         self._redactor = redactor
         self.name = name
 
+    @property
+    def redactor(self) -> Redactor:
+        return self._redactor
+
     def _transform(self, request: httpx2.Request) -> bytes:
         data = self._inner.stored_request(request)
         data = _redact_canonical_headers(data, self._redactor.redact_headers)
@@ -317,6 +326,29 @@ class Redactor:
             data = REDACTED if result is None else result
         return data
 
+    def apply_url(self, url: str) -> str:
+        """The form of a request URL that may be stored: `request_filters` run
+        over it, then userinfo, query and fragment are dropped (`bare_url`).
+
+        The URL goes through the filters wrapped in a JSON object because
+        `content_redactor` replaces any other input outright, which would lose
+        the model id that Gemini/Bedrock carry in the path. A filter that leaves
+        no readable `url` behind yields `REDACTED`."""
+        out = bare_url(self._filter_url(url))
+        # A percent-encoded secret does not match its literal value.
+        decoded = unquote(out)
+        filtered = self._filter_url(decoded)
+        return out if filtered == decoded else bare_url(quote(filtered, safe="/:"))
+
+    def _filter_url(self, url: str) -> str:
+        data = self.apply_request(json.dumps({"url": url}, ensure_ascii=False).encode())
+        try:
+            obj = json.loads(data)
+        except (ValueError, UnicodeDecodeError):
+            return REDACTED_STR
+        value = obj.get("url") if isinstance(obj, dict) else None
+        return value if isinstance(value, str) else REDACTED_STR
+
     def apply_request(self, req_body: bytes) -> bytes:
         """Run `request_filters` over a raw request body about to be stored — the
         symmetric counterpart to `apply_response`. The LLM (httpx2) path folds
@@ -336,6 +368,15 @@ class Redactor:
             result = fn(data)
             data = REDACTED if result is None else result
         return data
+
+
+def stored_url(url: str, matcher: RequestMatcher, redactor: Redactor | None = None) -> str:
+    """The URL a capture seam may put on a tape: scrubbed by `redactor`, else by
+    the redactor inside `matcher` (`BedrockTransport` takes no `redactor`), and
+    always without userinfo, query or fragment."""
+    if redactor is None and isinstance(matcher, RedactingMatcher):
+        redactor = matcher.redactor
+    return redactor.apply_url(url) if redactor else bare_url(url)
 
 
 def safe_defaults(*, secret_env_vars: Iterable[str] = DEFAULT_SECRET_ENV_VARS) -> Redactor:
