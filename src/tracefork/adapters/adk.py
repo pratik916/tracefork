@@ -26,6 +26,17 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   seam are the same Gemini ``generateContent`` JSON ``providers/gemini.py``
   already parses.
 
+  google-genai only uses those two attributes when it actually picks httpx: it
+  prefers aiohttp for async calls whenever aiohttp is importable, and google-auth
+  for sync Vertex mTLS. ``bind`` therefore also sets the SDK's custom-transport
+  option (``client_args``/``async_client_args`` ``["transport"]``) and raises if
+  the SDK would still go around httpx.
+
+  Not covered: the Live/bidi API (``Gemini.connect``, ``client.aio.live``) uses
+  websockets, so ``bind`` cannot record or replay it; run a replay under
+  ``BoundaryGuard(confinement=...)`` to block it. Vertex AI project/location auth
+  may still refresh a Google OAuth token during replay (not a model call).
+
   Caveat (ADK/google-genai design, not a tracefork limitation): ADK's ``Gemini``
   stores its client under a ``functools.cached_property`` named ``api_client``
   that *lazily constructs* a real ``google.genai.Client`` on first access, and
@@ -174,31 +185,133 @@ def _walk(target: Any, path: tuple[str, ...]) -> Any:
     return obj
 
 
-def _find_holder(target: Any) -> Any:
+def _find_holder_and_owner(target: Any) -> tuple[Any, Any]:
+    """The ``BaseApiClient``-shaped holder under ``target`` and the object one hop
+    above it (the ``genai.Client``), or ``None`` for either when there is none."""
     for path in _HOLDER_PATHS:
         holder = _walk(target, path)
         if holder is not None and hasattr(holder, "_httpx_client"):
-            return holder
-    return None
+            return holder, (_walk(target, path[:-1]) if path else None)
+    return None, None
 
 
-def _inject(target: Any, sync_client: Any, async_client: Any) -> list[str]:
-    holder = _find_holder(target)
-    if holder is None:
-        return []
+def _find_holder(target: Any) -> Any:
+    return _find_holder_and_owner(target)[0]
+
+
+def _agent_tree(target: Any) -> list[Any]:
+    """``target`` plus every agent reachable through ``sub_agents`` and agent
+    tools (``tool.agent``), depth first, parents before children, cycle safe."""
+    nodes: list[Any] = []
+    seen: set[int] = set()
+    stack = [target]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        nodes.append(node)
+        children = list(getattr(node, "sub_agents", None) or ())
+        for tool in getattr(node, "tools", None) or ():
+            agent = getattr(tool, "agent", None)
+            if agent is not None:
+                children.append(agent)
+        stack.extend(reversed(children))
+    return nodes
+
+
+def _resolve_model(agent: Any) -> None:
+    """Pin a string (or empty) ``LlmAgent.model`` to one model instance.
+
+    ADK's ``canonical_model`` builds a new ``Gemini``, with a new client, on every
+    access while ``model`` is a string, so there is nothing stable to inject into
+    until the resolved instance is assigned back. An empty ``model`` resolves
+    through the parent, which is why parents are resolved first.
+    """
+    # Looked up on the type: touching the property itself would construct a model.
+    if isinstance(getattr(agent, "model", None), str) and hasattr(type(agent), "canonical_model"):
+        _set_attr(agent, "model", agent.canonical_model)
+
+
+def _collect_holders(nodes: list[Any]) -> tuple[list[tuple[Any, Any]], list[str]]:
+    """``(holder, owner)`` pairs for the tree, and the agents that have none."""
+    holders: list[tuple[Any, Any]] = []
+    unbound: list[str] = []
+    seen: set[int] = set()
+    for node in nodes:
+        _resolve_model(node)
+        holder, owner = _find_holder_and_owner(node)
+        if holder is None:
+            if getattr(node, "model", None) is not None:
+                unbound.append(str(getattr(node, "name", "") or type(node).__name__))
+            continue
+        if _find_holder(node) is not holder:
+            raise RuntimeError(
+                f"tracefork cannot bind {type(node).__name__}: its model builds a new client "
+                "on each access (api_client is not cached), so injected transports would be "
+                "dropped and requests would reach the live API. Nothing would be recorded "
+                "or replayed."
+            )
+        if id(holder) not in seen:
+            seen.add(id(holder))
+            holders.append((holder, owner))
+    return holders, unbound
+
+
+def _force_httpx(holder: Any, sync_client: Any, async_client: Any) -> None:
+    """Make google-genai send through httpx, or raise if it still would not.
+
+    ``client_args``/``async_client_args`` ``["transport"]`` is the SDK's documented
+    custom-transport option; without the async one it sends async requests with
+    aiohttp whenever that is importable, and without the sync one Vertex mTLS uses
+    google-auth's session. Both read the option per request. New dicts are
+    assigned because the SDK's options are a shallow copy of the caller's.
+    """
+    options = getattr(holder, "_http_options", None)
+    for field, client in (("client_args", sync_client), ("async_client_args", async_client)):
+        if options is not None and hasattr(options, field):
+            merged = {**(getattr(options, field) or {}), "transport": client._transport}
+            setattr(options, field, merged)
+    for probe in ("_use_aiohttp", "_use_google_auth_sync"):
+        bypasses_httpx = getattr(holder, probe, None)
+        if callable(bypasses_httpx) and bypasses_httpx():
+            raise RuntimeError(
+                f"tracefork cannot bind this google-genai client: {probe}() still selects a "
+                "non-httpx transport, so requests would reach the live API. Nothing would "
+                "be recorded or replayed."
+            )
+
+
+# genai.Client / AsyncClient cache these resources, each built around the httpx
+# client that existed on first access.
+_CACHED_RESOURCES = ("_nextgen_client_instance", "_interactions", "_webhooks", "_agents")
+
+
+def _reset_client_caches(client: Any) -> None:
+    for owner in (client, getattr(client, "_aio", None)):
+        for name in _CACHED_RESOURCES:
+            if getattr(owner, name, None) is not None:
+                _set_attr(owner, name, None)
+
+
+def _inject(holders: list[tuple[Any, Any]], sync_client: Any, async_client: Any) -> list[str]:
+    """Swap tracefork's clients into every holder; call ``_force_httpx`` first."""
     injected: list[str] = []
-    if hasattr(holder, "_httpx_client"):
-        _set_attr(holder, "_httpx_client", sync_client)
-        injected.append("_httpx_client")
-    if hasattr(holder, "_async_httpx_client"):
-        _set_attr(holder, "_async_httpx_client", async_client)
-        injected.append("_async_httpx_client")
+    for holder, owner in holders:
+        _reset_client_caches(owner)
+        for name, client in (
+            ("_httpx_client", sync_client),
+            ("_async_httpx_client", async_client),
+        ):
+            if hasattr(holder, name):
+                _set_attr(holder, name, client)
+                if name not in injected:
+                    injected.append(name)
     return injected
 
 
-def _underlying_transports(target: Any) -> tuple[Any, Any]:  # pragma: no cover - needs real SDK
+def _underlying_transports(holder: Any) -> tuple[Any, Any]:
     """Best-effort (sync, async) inner httpx transports, for record mode only."""
-    holder = _find_holder(target)
     if holder is None:
         return None, None
     inner = getattr(getattr(holder, "_httpx_client", None), "_transport", None)
@@ -398,6 +511,15 @@ class AdkAdapter(BaseFrameworkAdapter):
         """Route ``target`` (a genai ``BaseApiClient``/``Client``/ADK ``Gemini``/
         ``LlmAgent``-shaped object) through tracefork.
 
+        An agent is bound together with its ``sub_agents`` and agent tools, and a
+        string or empty ``model`` is replaced by the resolved instance, which stays
+        on the agent after ``teardown``. So do the injected clients, so a later call
+        still cannot reach the network. Raises ``RuntimeError``, in either mode,
+        when google-genai would send around the injected transport. A resource
+        saved before ``bind`` (``interactions = client.interactions``) keeps the old
+        clients; read it from the client again. Agents added to the tree after
+        ``bind`` are not covered.
+
         ``replay`` mode needs no inner transport and no live client; ``record``
         mode reuses the target's current underlying httpx transports as the
         inner so live calls still reach the network (that path needs the real
@@ -405,9 +527,10 @@ class AdkAdapter(BaseFrameworkAdapter):
         ``ReplayNondet``-backed uuid patch (``patch_uuid=True``) makes
         framework-generated ids match the tape.
         """
+        holders, unbound = _collect_holders(_agent_tree(target))
         inner = inner_async = None
-        if mode == "record":  # pragma: no cover - needs real SDK
-            inner, inner_async = _underlying_transports(target)
+        if mode == "record" and holders:
+            inner, inner_async = _underlying_transports(holders[0][0])
 
         # Always google-genai's BaseApiClient -- real-httpx-based (its own
         # `httpx` dependency, not anthropic's httpx2 fork; see
@@ -421,7 +544,10 @@ class AdkAdapter(BaseFrameworkAdapter):
             redactor=redactor,
             client_lib="httpx",
         )
-        injected = _inject(target, sync_client, async_client)
+        # Every holder is checked before any client is swapped or uuid4 patched.
+        for holder, _ in holders:
+            _force_httpx(holder, sync_client, async_client)
+        injected = _inject(holders, sync_client, async_client)
 
         active_nondet = nondet
         if mode == "replay":
@@ -430,15 +556,17 @@ class AdkAdapter(BaseFrameworkAdapter):
             if patch_uuid:
                 self._install_uuid_patch(active_nondet)
 
-        notes = (
-            ""
-            if injected
-            else (
+        notes = ""
+        if not injected:
+            notes = (
                 "no google-genai BaseApiClient (_httpx_client/_async_httpx_client) found on "
                 f"target ({type(target).__name__}) via the known candidate paths; "
                 "nothing was injected"
             )
-        )
+        elif unbound:
+            notes = "not bound, their calls are neither recorded nor replayed: agents " + ", ".join(
+                unbound
+            )
         return BindResult(
             mode=mode,
             http_client=sync_client,

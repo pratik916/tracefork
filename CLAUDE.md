@@ -988,8 +988,11 @@ The product lives in `src/tracefork/`:
   `adk.py` (Google ADK: candidate-path injection into the `google-genai`
   `BaseApiClient`'s private `_httpx_client`/`_async_httpx_client` — reached
   through the target itself, a `genai.Client`, an ADK `Gemini` model wrapper, or
-  an `LlmAgent` — + a `BasePlugin` registered once on the `Runner` for
-  agent/model/tool before/after boundaries) are the concrete adapters, each its
+  an `LlmAgent`, the latter together with its `sub_agents` and agent tools, string models
+  pinned to their resolved instance; it also sets google-genai's custom-transport option and
+  raises at bind if the SDK would still send around httpx (aiohttp, google-auth), since
+  replay must never reach the live API; Live/websocket calls are not covered — + a
+  `BasePlugin` registered once on the `Runner` for agent/model/tool before/after boundaries) are the concrete adapters, each its
   own optional extra with every framework import guarded, so `import tracefork`
   and the whole offline suite work with none of them installed. Where a
   framework's exact internal attribute names/event shapes aren't a documented

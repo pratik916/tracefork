@@ -391,6 +391,8 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Framework adapters** — LangChain/LangGraph (incl. tape-backed LangGraph time-travel),
   OpenAI Agents SDK, CrewAI, AutoGen, Google ADK, Pydantic AI. Each keeps the byte seam at the httpx
   transport and uses the framework layer only for step structure.
+  Google ADK: `bind` covers an agent with its sub-agents and agent tools, and raises if
+  google-genai would send around httpx. Live (websocket) calls are not covered.
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
   canonicalization and a standalone event-stream codec).
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients
