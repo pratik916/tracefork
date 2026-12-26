@@ -237,15 +237,24 @@ class ScriptedBedrockSender:
     """Offline `sender` for `BedrockTransport("record", ...)`: serves a fixed
     list of response bytes once each, in order, analogous to `ScriptedFakeLLM`
     for the httpx2 seam (it does not cycle).
-    Raises `ScriptExhausted` if more requests arrive than the script has
-    responses."""
+    `status_code` is one status for every response or a list with one per
+    response; `headers` are added to `content-type: application/json` (and may
+    replace it). Raises `ScriptExhausted` if more requests arrive than the
+    script has responses."""
 
     class ScriptExhausted(RuntimeError):
         pass
 
-    def __init__(self, responses: list[bytes], *, status_code: int = 200) -> None:
+    def __init__(
+        self,
+        responses: list[bytes],
+        *,
+        status_code: int | list[int] = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self._responses = list(responses)
         self._status_code = status_code
+        self._headers = {"content-type": "application/json", **(headers or {})}
         self._i = 0
         self.requests_received: list[httpx2.Request] = []
 
@@ -256,7 +265,8 @@ class ScriptedBedrockSender:
                 f"ScriptedBedrockSender exhausted after {len(self._responses)} response(s)"
             )
         body = self._responses[self._i]
+        status = self._status_code
+        if isinstance(status, list):
+            status = status[self._i]
         self._i += 1
-        return httpx2.Response(
-            self._status_code, headers={"content-type": "application/json"}, content=body
-        )
+        return httpx2.Response(status, headers=self._headers, content=body)

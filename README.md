@@ -419,7 +419,8 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   requests that go around them (native providers, other litellm providers). That is a check on the
   URL path, not a sandbox: see `adapters/crewai.py` for what it cannot stop.
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
-  canonicalization and a standalone event-stream codec).
+  canonicalization and a standalone event-stream codec). The Bedrock seam replays the recorded
+  status, content type and error type, so botocore raises the same exception on replay.
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients
   (curl, Node, Go). Replay matches method and path as well as the body, where the tape recorded
   them (format v9 on; `proxy replay` says how many exchanges did not). The host is never

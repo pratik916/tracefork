@@ -57,9 +57,10 @@ own direct dependency (see ``pyproject.toml`` — not merely transitive via
 **Replay contract** mirrors ``TraceforkTransport``'s exactly (positional walk
 through ``tape.exchanges``, ``DivergenceError`` on an unrecorded request or a
 fingerprint mismatch, ``fully_consumed()``) — just retargeted at the botocore
-layer instead of httpx2. One difference: this seam records only the request
-URL and response body (no status/content-type), so every replayed response is
-served as HTTP 200 ``application/json``.
+layer instead of httpx2. The response's status, content type and ``x-amzn-errortype``
+header are recorded and served back, so botocore raises the same exception class
+on replay (it takes it from that header). Tapes recorded before those were
+stored replay every response as HTTP 200 ``application/json``; re-record them.
 
 **SCOPE — streaming is NOT proven end-to-end through botocore.** This
 transport CAN record/replay any bytes botocore hands it, including a raw
@@ -77,8 +78,9 @@ a documented limitation, not a silently-weakened claim.
 
 from __future__ import annotations
 
+import io
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx2
@@ -105,6 +107,8 @@ DEFAULT_SERVICE_ID = "bedrock-runtime"
 #: bytes (see the module docstring's streaming scope note for what that does
 #: and doesn't prove).
 DEFAULT_OPERATIONS = ("InvokeModel", "InvokeModelWithResponseStream")
+#: botocore picks the exception class for a non-2xx response from this header.
+_ERROR_TYPE_HEADER = "x-amzn-errortype"
 
 
 def _coerce_body_bytes(body: Any) -> bytes:
@@ -138,20 +142,15 @@ def prepared_request_to_httpx(request: Any) -> httpx2.Request:
     )
 
 
-@dataclass
-class _RawBody:
-    """Duck-typed stand-in for the file-like ``.raw`` a real botocore
-    ``AWSResponse`` carries (a urllib3-response-shaped object) — just enough
-    for ``.content``/``StreamingBody`` reads: a ``.stream()`` generator
-    yielding the body once, and ``.read()``."""
-
-    data: bytes
+class _RawBody(io.BytesIO):
+    """Stand-in for the file-like ``.raw`` of a botocore ``AWSResponse`` (a
+    urllib3 response): ``read(amt)`` advances to a real EOF, which
+    ``StreamingBody.iter_chunks`` needs to stop, and ``stream()`` yields what is
+    left, for ``.content`` and event streams."""
 
     def stream(self, amt: int | None = None, decode_content: bool = False) -> Iterator[bytes]:
-        yield self.data
-
-    def read(self, amt: int | None = None) -> bytes:
-        return self.data
+        while chunk := self.read(amt or -1):
+            yield chunk
 
 
 @dataclass
@@ -167,14 +166,15 @@ class _FakeAWSResponse:
     status_code: int
     headers: dict[str, str]
     _body: bytes
+    #: One object, so successive reads continue where the last one stopped.
+    raw: _RawBody = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.raw = _RawBody(self._body)
 
     @property
     def content(self) -> bytes:
         return self._body
-
-    @property
-    def raw(self) -> _RawBody:
-        return _RawBody(self._body)
 
 
 def _make_response(url: str, status_code: int, headers: dict[str, str], body: bytes) -> Any:
@@ -280,15 +280,21 @@ class BedrockTransport:
         response = self._sender(httpx_req)
         body = response.content
         url = str(httpx_req.url)
+        content_type = response.headers.get("content-type", "")
+        error_type = response.headers.get(_ERROR_TYPE_HEADER, "").split(":")[0]
         self.tape.append_exchange(
             self.matcher.stored_request(httpx_req),
             stored_response(
                 self.tape,
                 body,
                 self.matcher,
-                content_type=response.headers.get("content-type", ""),
+                content_type=content_type,
             ),
             request_url=stored_url(url, self.matcher),
+            request_method=httpx_req.method,
+            response_status=response.status_code,
+            response_content_type=content_type,
+            response_headers={_ERROR_TYPE_HEADER: error_type} if error_type else None,
         )
         return _make_response(
             url=url,
@@ -315,7 +321,10 @@ class BedrockTransport:
         self.matched += 1
         return _make_response(
             url=str(httpx_req.url),
-            status_code=200,
-            headers={"content-type": "application/json"},
+            status_code=self.tape.exchange_status(self._i - 1),
+            headers={
+                "content-type": self.tape.exchange_content_type(self._i - 1),
+                **self.tape.exchange_headers(self._i - 1),
+            },
             body=rec_resp,
         )
