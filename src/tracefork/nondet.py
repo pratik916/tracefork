@@ -81,6 +81,14 @@ agent's: they cannot be told apart, so it can only be replayed through a uuid
 patch that consumes them in step, and re-recording is the remedy for reading it
 directly.
 
+**Forks and evals.** A re-run that leaves the recording part-way (fork,
+coalition fork, rebase, blame, tournament, eval) reads `BranchNondet`: the
+recorded draws until the divergence point, fresh recorded ones after it, both
+through `run_with_nondet`, the call `ReplayVerifier` makes too. Forks run in
+server worker threads while `uuid.uuid4` is process-global, so their patch is
+`scoped`: it answers only the context that installed it (asyncio tasks and
+`asyncio.to_thread` inherit it, a raw `threading.Thread` does not).
+
 **Which tapes replay patches.** ``ReplayNondet.covers_uuids`` is false for a
 tape that never logged uuids (no marker, no uuid draw, not written by
 ``Recorder``), and the adapters then leave ``uuid4`` real. A module that did
@@ -93,17 +101,20 @@ unwraps `__cause__`/`__context__` to recover a `DivergenceError`.
 from __future__ import annotations
 
 import base64
+import contextvars
 import datetime
 import hashlib
+import inspect
 import json
 import os
 import random
 import stat
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Mapping
 from types import FrameType, ModuleType
-from typing import Protocol
+from typing import Any, Protocol
 
 from .errors import TraceforkError
 
@@ -120,6 +131,9 @@ __all__ = [
     "SDK_IDS_PROVENANCE_KEY",
     "replay_nondet",
     "UuidPatch",
+    "BranchNondet",
+    "takes_nondet",
+    "run_with_nondet",
 ]
 
 
@@ -127,6 +141,11 @@ __all__ = [
 SDK_IDS_PROVENANCE_KEY = "sdk_ids_excluded"
 
 _REAL_UUID4 = uuid.uuid4
+
+# `uuid.uuid4` is swapped by read-modify-write; forks run in worker threads.
+_PATCH_LOCK = threading.RLock()
+#: The `scoped` patches installed by the running context.
+_SCOPE: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar("uuid_scope", default=())
 
 
 #: Default cap for `RecordingNondet.read_file` (256 KiB). `read_file` is
@@ -425,8 +444,16 @@ class UuidPatch:
     to whatever ``uuid.uuid4`` already is.
     """
 
-    def __init__(self, nondet: NondetSource | None, *, packages: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        nondet: NondetSource | None,
+        *,
+        packages: tuple[str, ...] = (),
+        scoped: bool = False,
+    ) -> None:
         self._nondet = nondet
+        self._scoped = scoped
+        self._token: contextvars.Token[tuple[Any, ...]] | None = None
         self._packages = packages
         self._active = False
         self._orig: Callable[[], uuid.UUID] = _REAL_UUID4
@@ -444,8 +471,14 @@ class UuidPatch:
         return False
 
     def install(self) -> None:
+        with _PATCH_LOCK:
+            self._install()
+
+    def _install(self) -> None:
         if self._active:
             return
+        if self._scoped:
+            self._token = _SCOPE.set((*_SCOPE.get(), self))
         orig = self._orig = uuid.uuid4
         self._active = True
         nondet = self._nondet
@@ -455,7 +488,9 @@ class UuidPatch:
             excluded = getattr(nondet, "sdk_ids_excluded", False)
 
             def _patched_uuid4() -> uuid.UUID:
-                if not self._active or (excluded and _is_sdk_idempotency_key(_caller_frame())):
+                if not self._active or (self._scoped and self not in _SCOPE.get()):
+                    return orig()
+                if excluded and _is_sdk_idempotency_key(_caller_frame()):
                     return orig()
                 return uuid.UUID(nondet.new_uuid_hex())
 
@@ -476,9 +511,16 @@ class UuidPatch:
                 module.__dict__["uuid4"] = self._patched
 
     def restore(self) -> None:
+        with _PATCH_LOCK:
+            self._restore()
+
+    def _restore(self) -> None:
         if not self._active:
             return
         self._active = False
+        if self._token is not None:
+            _SCOPE.reset(self._token)
+            self._token = None
         for module, previous in self._rebound:
             if module.__dict__.get("uuid4") is self._patched:
                 module.__dict__["uuid4"] = _unpatched(previous)
@@ -489,3 +531,112 @@ class UuidPatch:
 
 class DriftingNondet(RecordingNondet):
     """Negative control: draws fresh real values during replay, forcing divergence."""
+
+
+class BranchNondet:
+    """A branch's draws: the parent's recorded ones until `diverged()`, then
+    fresh ones, logged to `draws`.
+
+    Before the divergence, asking for more draws than were recorded, or for a
+    different kind, env name or path, raises `DivergenceError`. Asking for
+    fewer cannot be detected: a tape does not say which request a draw belongs
+    to. `prefix_draws` is how many recorded draws were served.
+
+    `reuse` (a rebase) holds an older branch's draws, served after the
+    divergence until one no longer fits. `reuse_has_prefix` says they start
+    with the prefix draws (a step-0 branch), which are skipped. A redacted
+    draw is reused as its placeholder, as replay serves it.
+
+    Build it before installing any patch or guard: the real functions are
+    captured here.
+    """
+
+    def __init__(
+        self,
+        recorded: list[tuple[str, str]],
+        provenance: Mapping[str, str],
+        *,
+        diverged: Callable[[], bool],
+        redact_fn: Callable[[bytes], bytes] | None = None,
+        reuse: list[tuple[str, str]] | None = None,
+        reuse_has_prefix: bool = False,
+    ) -> None:
+        self._recorded = replay_nondet(recorded, provenance)
+        self.sdk_ids_excluded = self._recorded.sdk_ids_excluded
+        self._fresh = RecordingNondet(redact_fn=redact_fn, sdk_ids_excluded=self.sdk_ids_excluded)
+        self.draws = self._fresh.draws
+        self._diverged = diverged
+        self._reuse = ReplayNondet(reuse) if reuse else None
+        self._skip_reused_prefix = reuse_has_prefix
+
+    @property
+    def prefix_draws(self) -> int:
+        """How many recorded draws were served."""
+        return self._recorded._i
+
+    def _draw[T](self, call: Callable[[NondetSource], T]) -> T:
+        if not self._diverged():
+            return call(self._recorded)
+        if self._reuse is not None:
+            if self._skip_reused_prefix:
+                self._skip_reused_prefix = False
+                self._reuse._i = self.prefix_draws
+            i = self._reuse._i
+            try:
+                value = call(self._reuse)
+            except DivergenceError:
+                self._reuse = None
+            else:
+                self.draws.append(self._reuse._draws[i])
+                return value
+        return call(self._fresh)
+
+    def now_iso(self) -> str:
+        return self._draw(lambda s: s.now_iso())
+
+    def new_uuid_hex(self) -> str:
+        if not self._recorded._draws and not self._diverged():
+            return self._fresh._real_uuid4().hex  # replay leaves `uuid4` real here too
+        return self._draw(lambda s: s.new_uuid_hex())
+
+    def random_float(self) -> float:
+        return self._draw(lambda s: s.random_float())
+
+    def get_env(self, name: str, default: str | None = None) -> str | None:
+        return self._draw(lambda s: s.get_env(name, default))
+
+    def read_file(self, path: str) -> bytes:
+        return self._draw(lambda s: s.read_file(path))
+
+
+def takes_nondet(agent_fn: Callable[..., Any], *, marked: bool) -> bool:
+    """Whether to pass `nondet=` to `agent_fn`. An optional `nondet` is only
+    filled for a tape whose draws are known to be the agent's own."""
+    try:
+        param = inspect.signature(agent_fn).parameters.get("nondet")
+    except (TypeError, ValueError):
+        return False
+    if param is None or param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+        return False
+    return marked or param.default is param.empty
+
+
+def run_with_nondet(
+    agent_fn: Callable[..., Any],
+    *args: Any,
+    nondet: ReplayNondet | BranchNondet,
+    patch_uuid: bool,
+    scoped: bool = False,
+) -> Any:
+    """Call `agent_fn` with `nondet` available: as an argument if it takes one,
+    and behind `uuid.uuid4` if `patch_uuid`."""
+    patch = UuidPatch(nondet, scoped=scoped) if patch_uuid else None
+    if patch is not None:
+        patch.install()
+    try:
+        if takes_nondet(agent_fn, marked=nondet.sdk_ids_excluded):
+            return agent_fn(*args, nondet=nondet)
+        return agent_fn(*args)
+    finally:
+        if patch is not None:
+            patch.restore()

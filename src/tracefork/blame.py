@@ -47,12 +47,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import Any, Protocol, cast
 
 import httpx2
-
-if TYPE_CHECKING:
-    import anthropic
 
 from . import pricing
 from .boundary_guard import ConfinementSpec
@@ -1034,7 +1031,7 @@ class BlameEngine:
     @instrument("tracefork.blame.rank")
     def rank(
         tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         oracle: Oracle,
         *,
         perturb_factory: Callable[[int], tuple[bytes, object]],
@@ -1206,7 +1203,7 @@ class BlameEngine:
         tape: Tape,
         step_idx: int,
         perturb_factory: Callable[[int], tuple[bytes, object]],
-        agent_fn: Callable[[anthropic.Anthropic], Any],
+        agent_fn: Callable[..., Any],
         oracle: Oracle,
         parent_outcome: bool | None,
         api_key: str | None,
@@ -1267,7 +1264,7 @@ class BlameEngine:
         tape: Tape,
         steps: tuple[int, ...],
         perturb_factory: Callable[[int], tuple[bytes, object]],
-        agent_fn: Callable[[anthropic.Anthropic], Any],
+        agent_fn: Callable[..., Any],
         oracle: Oracle,
         parent_outcome: bool | None,
         api_key: str | None,
@@ -1355,7 +1352,7 @@ class BlameEngine:
     @instrument("tracefork.blame.shapley_rank")
     def shapley_rank(
         tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         oracle: Oracle,
         *,
         perturb_factory: Callable[[int], tuple[bytes, object]],
