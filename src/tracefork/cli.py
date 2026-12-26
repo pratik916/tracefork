@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sqlite3
 import struct
 from dataclasses import asdict
@@ -106,6 +107,16 @@ def _err(msg: str) -> None:
     `2>/dev/null` actually suppresses it and `1>/dev/null` doesn't.
     """
     typer.echo(msg, err=True)
+
+
+def _check_provider_or_exit(provider: str | None) -> None:
+    if provider is None:
+        return
+    from tracefork.providers import registered_providers
+
+    if provider not in registered_providers():
+        _err(f"unknown --provider {provider!r}; registered: {', '.join(registered_providers())}")
+        raise typer.Exit(1)
 
 
 def _resolve_agent(spec: str, option: str = "--agent") -> Callable[..., Any]:
@@ -433,6 +444,48 @@ def _version_callback(value: bool) -> None:
     raise typer.Exit(0)
 
 
+def _load_allowed_plugins_or_exit() -> None:
+    """Load the plugins `TRACEFORK_ALLOW_PLUGINS` names, in every group.
+
+    Unset (the default) does nothing at all. A name that fails to load, or that
+    no group advertises, ends the command with one line on stderr.
+    """
+    from tracefork.plugins import ALLOW_PLUGINS_ENV
+
+    requested = {n.strip() for n in os.environ.get(ALLOW_PLUGINS_ENV, "").split(",")} - {""}
+    if not requested:
+        return
+
+    from tracefork.adapters import load_adapter_entry_points
+    from tracefork.blame import load_oracle_entry_points
+    from tracefork.matcher import load_matcher_entry_points
+    from tracefork.plugins import PluginLoadError
+    from tracefork.providers import load_provider_entry_points
+    from tracefork.tape import load_serializer_entry_points
+
+    loaded: set[str] = set()
+    try:
+        for load in (
+            load_provider_entry_points,
+            load_oracle_entry_points,
+            load_serializer_entry_points,
+            load_matcher_entry_points,
+            load_adapter_entry_points,
+        ):
+            loaded.update(load())
+    except PluginLoadError as exc:
+        _err(" ".join(str(exc).split()))
+        raise typer.Exit(1) from exc
+    # A name may belong to any one group, so this waits for all five.
+    missing = sorted(requested - loaded - {"*"})
+    if missing:
+        _err(
+            f"{ALLOW_PLUGINS_ENV} names plugin(s) no installed package advertises: "
+            f"{', '.join(missing)}"
+        )
+        raise typer.Exit(1)
+
+
 @app.callback()
 def _root(
     version: bool = typer.Option(  # noqa: B008
@@ -444,6 +497,7 @@ def _root(
     ),
 ) -> None:
     """Time-travel debugger for AI agents."""
+    _load_allowed_plugins_or_exit()
 
 
 @app.command()
@@ -1983,6 +2037,11 @@ def export(
     store: Path = typer.Option(  # noqa: B008
         Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
     ),
+    provider: str = typer.Option(
+        None,
+        "--provider",
+        help="Label and parse every exchange as this provider (default: detect each one)",
+    ),
 ) -> None:
     """Export a tape (+ optional blame report) for external observability tooling.
 
@@ -2014,6 +2073,8 @@ def export(
         _err("--otlp-endpoint requires --otel (OTLP has no OpenInference equivalent)")
         raise typer.Exit(1)
 
+    _check_provider_or_exit(provider)
+
     if tape_path:
         tape = _load_tape_or_exit(tape_path)
     elif run_id:
@@ -2033,9 +2094,9 @@ def export(
         blame = blame_report_from_json(_json.loads(blame_report.read_text(encoding="utf-8")))
 
     data = (
-        build_otel_trace(tape, blame=blame)
+        build_otel_trace(tape, provider=provider, blame=blame)
         if otel
-        else build_openinference_dataset(tape, blame=blame)
+        else build_openinference_dataset(tape, provider=provider, blame=blame)
     )
     output.write_text(_json.dumps(data, indent=2), encoding="utf-8")
     kind = "OTel GenAI trace" if otel else "OpenInference dataset"
@@ -2062,6 +2123,11 @@ def ingest(
     output: Path = typer.Option(  # noqa: B008
         Path("ingested.tape.sqlite"), "--output", "-o", help="Output tape file"
     ),
+    provider: str = typer.Option(
+        None,
+        "--provider",
+        help="Wire shape for every step (default: each span's own provider name)",
+    ),
 ) -> None:
     """Build a tape's STEP STRUCTURE from an externally-produced OTel/OpenInference
     trace — for blame-by-re-execution only.
@@ -2080,9 +2146,20 @@ def ingest(
         _err("Pass exactly one of --otel or --openinference")
         raise typer.Exit(1)
 
-    data = _json.loads(input_path.read_text(encoding="utf-8"))
-    tape = ingest_otel_trace(data) if otel else ingest_openinference_dataset(data)
-    tape.save(str(output))
+    _check_provider_or_exit(provider)
+
+    ingest_fn = ingest_otel_trace if otel else ingest_openinference_dataset
+    try:
+        data = _json.loads(input_path.read_text(encoding="utf-8"))
+        tape = ingest_fn(data, provider=provider)
+    except (OSError, ValueError, RecursionError) as exc:
+        _err(" ".join(f"cannot ingest {input_path}: {exc}".split()))
+        raise typer.Exit(1) from exc
+    try:
+        tape.save(str(output))
+    except (OSError, sqlite3.Error) as exc:
+        _err(" ".join(f"cannot write {output}: {exc}".split()))
+        raise typer.Exit(1) from exc
 
     typer.echo(f"\n  Ingested {len(tape.exchanges)} exchange(s) -> {output}")
     typer.echo("  NOTE: step structure only, reconstructed from span attributes — NOT")

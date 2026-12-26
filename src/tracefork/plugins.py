@@ -35,6 +35,8 @@ import os
 from importlib import metadata
 from typing import TypeVar
 
+from .errors import TraceforkError
+
 __all__ = [
     "T",
     "ALLOW_PLUGINS_ENV",
@@ -44,6 +46,7 @@ __all__ = [
     "MATCHER_GROUP",
     "ADAPTER_GROUP",
     "Registry",
+    "PluginLoadError",
 ]
 
 
@@ -58,6 +61,10 @@ ORACLE_GROUP = "tracefork.oracles"
 SERIALIZER_GROUP = "tracefork.serializers"
 MATCHER_GROUP = "tracefork.matchers"
 ADAPTER_GROUP = "tracefork.adapters"
+
+
+class PluginLoadError(TraceforkError):
+    """An allowlisted entry point could not be imported or constructed."""
 
 
 def _env_allowlist() -> tuple[set[str], bool]:
@@ -77,10 +84,11 @@ class Registry(dict[str, T]):
     dicts before this seam existed (e.g. the provider adapter registry).
     """
 
-    def __init__(self, group: str, *, kind: str) -> None:
+    def __init__(self, group: str, *, kind: str, stores_classes: bool = False) -> None:
         super().__init__()
         self.group = group
         self.kind = kind
+        self.stores_classes = stores_classes
         self.loaded_entry_points: set[str] = set()
 
     def register(self, name: str, item: T) -> None:
@@ -110,11 +118,15 @@ class Registry(dict[str, T]):
 
         Nothing is loaded unless the caller opts in via ``allow``/``allow_all``
         or the ``TRACEFORK_ALLOW_PLUGINS`` environment variable — see the
-        module docstring. An entry point may point at a zero-argument class
-        (instantiated on load) or a ready-made instance/callable; either way
-        the loaded object is registered under the entry point's advertised
-        name. Returns the names actually loaded (already-registered names are
-        overwritten, matching ``register``'s semantics).
+        module docstring. An entry point may point at a class or a ready-made
+        instance/callable. A class is instantiated with no arguments, unless
+        this registry ``stores_classes``, where it is registered as is. The
+        result is registered under the entry point's advertised name. Returns
+        the names actually loaded (already-registered names are overwritten,
+        matching ``register``'s semantics).
+
+        Raises ``PluginLoadError`` if an allowlisted entry point fails to
+        import or construct; entry points not allowlisted are never imported.
         """
         env_allow, env_all = _env_allowlist()
         allowed = set(allow or ()) | env_allow
@@ -125,8 +137,16 @@ class Registry(dict[str, T]):
         for ep in metadata.entry_points(group=self.group):
             if not allow_all and ep.name not in allowed:
                 continue
-            obj = ep.load()
-            instance = obj() if isinstance(obj, type) else obj
+            try:
+                obj = ep.load()
+                instantiate = isinstance(obj, type) and not self.stores_classes
+                instance = obj() if instantiate else obj
+            # SystemExit too: a plugin exiting at import must not end the caller.
+            except (Exception, SystemExit) as exc:
+                raise PluginLoadError(
+                    f"plugin {ep.name!r} (group {self.group!r}, {ep.value}) failed to load: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             self.register(ep.name, instance)
             self.loaded_entry_points.add(ep.name)
             loaded.append(ep.name)

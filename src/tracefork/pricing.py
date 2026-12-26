@@ -39,6 +39,7 @@ __all__ = [
     "CACHE_WRITE_MULTIPLIER_1H",
     "RecordedUsage",
     "parse_usage",
+    "parse_response_model",
     "get_cache_rates",
     "parse_cache_tokens",
     "is_fallback_model",
@@ -307,6 +308,22 @@ def parse_usage(resp: bytes) -> RecordedUsage:
         cache_write_tokens=max(one_hour, found.get("cache_write_tokens", 0)),
         cache_write_1h_tokens=one_hour,
     )
+
+
+def parse_response_model(resp: bytes) -> str | None:
+    """The model a recorded response names (``model`` or Gemini's
+    ``modelVersion``), streamed or not; ``None`` if it names none. Never raises."""
+    for event in _objects(resp):
+        if not isinstance(event, dict):
+            continue
+        for holder in (event, event.get("message"), event.get("response")):
+            if not isinstance(holder, dict):
+                continue
+            for key in ("model", "modelVersion"):
+                model = holder.get(key)
+                if isinstance(model, str) and model:
+                    return model
+    return None
 
 
 def is_fallback_model(model: str | None, provider: str | None = None) -> bool:
