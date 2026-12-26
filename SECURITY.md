@@ -41,6 +41,13 @@ For context when assessing impact, here's how tracefork is actually built:
   (`src/tracefork/server.py`, `serve` in `src/tracefork/cli.py`) is a local-only FastAPI app; it is
   not intended to be exposed on a network interface or behind a reverse proxy without
   additional hardening.
+- **`Host` and `Origin` are checked** (`src/tracefork/local_guard.py`), because binding
+  loopback does not stop a browser page whose name is rebound to `127.0.0.1`. The live server
+  and both proxies answer 403 to a `Host` other than `localhost`, `127.0.0.1` or `[::1]` (any
+  port); `tracefork proxy --allow-host NAME` adds one, e.g. for a container. The live server
+  also refuses a `POST` whose `Origin` is not the `Host` it was sent to; one with no `Origin`
+  (curl) is accepted. The proxies do not check `Origin`. None of this is authentication: any
+  local process can reach these ports.
 - **The checkpoint-tail endpoint is confined to an explicit allowlist.** `GET
   /api/checkpoint/tail` opens whatever SQLite file its `path` query parameter names, and
   opening it writes to it (`PRAGMA journal_mode=WAL` plus `CREATE TABLE IF NOT EXISTS`), so an

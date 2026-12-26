@@ -103,7 +103,7 @@ uv run tracefork --help
 | `fork <run_id> --step N --response f --agent pkg:fn` | Fork a run at step N with a mutated response; record the counterfactual branch (live and billed before the last step; `--budget`). |
 | `blame <run_id> --agent pkg:fn [--k 10] [--budget 5.0]` | Rank every step by causal flip-rate with 95% CIs (re-runs the agent; budget-capped). |
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
-| `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |
+| `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1; loopback `Host` names only). |
 
 Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tournament`, `diff`,
 `converge`, `conflicts`, `settlement-diff`,
@@ -428,7 +428,8 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   stored; `--matcher gemini` or `redacting` checks it. `proxy record` appends each exchange to the
   tape as it completes and saves on SIGINT or SIGTERM, so a killed proxy loses only what was in
   flight. If the tape file is changed by someone else meanwhile, it is left alone and the recording
-  goes to a new file beside it.
+  goes to a new file beside it. The proxy answers only a loopback `Host` (`localhost`,
+  `127.0.0.1`, `[::1]`); `--allow-host NAME` adds another, e.g. `host.docker.internal`.
 - **Redaction** (`redact.py`) — opt-in secret/PII scrubbing; metadata redaction stays
   bit-exact-replayable, content redaction is marked forensic-only. Request URLs are stored
   without userinfo, query or fragment. A tape never stores redactor rules: the CLI tries
@@ -526,7 +527,8 @@ read the [Code of Conduct](https://github.com/pratik916/tracefork/blob/main/CODE
 
 See [`SECURITY.md`](https://github.com/pratik916/tracefork/blob/main/SECURITY.md). In short: tapes are a versioned zstd +
 content-addressed binary envelope with a JSON header (never pickle, so loading one can't
-execute code), and `tracefork serve` binds to 127.0.0.1 only.
+execute code), and `tracefork serve` binds to 127.0.0.1 only
+and refuses foreign `Host` and cross-origin `POST` requests.
 
 ## License
 

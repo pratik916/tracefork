@@ -33,6 +33,7 @@ from .fork import (
 from .fork_allowlist import AgentNotAllowlistedError, estimate_single_fork_usd, resolve_agent_fn
 from .interop import locate_span_step, locate_trace
 from .live import tail_checkpoint
+from .local_guard import LocalGuard
 from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .redact import shows_redaction
@@ -68,8 +69,10 @@ __all__ = [
 
 # No CORS middleware: the UI is served same-origin by this app and uvicorn
 # binds to 127.0.0.1 (see the `serve` CLI command), so cross-origin access is
-# neither needed nor desirable.
+# neither needed nor desirable. That alone does not stop DNS rebinding or a
+# cross-site POST, so `LocalGuard` checks `Host` and `Origin` (see its module).
 app = FastAPI(title="tracefork", docs_url=None, redoc_url=None)
+app.add_middleware(LocalGuard, check_origin=True)
 
 # ── Content-Security-Policy (tracefork-sis.42) ──────────────────────────────
 #

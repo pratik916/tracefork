@@ -45,6 +45,9 @@ Two independent guards, both autouse so every test gets them for free:
    ordering conflict, and `monkeypatch` unwinds both changes together at
    teardown either way.
 
+A third autouse fixture is not a guard: it gives ``TestClient`` a loopback base
+URL, because its default ``Host: testserver`` is one the servers refuse.
+
 Both guards are cheap, process-local, and change no return value any test
 already asserts on — `ANTHROPIC_API_KEY=sk-ant-real uv run pytest -q` must
 be byte-identical to a run with the variable unset, because the suite never
@@ -56,6 +59,7 @@ from __future__ import annotations
 import socket
 
 import pytest
+from starlette.testclient import TestClient
 
 from tracefork.redact import DEFAULT_SECRET_ENV_VARS
 
@@ -115,3 +119,14 @@ def _block_real_network():
 def _no_real_secret_env_vars(monkeypatch):
     for key in DEFAULT_SECRET_ENV_VARS:
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _testclient_sends_a_loopback_host(monkeypatch):
+    """`local_guard.LocalGuard` refuses TestClient's default ``testserver``."""
+    real_init = TestClient.__init__
+
+    def init(self, app, base_url="http://127.0.0.1", *args, **kwargs):
+        real_init(self, app, base_url, *args, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", init)

@@ -27,7 +27,7 @@ runner = CliRunner()
 
 def _client_for(app: FastAPI) -> httpx2.AsyncClient:
     transport = httpx2.ASGITransport(app=app)
-    return httpx2.AsyncClient(transport=transport, base_url="http://proxy-under-test")
+    return httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1")
 
 
 # ── record -> replay round trip ──────────────────────────────────────────────

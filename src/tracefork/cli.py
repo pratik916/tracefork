@@ -2518,6 +2518,12 @@ def proxy(
         "--matcher",
         help="Registered RequestMatcher name (identity|gemini|bedrock|redacting|anthropic-headers)",
     ),
+    allow_host: list[str] = typer.Option(  # noqa: B008
+        [],
+        "--allow-host",
+        help="Host name, repeatable, accepted in the Host header besides localhost, "
+        "127.0.0.1 and [::1] (e.g. host.docker.internal)",
+    ),
 ) -> None:
     """Localhost base-URL record/replay proxy for non-Python / non-httpx clients
     (curl, Node, Go, ...): point the client's base URL at
@@ -2557,7 +2563,9 @@ def proxy(
             raise typer.Exit(1)
         new = not tape_path.exists()
         tape = Tape() if new else _load_tape_or_exit(tape_path)
-        record_app = build_record_app(tape, upstream, matcher=m, tape_path=str(tape_path))
+        record_app = build_record_app(
+            tape, upstream, matcher=m, tape_path=str(tape_path), allowed_hosts=allow_host
+        )
         if new:  # an unwritable path fails now, not after the session
             try:
                 record_app.state.proxy.save()
@@ -2574,7 +2582,7 @@ def proxy(
         _err(f"No tape found at {tape_path}")
         raise typer.Exit(1)
     tape = _load_tape_or_exit(tape_path)
-    replay_app = build_replay_app(tape, matcher=m)
+    replay_app = build_replay_app(tape, matcher=m, allowed_hosts=allow_host)
     typer.echo(f"\n  tracefork proxy replay -> http://127.0.0.1:{port}")
     typer.echo(f"  tape: {tape_path} ({len(tape.exchanges)} exchange(s))\n")
     unchecked = replay_app.state.proxy.unchecked

@@ -550,7 +550,7 @@ def test_divergence_diagnostics_identify_the_changed_field_on_a_recorded_tape():
 
 def _asgi_client(app: FastAPI) -> httpx2.AsyncClient:
     transport = httpx2.ASGITransport(app=app)
-    return httpx2.AsyncClient(transport=transport, base_url="http://proxy-under-test")
+    return httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1")
 
 
 async def test_base_url_proxy_record_replay_round_trip_is_bit_exact():

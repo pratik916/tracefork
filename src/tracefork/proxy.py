@@ -13,6 +13,11 @@ able to set its own base URL (every major provider SDK, curl, and any HTTP
 client can) — see the module's honest-scope note below for exactly what this
 does and does not cover.
 
+**Host check.** Both apps refuse (403) a `Host` header that is not a loopback
+name or one of `allowed_hosts` (``--allow-host``), so a page rebound to
+127.0.0.1 cannot read recorded responses (``local_guard.py``). `Origin` is not
+checked: desktop clients send odd ones, and the proxy adds no credentials.
+
 **Outside the full determinism boundary.** Everywhere else in tracefork, the
 agent reads time/ids/random draws through an in-process ``NondetSource``
 (``nondet.py``) that a ``Recorder`` can capture and a ``ReplayNondet`` can
@@ -64,7 +69,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -75,6 +80,7 @@ from starlette.datastructures import Headers
 
 from .constants import PROXY_BOUNDARY
 from .errors import TraceforkError
+from .local_guard import LocalGuard
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .redact import RedactingMatcher, stored_response, stored_url
@@ -345,6 +351,14 @@ async def _divergence_handler(request: Request, exc: Exception) -> JSONResponse:
 _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 
 
+def _guard_host(app: FastAPI, allowed_hosts: Iterable[str]) -> None:
+    app.add_middleware(
+        LocalGuard,
+        extra_hosts=tuple(allowed_hosts),
+        hint="; allow it with `tracefork proxy --allow-host NAME`",
+    )
+
+
 def build_record_app(
     tape: Tape,
     upstream_base_url: str,
@@ -352,6 +366,7 @@ def build_record_app(
     matcher: RequestMatcher | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
     tape_path: str | None = None,
+    allowed_hosts: Iterable[str] = (),
 ) -> FastAPI:
     """A FastAPI ASGI app implementing the record-mode proxy over `tape`.
 
@@ -365,6 +380,7 @@ def build_record_app(
     )
     app = FastAPI(title="tracefork-proxy-record", docs_url=None, redoc_url=None)
     app.state.proxy = proxy
+    _guard_host(app, allowed_hosts)
 
     @app.api_route("/{full_path:path}", methods=_METHODS)
     async def _forward(request: Request, full_path: str) -> Response:
@@ -373,13 +389,16 @@ def build_record_app(
     return app
 
 
-def build_replay_app(tape: Tape, *, matcher: RequestMatcher | None = None) -> FastAPI:
+def build_replay_app(
+    tape: Tape, *, matcher: RequestMatcher | None = None, allowed_hosts: Iterable[str] = ()
+) -> FastAPI:
     """A FastAPI ASGI app implementing the replay-mode proxy over `tape`. The
     returned app's `state.proxy` is the underlying `ReplayProxy` (its
     `fully_consumed()` reports whether every recorded exchange was served)."""
     proxy = ReplayProxy(tape, matcher=matcher)
     app = FastAPI(title="tracefork-proxy-replay", docs_url=None, redoc_url=None)
     app.state.proxy = proxy
+    _guard_host(app, allowed_hosts)
     app.add_exception_handler(DivergenceError, _divergence_handler)
 
     @app.api_route("/{full_path:path}", methods=_METHODS)
