@@ -4,6 +4,7 @@ sentinel (tracefork-bge.25) — all offline, $0, pure local file parsing.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -148,3 +149,22 @@ def test_checker_exits_1_when_the_manifest_lists_no_ids(tmp_path: Path, capsys) 
 
         assert exit_code == 1, repr(content)
         assert "lists no test ids" in capsys.readouterr().err
+
+
+def test_every_adapter_ci_leg_requires_a_real_package_test_that_exists() -> None:
+    """A leg whose real-package tests all skip would otherwise stay green.
+    Regex over ci.yml, so no YAML dependency."""
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job = ci[ci.index("\n  adapter-extras:") :]
+    legs = dict(
+        re.findall(r"- extra: (\S+)\n(.*?)(?=\n\s*- extra: |\n    continue-on-error)", job, re.S)
+    )
+    assert set(legs) == {"frameworks", "openai-agents", "crewai", "autogen", "adk", "pydantic-ai"}
+    for extra, leg in legs.items():
+        required = re.findall(r"(tests\.\w+)::(test_\w+)", leg)
+        assert required, f"{extra} requires no test"
+        for module, name in required:
+            source = (REPO_ROOT / f"{module.replace('.', '/')}.py").read_text(encoding="utf-8")
+            assert f"\ndef {name}(" in source, f"{extra}: no {name} in {module}"
+    assert "tests/test_adapters_real_packages.py" in job
+    assert "scripts/check_executed_evidence.py" in job

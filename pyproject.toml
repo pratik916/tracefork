@@ -188,7 +188,7 @@ observability = [
 # `uv sync --extra dev` contributor path and CI stay unaffected; only the
 # nightly-only mutation.yml workflow (never push/pull_request) installs it.
 mutation = [
-    "mutmut>=2.4",
+    "mutmut==3.6.0",
 ]
 # Curated convenience extra: the stable-wire / self-instrumentation family in one
 # shot. DELIBERATELY excludes the fast-moving framework stacks (frameworks,
@@ -374,11 +374,30 @@ show_missing = true
 fail_under = 80
 
 [tool.mutmut]
-paths_to_mutate = [
+# mutmut 3 runs the tests from a copied `mutants/` tree, which lacks the files
+# the packaging, docs and web tests read, so it gets a selection, not `tests/`.
+source_paths = ["src/"]
+only_mutate = [
     "src/tracefork/transport.py",
     "src/tracefork/tape.py",
     "src/tracefork/matcher.py",
     "src/tracefork/blame.py",
 ]
-tests_dir = "tests/"
-runner = "python -m pytest -x -q"
+also_copy = ["experiments/"]
+pytest_add_cli_args_test_selection = [
+    "tests/test_transport.py",
+    "tests/test_concurrency.py",
+    "tests/test_record_mode.py",
+    "tests/test_tape.py",
+    "tests/test_tape_integrity.py",
+    "tests/test_property_tape.py",
+    "tests/test_matcher.py",
+    "tests/test_property_matcher.py",
+    "tests/test_redact.py",
+    "tests/test_replay.py",
+    "tests/test_blame.py",
+    "tests/test_property_ci_nesting.py",
+    "tests/test_competing_faults.py",
+    "tests/test_confinement_risk.py",
+    "tests/test_provider_detect.py",
+]

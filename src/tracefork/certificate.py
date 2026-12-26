@@ -18,7 +18,8 @@ sampled model's output can be hash-matched without ever being byte-for-byte
 replayable end to end):
 
 - `UNVERIFIED` — no claim; never raises regardless of the numbers.
-- `HASH_MATCHED` — at least one exchange matched a recorded hash.
+- `HASH_MATCHED` — at least one exchange matched a recorded hash, and no more
+  matched than the tape holds (`0 < matched <= total`).
 - `BIT_EXACT_FULL_REPLAY` — every exchange matched *and* the recorded and
   replayed fingerprints are identical and non-empty.
 
@@ -83,9 +84,10 @@ class ReplayCertificate:
         if self.strength is CertificateStrength.UNVERIFIED:
             return
         if self.strength is CertificateStrength.HASH_MATCHED:
-            if self.matched <= 0:
+            if not 0 < self.matched <= self.total:
                 raise ProofEnvelopeError(
-                    f"HASH_MATCHED requires matched > 0, got matched={self.matched}"
+                    "HASH_MATCHED requires 0 < matched <= total, got "
+                    f"matched={self.matched}, total={self.total}"
                 )
             return
         # BIT_EXACT_FULL_REPLAY: the headline claim, held to the tightest bar.

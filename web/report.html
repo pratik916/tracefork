@@ -697,6 +697,9 @@ function renderReplayBadge(data) {
   if (replay.forensic_only) {
     el.textContent = `replay ${replay.matched}/${replay.total} forensic only`;
     el.className = 'tag tag-warn';
+  } else if (replay.bit_exact && replay.fingerprints_match === false) {
+    el.textContent = `replay ${replay.matched}/${replay.total} matched, fingerprint differs`;
+    el.className = 'tag tag-warn';
   } else if (replay.bit_exact) {
     el.textContent = `replay ${replay.matched}/${replay.total} bit-exact`;
     el.className = 'tag tag-pass';
