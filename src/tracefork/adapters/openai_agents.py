@@ -51,12 +51,14 @@ from ..nondet import NondetSource
 from ..tape import Tape
 from .base import (
     BaseFrameworkAdapter,
+    BindError,
     BindResult,
     Step,
     StepDAG,
     build_http_clients,
     inject_sdk_clients,
     register_framework_adapter,
+    require_injection,
     sdk_transports,
 )
 
@@ -111,6 +113,33 @@ def _get(obj: Any, *keys: str, default: Any = None) -> Any:
         if hasattr(obj, key):
             return getattr(obj, key)
     return default
+
+
+# ── the websocket transport bypasses httpx ──────────────────────────────────
+
+_WEBSOCKET_REFUSAL = (
+    "the Agents SDK websocket transport does not go through httpx, so tracefork "
+    "can neither record nor replay it; use the http Responses transport"
+)
+
+
+def _uses_websocket(target: Any) -> bool:
+    """``OpenAIResponsesWSModel``, or an ``OpenAIProvider`` set to build them."""
+    if any(cls.__name__ == "OpenAIResponsesWSModel" for cls in type(target).__mro__):
+        return True
+    return getattr(target, "_responses_transport", None) == "websocket"
+
+
+def _default_uses_websocket() -> bool:
+    try:
+        from agents.models import _openai_shared
+    except ImportError:
+        return False
+    transport = getattr(_openai_shared, "get_default_openai_responses_transport", None)
+    responses = getattr(_openai_shared, "get_use_responses_by_default", None)
+    if transport is None or transport() != "websocket":
+        return False
+    return responses is None or bool(responses())
 
 
 # ── framework-independent tracing core (fully offline-testable) ────────────────
@@ -276,6 +305,9 @@ def bind_default_client(
     import agents
     import openai
 
+    if _default_uses_websocket():
+        raise BindError(_WEBSOCKET_REFUSAL)
+
     # Always the openai SDK (the Agents SDK's own model wrapper) -- still
     # real-httpx-based, unlike anthropic>=1 (see build_http_clients's docstring
     # and pyproject.toml's CAP <1 note).
@@ -352,6 +384,9 @@ class OpenAIAgentsAdapter(BaseFrameworkAdapter):
         draws to the tape and replay serves them back, so call ``teardown`` after
         either.
         """
+        if _uses_websocket(target):
+            raise BindError(_WEBSOCKET_REFUSAL)
+
         inner = inner_async = None
         if mode == "record":  # pragma: no cover - needs real SDK
             inner, inner_async = sdk_transports(target, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS)
@@ -370,6 +405,7 @@ class OpenAIAgentsAdapter(BaseFrameworkAdapter):
         injected = inject_sdk_clients(
             target, sync_client, async_client, _ASYNC_CLIENT_ATTRS, _SYNC_CLIENT_ATTRS
         )
+        require_injection(injected, mode, target)
 
         active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 

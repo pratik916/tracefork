@@ -986,8 +986,13 @@ The product lives in `src/tracefork/`:
   HTTP client; in record mode a missing side raises only if used) and `_bind_nondet`: with
   `patch_uuid=True` record logs `uuid4` draws (only on an empty or already-marked tape, never
   twice inside a `Recorder`) and replay serves them, so `teardown()` follows either mode.
-  `_upstream.py` lets `adk.py`/`crewai.py` record through one shared transport pair while each
-  bound client keeps its own proxy/TLS/transport settings. `openai_agents.py`'s `uuid_packages =
+  A replay `bind` that replaced no client raises (`BindError` via `require_injection`; a bare
+  `object()`/`None` target is exempt outside `adk.py`/`crewai.py`), and `owns_attr` skips names
+  a wrapper only forwards through `__getattr__`. `build_http_clients` records through the
+  transport underneath an earlier adapter bind, so re-binding never nests tapes. `_upstream.py`
+  lets `adk.py`/`crewai.py` record through one shared transport pair while each bound client
+  keeps its own proxy/TLS/transport settings. `openai_agents.py` refuses the websocket Responses
+  transport. Its `uuid_packages =
   ("agents",)` covers the SDK's random `prompt_cache_key`, and `bind_default_client` needs
   `adapter=` for it. `pydantic_ai.py` writes `Provider._client` (`client` is read-only) and
   shadows `_set_http_client` so re-entering the agent cannot swap the injected client out;

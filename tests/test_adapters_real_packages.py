@@ -9,6 +9,7 @@ import uuid
 import pytest
 
 from tracefork.adapters.autogen import AutoGenAdapter
+from tracefork.adapters.base import BindError
 from tracefork.adapters.langchain import LangChainAdapter
 from tracefork.adapters.openai_agents import OpenAIAgentsAdapter, bind_default_client
 from tracefork.adapters.pydantic_ai import PydanticAIAdapter
@@ -213,6 +214,71 @@ def test_pydantic_ai_anthropic_records_then_replays():
     assert len(tape.exchanges) == 1
 
 
+def _counting_openai_model(hits: list):
+    """A real model whose original client counts every request it sends."""
+    httpx = pytest.importorskip("httpx")
+    import openai
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    def handler(request):
+        hits.append(request)
+        return httpx.Response(200, content=_openai_text(), headers=_JSON)
+
+    client = openai.AsyncOpenAI(
+        api_key="sk-fake",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    return OpenAIChatModel("gpt-4o", provider=OpenAIProvider(openai_client=client))
+
+
+@pytest.mark.parametrize("through_agent", [False, True])
+@pytest.mark.parametrize("wrapper_name", ["wrapper.WrapperModel", "instrumented.InstrumentedModel"])
+def test_pydantic_ai_wrapped_model_records_and_replays(wrapper_name, through_agent):
+    pytest.importorskip("pydantic_ai")
+    import importlib
+
+    from pydantic_ai import Agent
+
+    module, name = wrapper_name.split(".")
+    wrapper = getattr(importlib.import_module(f"pydantic_ai.models.{module}"), name)
+
+    def run(tape, mode, hits):
+        adapter, model = PydanticAIAdapter(), wrapper(_counting_openai_model(hits))
+        agent = Agent(model)
+        adapter.bind(agent if through_agent else model, tape, mode=mode)
+        try:
+            return agent.run_sync("hi").output
+        finally:
+            adapter.teardown()
+
+    tape, hits = Tape(), []
+    assert run(tape, "record", hits) == "yo"
+    assert (len(hits), len(tape.exchanges)) == (1, 1)
+
+    hits = []
+    assert run(tape, "replay", hits) == "yo"
+    _assert_diverges(lambda: run(Tape(), "replay", hits))
+    assert hits == []
+
+
+def test_pydantic_ai_rebinding_for_record_leaves_the_first_tape_alone():
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent
+
+    hits: list = []
+    model, tapes = _counting_openai_model(hits), [Tape(), Tape()]
+    for tape in tapes:
+        adapter = PydanticAIAdapter()
+        adapter.bind(model, tape, mode="record")
+        try:
+            assert Agent(model).run_sync("hi").output == "yo"
+        finally:
+            adapter.teardown()
+    assert [len(t.exchanges) for t in tapes] == [1, 1]
+
+
 # ── OpenAI Agents SDK ───────────────────────────────────────────────────────
 
 
@@ -306,6 +372,26 @@ def test_agents_default_client_with_adapter_replays(agents_sdk):
     assert len(tape.exchanges) == 1
 
 
+def test_agents_replay_refuses_the_websocket_model(agents_sdk):
+    import openai
+
+    model = agents_sdk.OpenAIResponsesWSModel(
+        model="gpt-4o", openai_client=openai.AsyncOpenAI(api_key="sk-fake")
+    )
+    with pytest.raises(BindError, match="websocket"):
+        OpenAIAgentsAdapter().bind(model, Tape(), mode="replay")
+
+
+def test_agents_default_client_refuses_the_websocket_transport(agents_sdk):
+    agents_sdk.set_default_openai_api("responses")
+    agents_sdk.set_default_openai_responses_transport("websocket")
+    try:
+        with pytest.raises(BindError, match="websocket"):
+            bind_default_client(Tape(), "replay")
+    finally:
+        agents_sdk.set_default_openai_responses_transport("http")
+
+
 # ── AutoGen ─────────────────────────────────────────────────────────────────
 
 
@@ -331,6 +417,15 @@ def test_autogen_records_then_replays():
         finally:
             adapter.teardown()
     assert len(tape.exchanges) == 1
+
+
+def test_autogen_replay_refuses_a_cache_wrapper():
+    models = pytest.importorskip("autogen_ext.models.openai", exc_type=ImportError)
+    cache = pytest.importorskip("autogen_ext.models.cache", exc_type=ImportError)
+
+    client = models.OpenAIChatCompletionClient(model="gpt-4o", api_key="sk-fake")
+    with pytest.raises(BindError):
+        AutoGenAdapter().bind(cache.ChatCompletionCache(client), Tape(), mode="replay")
 
 
 # ── LangChain ───────────────────────────────────────────────────────────────
@@ -382,3 +477,21 @@ def test_langchain_anthropic_records_then_replays():
         finally:
             adapter.teardown()
     assert len(tape.exchanges) == 1
+
+
+@pytest.mark.parametrize("wrap", ["bind_tools", "with_config", "with_fallbacks", "with_retry"])
+@pytest.mark.parametrize("package", ["openai", "anthropic"])
+def test_langchain_replay_refuses_a_wrapped_model(package, wrap):
+    module = pytest.importorskip(f"langchain_{package}")
+    if package == "openai":
+        model = module.ChatOpenAI(model="gpt-4o", api_key="sk-fake")
+    else:
+        model = module.ChatAnthropic(model="claude-sonnet-4-6", api_key="sk-fake")
+    arguments = {
+        "bind_tools": ([{"name": "f", "description": "d", "parameters": {}}],),
+        "with_config": ({"tags": ["t"]},),
+        "with_fallbacks": ([model],),
+        "with_retry": (),
+    }[wrap]
+    with pytest.raises(BindError):
+        LangChainAdapter().bind(getattr(model, wrap)(*arguments), Tape(), mode="replay")
