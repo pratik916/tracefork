@@ -30,7 +30,7 @@ class TraceforkError(Exception):
     ``DivergenceError``, ``ReadFileTooLargeError``, ``ProvenanceMismatchError``,
     ``QueryError``, ``TapeConflictError``, ``ForkPointDriftError``,
     ``AgentNotAllowlistedError``, ``OtlpExportError``, ``EvalDatasetError``,
-    ``MissingCredentialError``, ``IngestError``).
+    ``MissingCredentialError``, ``IngestError``, ``PluginLoadError``).
     Catch this to handle any tracefork-raised error generically; catch a specific
     subclass to handle just that one.
     """

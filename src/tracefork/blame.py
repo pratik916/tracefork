@@ -419,7 +419,9 @@ class StringMatchOracle:
 # so there is no sensible zero-arg default instance to register. A caller
 # does `get_oracle("string_match")(success_re=..., failure_re=...)`.
 
-ORACLE_REGISTRY: Registry[type[Oracle]] = Registry(ORACLE_GROUP, kind="oracle")
+ORACLE_REGISTRY: Registry[type[Oracle]] = Registry(
+    ORACLE_GROUP, kind="oracle", stores_classes=True
+)
 ORACLE_REGISTRY.register("string_match", StringMatchOracle)
 
 

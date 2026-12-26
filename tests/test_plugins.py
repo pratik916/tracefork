@@ -16,7 +16,14 @@ from importlib import metadata
 
 import pytest
 
-from tracefork.blame import StringMatchOracle, get_oracle, register_oracle, registered_oracles
+from tracefork.blame import (
+    ORACLE_REGISTRY,
+    StringMatchOracle,
+    get_oracle,
+    load_oracle_entry_points,
+    register_oracle,
+    registered_oracles,
+)
 from tracefork.matcher import (
     IDENTITY_MATCHER,
     IdentityMatcher,
@@ -24,7 +31,7 @@ from tracefork.matcher import (
     register_matcher,
     registered_matchers,
 )
-from tracefork.plugins import ALLOW_PLUGINS_ENV, Registry
+from tracefork.plugins import ALLOW_PLUGINS_ENV, PluginLoadError, Registry
 from tracefork.providers import get_adapter, registered_providers
 from tracefork.providers.anthropic import AnthropicAdapter
 from tracefork.tape import BinaryTapeSerializer, Tape, get_serializer, registered_serializers
@@ -197,8 +204,6 @@ def test_oracle_registry_has_string_match_builtin_and_round_trips_custom():
         register_oracle("dummy_test_oracle", DummyOracle)
         assert get_oracle("dummy_test_oracle") is DummyOracle
     finally:
-        from tracefork.blame import ORACLE_REGISTRY
-
         ORACLE_REGISTRY.pop("dummy_test_oracle", None)
 
 
@@ -221,3 +226,52 @@ def test_get_or_raise_unknown_provider_still_helpful():
     with pytest.raises(KeyError) as exc:
         get_adapter("nonexistent-provider")
     assert "nonexistent-provider" in str(exc.value)
+
+
+# ── registries that store classes (oracles) ─────────────────────────────────
+
+
+class _NeedsArgsOracle:
+    def __init__(self, *, success_re: str, failure_re: str) -> None:
+        self.success_re = success_re
+
+    def grade(self, output: str) -> bool | None:
+        return None
+
+
+class _NoArgsOracle:
+    def grade(self, output: str) -> bool | None:
+        return None
+
+
+def _oracle_factory(*, success_re: str, failure_re: str) -> _NeedsArgsOracle:
+    return _NeedsArgsOracle(success_re=success_re, failure_re=failure_re)
+
+
+def _load_oracle(monkeypatch, attribute: str):
+    ep = metadata.EntryPoint("plug_oracle", f"{__name__}:{attribute}", "tracefork.oracles")
+    _patch_entry_points(monkeypatch, "tracefork.oracles", [ep])
+    monkeypatch.setitem(ORACLE_REGISTRY, "plug_oracle", StringMatchOracle)  # restored after
+    assert load_oracle_entry_points(allow={"plug_oracle"}) == ["plug_oracle"]
+    return get_oracle("plug_oracle")
+
+
+@pytest.mark.parametrize("attribute", ["_NeedsArgsOracle", "_NoArgsOracle", "_oracle_factory"])
+def test_oracle_entry_point_is_stored_uncalled(monkeypatch, attribute):
+    assert _load_oracle(monkeypatch, attribute) is globals()[attribute]
+
+
+def test_loaded_oracle_class_takes_its_constructor_arguments(monkeypatch):
+    oracle = _load_oracle(monkeypatch, "_NeedsArgsOracle")(success_re="OK", failure_re="NO")
+    assert oracle.success_re == "OK"
+
+
+def test_broken_entry_point_raises_plugin_load_error(monkeypatch):
+    reg: Registry[object] = Registry("tracefork.test.plugins", kind="widget")
+    ep = metadata.EntryPoint("broken", "no_such_module_xyz:Thing", reg.group)
+    _patch_entry_points(monkeypatch, reg.group, [ep])
+    with pytest.raises(PluginLoadError) as exc:
+        reg.load_entry_points(allow={"broken"})
+    message = str(exc.value)
+    assert "broken" in message and reg.group in message and "no_such_module_xyz:Thing" in message
+    assert isinstance(exc.value.__cause__, ModuleNotFoundError)

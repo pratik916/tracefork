@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sqlite3
 import struct
 from dataclasses import asdict
@@ -443,6 +444,48 @@ def _version_callback(value: bool) -> None:
     raise typer.Exit(0)
 
 
+def _load_allowed_plugins_or_exit() -> None:
+    """Load the plugins `TRACEFORK_ALLOW_PLUGINS` names, in every group.
+
+    Unset (the default) does nothing at all. A name that fails to load, or that
+    no group advertises, ends the command with one line on stderr.
+    """
+    from tracefork.plugins import ALLOW_PLUGINS_ENV
+
+    requested = {n.strip() for n in os.environ.get(ALLOW_PLUGINS_ENV, "").split(",")} - {""}
+    if not requested:
+        return
+
+    from tracefork.adapters import load_adapter_entry_points
+    from tracefork.blame import load_oracle_entry_points
+    from tracefork.matcher import load_matcher_entry_points
+    from tracefork.plugins import PluginLoadError
+    from tracefork.providers import load_provider_entry_points
+    from tracefork.tape import load_serializer_entry_points
+
+    loaded: set[str] = set()
+    try:
+        for load in (
+            load_provider_entry_points,
+            load_oracle_entry_points,
+            load_serializer_entry_points,
+            load_matcher_entry_points,
+            load_adapter_entry_points,
+        ):
+            loaded.update(load())
+    except PluginLoadError as exc:
+        _err(" ".join(str(exc).split()))
+        raise typer.Exit(1) from exc
+    # A name may belong to any one group, so this waits for all five.
+    missing = sorted(requested - loaded - {"*"})
+    if missing:
+        _err(
+            f"{ALLOW_PLUGINS_ENV} names plugin(s) no installed package advertises: "
+            f"{', '.join(missing)}"
+        )
+        raise typer.Exit(1)
+
+
 @app.callback()
 def _root(
     version: bool = typer.Option(  # noqa: B008
@@ -454,6 +497,7 @@ def _root(
     ),
 ) -> None:
     """Time-travel debugger for AI agents."""
+    _load_allowed_plugins_or_exit()
 
 
 @app.command()
