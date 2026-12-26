@@ -1034,7 +1034,8 @@ class TapeStore:
 
     def install_raw_tape_row(self, row: tuple[str, str, bytes, str]) -> None:
         """Write a raw ``tapes`` row (as returned by :meth:`raw_tape_row`)
-        verbatim — ``INSERT OR REPLACE``, no digest check, no CAS guard.
+        verbatim — a plain ``INSERT``, no digest check; an existing ``run_id``
+        raises ``sqlite3.IntegrityError``.
 
         For ``bundle.py``'s ``export_bundle`` writing into a FRESH bundle
         file only, where no prior content can exist to collide with; this is
@@ -1046,8 +1047,7 @@ class TapeStore:
             self._con.execute("BEGIN IMMEDIATE")
             try:
                 self._con.execute(
-                    "INSERT OR REPLACE INTO tapes(run_id, agent_name, tape_bytes, created_at) "
-                    "VALUES(?,?,?,?)",
+                    f"INSERT INTO tapes({_TAPE_COLUMNS}) VALUES(?,?,?,?)",
                     row,
                 )
                 self._con.execute("COMMIT")
@@ -1057,14 +1057,13 @@ class TapeStore:
 
     def install_raw_branch_row(self, row: _BranchRow) -> None:
         """Write a raw ``branches`` row (as returned by :meth:`raw_branch_rows`)
-        verbatim — ``INSERT OR REPLACE``, no digest check, no CAS guard. Same
-        fresh-bundle-file-only caveat as :meth:`install_raw_tape_row`."""
+        verbatim — a plain ``INSERT``, no digest check. Same fresh-bundle-file-
+        only caveat as :meth:`install_raw_tape_row`."""
         with self._write_lock:
             self._con.execute("BEGIN IMMEDIATE")
             try:
                 self._con.execute(
-                    f"INSERT OR REPLACE INTO branches({_BRANCH_COLUMNS}) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    f"INSERT INTO branches({_BRANCH_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     row,
                 )
                 self._con.execute("COMMIT")

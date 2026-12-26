@@ -2184,15 +2184,21 @@ def bundle_export(
     `export --otel`/`--openinference`, which are lossy observability data,
     not a replayable tape). See `tracefork bundle-import` for the reverse
     direction.
+
+    Never overwrites: --output must be missing, empty, or already hold exactly
+    this bundle; otherwise exit 1.
     """
     from tracefork.bundle import export_bundle
-    from tracefork.store import TapeStore
+    from tracefork.store import TapeConflictError, TapeStore
 
     db = TapeStore(str(store))
     try:
         result = export_bundle(db, run_id, str(output))
-    except KeyError as exc:
+    except (KeyError, TapeConflictError) as exc:
         typer.echo(str(exc))
+        raise typer.Exit(1) from exc
+    except (OSError, sqlite3.Error) as exc:
+        typer.echo(f"cannot write bundle to {output}: {exc}")
         raise typer.Exit(1) from exc
     finally:
         db.close()
