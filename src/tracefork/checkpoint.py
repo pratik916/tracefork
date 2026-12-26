@@ -16,6 +16,9 @@ that never completed. ``recover_checkpoint`` returns that prefix alongside a
 ``was_finalized`` flag; a recovered-but-not-finalized tape is explicitly marked
 incomplete rather than silently treated as a clean, complete recording.
 
+The tape's ``content_redacted`` marker is stored up front, so a recovered tape
+is still shown as forensic-only.
+
 **Scope**: only ``exchanges`` are checkpointed — not nondeterminism draws
 (``Tape.draws``) or tool exchanges. This is a narrower-than-ideal but honest
 boundary: a crash-recovered tape has an accurate exchange prefix but no draw log,
@@ -153,7 +156,14 @@ class CheckpointWriter:
     recording session completes normally.
     """
 
-    def __init__(self, path: str, *, agent_name: str = "", boundary: str = BOUNDARY_V1) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        agent_name: str = "",
+        boundary: str = BOUNDARY_V1,
+        content_redacted: bool = False,
+    ) -> None:
         self.path = path
         con = open_sqlite(path)
         try:
@@ -169,6 +179,13 @@ class CheckpointWriter:
             )
             con.execute(
                 "INSERT OR IGNORE INTO checkpoint_meta (key, value) VALUES ('was_finalized', '0')"
+            )
+            # Sticky: a reused path may still hold earlier redacted rows.
+            verb = "REPLACE" if content_redacted else "IGNORE"
+            con.execute(
+                f"INSERT OR {verb} INTO checkpoint_meta (key, value) "
+                "VALUES ('content_redacted', ?)",
+                (str(int(content_redacted)),),
             )
             con.execute("COMMIT")
         finally:
@@ -275,6 +292,7 @@ def recover_checkpoint(path: str) -> tuple[Tape, bool]:
         tape = Tape(
             agent_name=meta.get("agent_name", ""),
             boundary=meta.get("boundary", BOUNDARY_V1),
+            content_redacted=meta.get("content_redacted") == "1",
         )
         rows = con.execute("SELECT req, resp FROM checkpoint_exchanges ORDER BY seq").fetchall()
         for req, resp in rows:

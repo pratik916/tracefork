@@ -187,6 +187,7 @@ class Recorder:
                 self._checkpoint_path,
                 agent_name=self._agent_name,
                 boundary=self._tape.boundary,
+                content_redacted=self._tape.content_redacted,
             )
             on_exchange = self._checkpoint.append_exchange
         transport = TraceforkTransport(
@@ -332,6 +333,7 @@ class AsyncRecorder:
                 self._checkpoint_path,
                 agent_name=self._agent_name,
                 boundary=self._tape.boundary,
+                content_redacted=self._tape.content_redacted,
             )
             on_exchange = self._checkpoint.append_exchange
         transport = AsyncTraceforkTransport(
