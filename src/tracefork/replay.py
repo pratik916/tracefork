@@ -32,15 +32,20 @@ import httpx2
 from .certificate import ReplayCertificate
 from .divergence import DivergenceDiagnostic, diagnose, diagnostic_to_dict
 from .errors import TraceforkError
-from .matcher import IDENTITY_MATCHER, RequestMatcher
+from .matcher import IDENTITY_MATCHER, RequestMatcher, get_matcher, registered_matchers
 from .nondet import DivergenceError, find_divergence
 from .observability import instrument
+from .redact import safe_defaults
 from .tape import Tape
 from .transport import TraceforkTransport
 
 __all__ = [
     "DriftCause",
     "ProvenanceMismatchError",
+    "AssumedRedactorError",
+    "ASSUMED_REDACTOR_NOTE",
+    "matcher_for_tape",
+    "verify_for_artifact",
     "DivergenceReport",
     "VerificationResult",
     "ReplayVerifier",
@@ -65,6 +70,55 @@ class ProvenanceMismatchError(RuntimeError, TraceforkError):
     `provenance` is non-empty *and* recorded a `matcher_name`; a tape with no
     provenance (every pre-v5 tape, or a caller that never populated it) skips
     the check entirely instead of raising."""
+
+
+#: `Redactor.matcher()`'s default name, as recorded in `Tape.provenance`.
+_REDACTED_MATCHER_NAME = "redacted"
+
+ASSUMED_REDACTOR_NOTE = (
+    "this tape was recorded with a redactor. Its rules are never stored on a tape, so "
+    "safe_defaults() was tried. If another redactor was used, pass --matcher module:fn "
+    "(a function returning it) with the same environment."
+)
+
+
+class AssumedRedactorError(RuntimeError, TraceforkError):
+    """Replay diverged under an assumed redactor, so nothing derived from it may
+    be written out: a divergence diff would show live text that the recording's
+    own redactor may have hidden."""
+
+
+def matcher_for_tape(
+    tape: Tape, supplied: RequestMatcher | None = None
+) -> tuple[RequestMatcher | None, bool]:
+    """The matcher to replay or fork `tape` with, and whether it was assumed.
+
+    A tape names its matcher (`provenance["matcher_name"]`) but never holds a
+    redactor's rules. For a redacted tape with no `supplied` matcher this assumes
+    `safe_defaults()`. Hashes must still match exactly, so a different redactor
+    that altered a request shows up as a divergence, not a false pass.
+
+    Raises `ProvenanceMismatchError` if `supplied` has another name, or if the
+    recorded name is one only the caller can supply.
+    """
+    recorded = tape.provenance.get("matcher_name")
+    if recorded is None:
+        return supplied, False
+    if supplied is not None:
+        if supplied.name != recorded:
+            raise ProvenanceMismatchError(
+                f"tape was recorded with matcher {recorded!r} but the supplied matcher "
+                f"is {supplied.name!r}"
+            )
+        return supplied, False
+    if recorded in registered_matchers():
+        return get_matcher(recorded), False
+    if recorded == _REDACTED_MATCHER_NAME:
+        return safe_defaults().matcher(), True
+    raise ProvenanceMismatchError(
+        f"tape was recorded with matcher {recorded!r}, which is not registered; "
+        "supply it (--matcher module:fn on the command line)"
+    )
 
 
 @dataclass
@@ -223,6 +277,21 @@ class ReplayVerifier:
         return diagnose(self._tape, step_index, live_request, matcher=self._matcher)
 
 
+def verify_for_artifact(
+    tape: Tape,
+    agent_fn: Callable[[anthropic.Anthropic], Any],
+    supplied: RequestMatcher | None = None,
+) -> VerificationResult:
+    """`ReplayVerifier` for results that get written to a file (report, receipt,
+    session board): raises `AssumedRedactorError` instead of returning a
+    divergence found under an assumed redactor."""
+    matcher, assumed = matcher_for_tape(tape, supplied)
+    result = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
+    if assumed and not result.bit_exact:
+        raise AssumedRedactorError(f"replay diverged: {ASSUMED_REDACTOR_NOTE}")
+    return result
+
+
 class DriftDoctor:
     """Classifies why a replay diverged from the tape."""
 
@@ -312,10 +381,17 @@ def run_fixture_corpus_check(fixtures_dir: Path) -> CorpusCheckResult:
         module_path, fn_name = agent_path.rsplit(":", 1)
         agent_fn = getattr(importlib.import_module(module_path), fn_name)
 
-        verification = ReplayVerifier(tape, agent_fn).verify()
         actual_digest = tape.digest()
+        mismatch = ""
+        try:
+            matcher, _assumed = matcher_for_tape(tape)
+            verification = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
+        except ProvenanceMismatchError as exc:
+            mismatch = str(exc)
 
-        if not verification.bit_exact:
+        if mismatch:
+            reason = mismatch
+        elif not verification.bit_exact:
             hint = verification.divergence.cause_hint if verification.divergence else "unknown"
             reason = f"replay not bit-exact: {hint}"
         elif actual_digest != expected_digest:

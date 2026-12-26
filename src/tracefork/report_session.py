@@ -23,10 +23,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .replay import ReplayVerifier, verification_result_to_dict
+from .replay import verification_result_to_dict, verify_for_artifact
 from .report import _safe_json, _tape_to_data
+from .session_replay import session_matcher_for
 
 if TYPE_CHECKING:
+    from .matcher import RequestMatcher
     from .store import TapeStore
 
 _INJECT_MARKER = "</head>"
@@ -50,7 +52,11 @@ def _session_template_path() -> Path:
 
 
 def _session_to_data(
-    store: TapeStore, session_id: str, *, agent_map: dict[str, Any] | None = None
+    store: TapeStore,
+    session_id: str,
+    *,
+    agent_map: dict[str, Any] | None = None,
+    matcher: RequestMatcher | None = None,
 ) -> dict[str, Any]:
     """Assemble the fork-board JSON: session metadata + one lane per
     ``store.session_tapes(session_id)``'s BFS-ordered run_id.
@@ -71,7 +77,7 @@ def _session_to_data(
         replay_data: dict[str, Any] = {}
         agent_fn = agent_map.get(run_id)
         if agent_fn is not None:
-            result = ReplayVerifier(tape, agent_fn).verify()
+            result = verify_for_artifact(tape, agent_fn, session_matcher_for(tape, matcher))
             replay_data = verification_result_to_dict(result)
         lanes.append(
             {
@@ -97,6 +103,7 @@ def generate_session_report(
     output_path: Path,
     *,
     agent_map: dict[str, Any] | None = None,
+    matcher: RequestMatcher | None = None,
 ) -> None:
     """Write a self-contained fork-board HTML report to ``output_path``.
 
@@ -106,7 +113,7 @@ def generate_session_report(
     ``</script>``-breakout escaping via ``report._safe_json``).
     """
     html = _session_template_path().read_text(encoding="utf-8")
-    data = _session_to_data(store, session_id, agent_map=agent_map)
+    data = _session_to_data(store, session_id, agent_map=agent_map, matcher=matcher)
     inject = f"\n<script>\nwindow.__TRACEFORK_SESSION_DATA__ = {_safe_json(data)};\n</script>\n"
     html = html.replace(_INJECT_MARKER, inject + _INJECT_MARKER, 1)
     output_path = Path(output_path)

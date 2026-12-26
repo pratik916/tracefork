@@ -32,6 +32,7 @@ import pytest
 from tests.fakes import ScriptedFakeLLM, make_text_response
 from tracefork.bedrock_transport import BedrockTransport
 from tracefork.checkpoint import CheckpointWriter, recover_checkpoint
+from tracefork.fork import BranchSpec, ForkEngine
 from tracefork.matcher import (
     CanonicalizingMatcher,
     IdentityMatcher,
@@ -653,3 +654,31 @@ def test_digest_is_identical_with_and_without_a_url_query():
     b.append_exchange(b"q", b"r", request_url="https://h.test/v1")
     assert a.digest() == b.digest()
     assert a.request_urls == b.request_urls == ["https://h.test/v1"]
+
+
+def test_fork_tail_is_stored_redacted_and_keeps_the_content_redacted_flag(monkeypatch):
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    redactor = with_content_redaction()
+    matcher = redactor.matcher()
+
+    def agent(client: anthropic.Anthropic) -> None:
+        for _ in range(2):
+            client.messages.create(
+                model="claude-haiku-4-5",
+                max_tokens=5,
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+    with Recorder(
+        _sync_client(ScriptedFakeLLM([make_text_response("a")] * 2)), redactor=redactor
+    ) as rec:
+        agent(rec.client)
+    branch = ForkEngine.fork(
+        rec.tape,
+        BranchSpec(divergence_step=0, mutated_response=make_text_response("b")),
+        agent,
+        post_fork_transport=ScriptedFakeLLM([make_text_response("raw tail text")]),
+        matcher=matcher,
+    )
+    assert branch.delta_tape.content_redacted is True
+    assert b"raw tail text" not in branch.delta_tape.exchanges[-1][1]

@@ -86,3 +86,10 @@ tests.test_pyproject_packaging::test_wheel_still_ships_tracefork_package
 tests.test_pyproject_packaging::test_sdist_excludes_untracked_and_local_dev_scaffolding
 tests.test_pyproject_packaging::test_sdist_still_contains_source_and_readme
 tests.test_pyproject_packaging::test_sdist_file_list_is_identical_across_two_consecutive_builds
+
+# Secrets in request URLs never reach a tape, a redacted tape replayed through
+# the CLI still fails on drift, and crash recovery keeps the forensic marker.
+tests.test_redact::test_url_secret_never_persisted
+tests.test_cli_redacted::test_negative_control_drifted_agent_fails
+tests.test_cli_redacted::test_custom_redactor_without_matcher_is_a_clean_error
+tests.test_checkpoint::test_recovered_checkpoint_keeps_content_redacted

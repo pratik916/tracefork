@@ -90,6 +90,7 @@ from .constants import (
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .observability import instrument
+from .redact import RedactingMatcher
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -263,7 +264,7 @@ class ForkTransport(httpx2.BaseTransport):
         inner_resp = self.inner.handle_request(request)
         resp_body = inner_resp.read()
         stored_req = self.matcher.stored_request(request)
-        self.delta.append_exchange(stored_req, resp_body)
+        self.delta.append_exchange(stored_req, _stored_response(self.matcher, resp_body))
         self.tail_recorded += 1
         return httpx2.Response(
             inner_resp.status_code,
@@ -271,6 +272,14 @@ class ForkTransport(httpx2.BaseTransport):
             content=resp_body,
             request=request,
         )
+
+
+def _stored_response(matcher: RequestMatcher, body: bytes) -> bytes:
+    """A tail response as the delta tape may keep it. A redacting matcher's
+    response filters apply here too; the agent still gets the raw body."""
+    if isinstance(matcher, RedactingMatcher):
+        return matcher.redactor.apply_response(body)
+    return body
 
 
 def _json_response(body: bytes, request: httpx2.Request) -> httpx2.Response:
@@ -413,7 +422,7 @@ class CoalitionForkTransport(httpx2.BaseTransport):
         inner_resp = self.inner.handle_request(request)
         resp_body = inner_resp.read()
         stored_req = self.matcher.stored_request(request)
-        self.delta.append_exchange(stored_req, resp_body)
+        self.delta.append_exchange(stored_req, _stored_response(self.matcher, resp_body))
         self.tail_recorded += 1
         return httpx2.Response(
             inner_resp.status_code,
@@ -529,7 +538,7 @@ class RebaseTransport(httpx2.BaseTransport):
 
         inner_resp = self.inner.handle_request(request)
         resp_body = inner_resp.read()
-        self.delta.append_exchange(stored_req, resp_body)
+        self.delta.append_exchange(stored_req, _stored_response(self.matcher, resp_body))
         self.tail_recorded += 1
         return httpx2.Response(
             inner_resp.status_code,
@@ -594,6 +603,7 @@ class ForkEngine:
         delta_tape = Tape(
             boundary=parent_tape.boundary,
             agent_name=parent_tape.agent_name,
+            content_redacted=parent_tape.content_redacted,
         )
         inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
         fork_transport = ForkTransport(
@@ -678,6 +688,7 @@ class ForkEngine:
         delta_tape = Tape(
             boundary=parent_tape.boundary,
             agent_name=parent_tape.agent_name,
+            content_redacted=parent_tape.content_redacted,
         )
         inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
         fork_transport = CoalitionForkTransport(
@@ -769,6 +780,7 @@ class ForkEngine:
         delta_tape = Tape(
             boundary=new_parent_tape.boundary,
             agent_name=new_parent_tape.agent_name,
+            content_redacted=new_parent_tape.content_redacted,
         )
         inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
         rebase_transport = RebaseTransport(

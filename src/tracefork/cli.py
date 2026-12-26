@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from tracefork.diff import StepDiff
     from tracefork.effects import Effect
     from tracefork.locate import TapeHit
+    from tracefork.matcher import RequestMatcher
     from tracefork.replay import VerificationResult
     from tracefork.store import TapeStore
     from tracefork.tape import Tape
@@ -133,6 +134,120 @@ def _resolve_agent(spec: str, option: str = "--agent") -> Callable[..., Any]:
     except AttributeError as exc:
         _err(f"invalid {option} {spec!r}: {module_path!r} has no attribute {fn_name!r}")
         raise typer.Exit(1) from exc
+
+
+_MATCHER_OPTION: str | None = typer.Option(
+    None,
+    "--matcher",
+    help="Matcher the tape was recorded with: a registered name, or 'pkg.mod:attr' naming "
+    "a Redactor, a RequestMatcher, or a zero-argument function returning either. Needed "
+    "for a redactor other than safe_defaults()",
+)
+
+
+def _load_matcher(spec: str | None) -> RequestMatcher | None:
+    """Resolve a `--matcher` value, or print one stderr line and exit 1."""
+    if spec is None:
+        return None
+    from tracefork.matcher import RequestMatcher, get_matcher, registered_matchers
+    from tracefork.redact import Redactor
+
+    if ":" not in spec:
+        if spec not in registered_matchers():
+            _err(
+                f"invalid --matcher {spec!r}: not one of {registered_matchers()} "
+                "and not of the form 'pkg.module:attr'"
+            )
+            raise typer.Exit(1)
+        return get_matcher(spec)
+    obj: Any = _resolve_agent(spec, "--matcher")
+    # A matcher *class* also satisfies the runtime protocol, so test for it first.
+    is_factory = isinstance(obj, type) or not isinstance(obj, (Redactor, RequestMatcher))
+    if is_factory and callable(obj):
+        try:
+            obj = obj()
+        except Exception as exc:
+            _err(f"invalid --matcher {spec!r}: calling it failed ({type(exc).__name__}: {exc})")
+            raise typer.Exit(1) from exc
+    if isinstance(obj, Redactor):
+        return obj.matcher()
+    if isinstance(obj, type) or not isinstance(obj, RequestMatcher):
+        _err(f"invalid --matcher {spec!r}: not a Redactor or RequestMatcher")
+        raise typer.Exit(1)
+    return obj
+
+
+def _matcher_or_exit(tape: Tape, spec: str | None) -> tuple[RequestMatcher | None, bool]:
+    """`replay.matcher_for_tape` for the CLI: (matcher, assumed)."""
+    from tracefork.replay import ProvenanceMismatchError, matcher_for_tape
+
+    supplied = _load_matcher(spec)
+    try:
+        return matcher_for_tape(tape, supplied)
+    except ProvenanceMismatchError as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
+
+
+def _verify_for_artifact_or_exit(
+    tape: Tape, agent_fn: Callable[..., Any], spec: str | None
+) -> VerificationResult:
+    """`replay.verify_for_artifact` for the CLI: exits 1 before anything is written."""
+    from tracefork.replay import AssumedRedactorError, ProvenanceMismatchError, verify_for_artifact
+
+    supplied = _load_matcher(spec)
+    try:
+        return verify_for_artifact(tape, agent_fn, supplied)
+    except (AssumedRedactorError, ProvenanceMismatchError) as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
+
+
+def _refuse_content_redacted(tape: Tape) -> None:
+    """Forking would send placeholder prompts to a paid API."""
+    if tape.content_redacted:
+        _err(
+            "tape is content-redacted, so its prompts and responses are placeholders that "
+            "cannot be replayed or graded; record without content redaction"
+        )
+        raise typer.Exit(1)
+
+
+def _check_assumed_redactor(
+    tape: Tape,
+    agent_fn: Callable[..., Any],
+    matcher: RequestMatcher | None,
+    *,
+    needed_step: int,
+) -> None:
+    """A $0 replay, before any spend, that an assumed redactor reproduces every
+    request up to `needed_step`. Without it each trial would diverge and be
+    graded UNDEFINED after paying for nothing."""
+    from tracefork.replay import ASSUMED_REDACTOR_NOTE, ReplayVerifier
+
+    if ReplayVerifier(tape, agent_fn, matcher=matcher).verify().matched <= needed_step:
+        _err(f"replay diverged: {ASSUMED_REDACTOR_NOTE}")
+        raise typer.Exit(1)
+
+
+def _exit_on_divergence(exc: BaseException, assumed: bool) -> None:
+    """One clean line for a fork that diverged from its parent tape."""
+    from tracefork.nondet import find_divergence
+    from tracefork.replay import ASSUMED_REDACTOR_NOTE
+
+    divergence = find_divergence(exc)
+    if divergence is None:
+        return
+    _err(str(divergence))
+    if assumed:
+        _err(ASSUMED_REDACTOR_NOTE)
+    raise typer.Exit(1) from exc
+
+
+_ASSUMED_FORK_NOTE = (
+    "note: the tape was recorded with a redactor; new exchanges were scrubbed with "
+    "safe_defaults() only (pass --matcher to use another redactor)"
+)
 
 
 # Every way a truncated/bit-corrupted tape (disk corruption, a crash
@@ -263,6 +378,7 @@ def replay(
         "asserts every fixture tape replays bit-exact and its digest() matches "
         "the corpus's manifest.json",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Replay a tape and print the verification receipt, or gate a fixture corpus with --check."""
 
@@ -287,10 +403,28 @@ def replay(
         if warning is not None:
             typer.echo(warning)
 
-    result = ReplayVerifier(tape, agent_fn).verify()
+    matcher, assumed = _matcher_or_exit(tape, matcher_spec)
+    result = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
     result.certificate = certificate_from_verification(result, tape)
-    _print_receipt(tape_path, result, tape)
-    raise typer.Exit(0 if result.bit_exact else 1)
+    _finish_replay(tape_path, result, tape, matcher, assumed)
+
+
+def _finish_replay(
+    tape_path: Path,
+    result: VerificationResult,
+    tape: Tape,
+    matcher: RequestMatcher | None,
+    assumed: bool,
+) -> None:
+    """Print the `replay`/`verify` receipt and exit: 0 only for a real pass."""
+    from tracefork.replay import ASSUMED_REDACTOR_NOTE
+
+    redactor = getattr(matcher, "redactor", None)
+    forensic = result.bit_exact and redactor is not None and redactor.content_redacted
+    _print_receipt(tape_path, result, tape, forensic=forensic)
+    if assumed and not result.bit_exact:
+        _err(ASSUMED_REDACTOR_NOTE)
+    raise typer.Exit(0 if result.bit_exact and not forensic else 1)
 
 
 def _run_replay_check(fixtures_dir: Path) -> None:
@@ -336,6 +470,7 @@ def verify(
         "branch decodes, every branch's parent resolves) instead of replay-"
         "verifying a single tape. Mutually exclusive with --corpus.",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Verify bit-exact replay (single tape or --corpus), or run a read-only
     structural fsck over a store with --store <db path>. Exit 1 on drift, on
@@ -363,10 +498,10 @@ def verify(
 
     tape = _load_tape_or_exit(tape_path)
     agent_fn = _resolve_agent(agent)
-    result = ReplayVerifier(tape, agent_fn).verify()
+    matcher, assumed = _matcher_or_exit(tape, matcher_spec)
+    result = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
     result.certificate = certificate_from_verification(result, tape)
-    _print_receipt(tape_path, result, tape)
-    raise typer.Exit(0 if result.bit_exact else 1)
+    _finish_replay(tape_path, result, tape, matcher, assumed)
 
 
 def _run_store_fsck(store_path: Path) -> None:
@@ -424,6 +559,7 @@ def fork(
         "--allowed-host",
         help="Hostname a ConfinementSpec permits socket.connect to (repeatable)",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Fork a run at a step with a mutated response, record the new branch."""
 
@@ -431,7 +567,6 @@ def fork(
     from tracefork.boundary_guard import ConfinementSpec
     from tracefork.confinement_diagnostics import diagnose_confinement
     from tracefork.fork import BranchSpec, ForkEngine
-    from tracefork.matcher import get_matcher
     from tracefork.store import TapeStore
 
     db = TapeStore(str(store))
@@ -444,8 +579,8 @@ def fork(
             if warning is not None:
                 typer.echo(warning)
 
-        recorded_matcher_name = parent_tape.provenance.get("matcher_name")
-        matcher = get_matcher(recorded_matcher_name) if recorded_matcher_name else None
+        _refuse_content_redacted(parent_tape)
+        matcher, assumed = _matcher_or_exit(parent_tape, matcher_spec)
 
         mutated_response = response_file.read_bytes()
 
@@ -470,6 +605,7 @@ def fork(
         except Exception as exc:
             violation = _confinement_violation_from(exc)
             if violation is None:
+                _exit_on_divergence(exc, assumed)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -499,6 +635,8 @@ def fork(
         typer.echo(f"  divergence_step {step}")
         typer.echo(f"  delta_exchanges {len(branch.delta_tape.exchanges)}")
         typer.echo(f"  description     {desc or '(none)'}\n")
+        if assumed:
+            _err(_ASSUMED_FORK_NOTE)
     finally:
         db.close()
 
@@ -531,6 +669,7 @@ def coalition_fork(
         "--allowed-host",
         help="Hostname a ConfinementSpec permits socket.connect to (repeatable)",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Fork a run at a SET of steps forced jointly, record the new branch.
 
@@ -577,8 +716,6 @@ def coalition_fork(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    from tracefork.matcher import get_matcher
-
     db = TapeStore(str(store))
     try:
         parent_tape = _load_run_or_exit(db, run_id, str(store))
@@ -589,8 +726,8 @@ def coalition_fork(
             if warning is not None:
                 typer.echo(warning)
 
-        recorded_matcher_name = parent_tape.provenance.get("matcher_name")
-        matcher = get_matcher(recorded_matcher_name) if recorded_matcher_name else None
+        _refuse_content_redacted(parent_tape)
+        matcher, assumed = _matcher_or_exit(parent_tape, matcher_spec)
 
         agent_fn = _resolve_agent(agent)
 
@@ -609,6 +746,7 @@ def coalition_fork(
         except Exception as exc:
             violation = _confinement_violation_from(exc)
             if violation is None:
+                _exit_on_divergence(exc, assumed)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -645,6 +783,8 @@ def coalition_fork(
         typer.echo(f"  intervened_steps {list(branch.intervened_steps)}")
         typer.echo(f"  delta_exchanges  {len(branch.delta_tape.exchanges)}")
         typer.echo(f"  description      {desc or '(none)'}\n")
+        if assumed:
+            _err(_ASSUMED_FORK_NOTE)
     finally:
         db.close()
 
@@ -958,6 +1098,7 @@ def report(
         "many forks otherwise balloons the payload); default 262144 (256 "
         "KiB) -- see report.py's DEFAULT_BRANCH_DETAILS_CAP_BYTES",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Generate a self-contained HTML report from a tape.
 
@@ -1027,10 +1168,10 @@ def report(
 
     replay_data = None
     if agent:
-        from tracefork.replay import ReplayVerifier, verification_result_to_dict
+        from tracefork.replay import verification_result_to_dict
 
         agent_fn = _resolve_agent(agent)
-        result = ReplayVerifier(tape, agent_fn).verify()
+        result = _verify_for_artifact_or_exit(tape, agent_fn, matcher_spec)
         replay_data = verification_result_to_dict(result)
 
     blame_dict = None
@@ -1100,6 +1241,7 @@ def receipt(
         "--shield-output",
         help="Optional output path for a Shields.io endpoint-badge JSON derived from the receipt",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Build a shareable, JSON-safe trust receipt for a tape.
 
@@ -1132,10 +1274,8 @@ def receipt(
 
     replay_result = None
     if agent:
-        from tracefork.replay import ReplayVerifier
-
         agent_fn = _resolve_agent(agent)
-        replay_result = ReplayVerifier(tape, agent_fn).verify()
+        replay_result = _verify_for_artifact_or_exit(tape, agent_fn, matcher_spec)
 
     validate_data = None
     if validation_report.exists():
@@ -1341,6 +1481,7 @@ def blame(
     store: Path = typer.Option(  # noqa: B008
         Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Run causal blame analysis on a recorded run.
 
@@ -1365,16 +1506,16 @@ def blame(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    from tracefork.matcher import get_matcher
-
     db = TapeStore(str(store))
     try:
         tape = _load_run_or_exit(db, run_id, str(store))
 
-        recorded_matcher_name = tape.provenance.get("matcher_name")
-        matcher = get_matcher(recorded_matcher_name) if recorded_matcher_name else None
+        _refuse_content_redacted(tape)
+        matcher, assumed = _matcher_or_exit(tape, matcher_spec)
 
         agent_fn = _resolve_agent(agent)
+        if assumed:
+            _check_assumed_redactor(tape, agent_fn, matcher, needed_step=len(tape.exchanges) - 1)
 
         if field:
             from tracefork.field_oracle import FieldDiffOracle
@@ -2248,6 +2389,7 @@ def tournament(
     store: Path = typer.Option(  # noqa: B008
         Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Rank pre-specified candidate continuations at one fixed step.
 
@@ -2293,7 +2435,11 @@ def tournament(
             raise typer.BadParameter(f"--candidate must be 'name:text', got {spec!r}")
         variants.append(Variant(name=name, response=make_text_response(text)))
 
+    _refuse_content_redacted(tape)
+    matcher, assumed = _matcher_or_exit(tape, matcher_spec)
     agent_fn = _resolve_agent(agent)
+    if assumed:
+        _check_assumed_redactor(tape, agent_fn, matcher, needed_step=step_index)
 
     oracle = StringMatchOracle(success_re=success_re, failure_re=failure_re)
     est = TournamentEngine.estimate(tape, step_index=step_index, n_variants=len(variants), k=k)
@@ -2318,6 +2464,7 @@ def tournament(
             confidence=confidence,
             fdr_q=fdr_q,
             progress=_trial_progress_printer("tournament"),
+            matcher=matcher,
         )
     except BudgetExceededError as exc:
         typer.echo(f"  {exc}")
@@ -2972,6 +3119,7 @@ def session_board(
         "bit-exactness receipt; an unmapped lane renders the neutral "
         "'no replay receipt' empty state instead of a fabricated one",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Generate a self-contained multi-agent session fork-board report:
     one parallel lane per SESSION_ID spawn-linked tape (BFS/session order,
@@ -2991,12 +3139,20 @@ def session_board(
         manifest = _json.loads(agent_map.read_text(encoding="utf-8"))
         resolved_agent_map = session_replay.resolve_agent_manifest(manifest)
 
+    from tracefork.replay import AssumedRedactorError, ProvenanceMismatchError
+
+    matcher = _load_matcher(matcher_spec)
     db = TapeStore(str(store))
     try:
         try:
-            generate_session_report(db, session_id, output, agent_map=resolved_agent_map)
+            generate_session_report(
+                db, session_id, output, agent_map=resolved_agent_map, matcher=matcher
+            )
         except KeyError as exc:
             typer.echo(f"  {exc}")
+            raise typer.Exit(1) from exc
+        except (AssumedRedactorError, ProvenanceMismatchError) as exc:
+            _err(str(exc))
             raise typer.Exit(1) from exc
     finally:
         db.close()
@@ -3084,6 +3240,7 @@ def session_divergence(
     store: Path = typer.Option(  # noqa: B008
         Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Replay every SESSION_ID spawn-linked tape that AGENTS_MANIFEST maps an
     agent_fn for (see `session_replay.session_divergence_rollup`), in BFS/
@@ -3102,18 +3259,26 @@ def session_divergence(
     import json
 
     from tracefork import session_replay
-    from tracefork.replay import DriftDoctor
+    from tracefork.replay import ASSUMED_REDACTOR_NOTE, DriftDoctor
     from tracefork.store import TapeStore
 
     manifest = json.loads(agents_manifest.read_text(encoding="utf-8"))
     agent_fns = session_replay.resolve_agent_manifest(manifest)
 
+    from tracefork.replay import ProvenanceMismatchError
+
+    matcher = _load_matcher(matcher_spec)
     db = TapeStore(str(store))
     try:
         try:
-            result = session_replay.session_divergence_rollup(db, session_id, agent_fns)
+            result = session_replay.session_divergence_rollup(
+                db, session_id, agent_fns, matcher=matcher
+            )
         except KeyError as exc:
             typer.echo(f"  {exc}")
+            raise typer.Exit(1) from exc
+        except ProvenanceMismatchError as exc:
+            _err(str(exc))
             raise typer.Exit(1) from exc
     finally:
         db.close()
@@ -3133,6 +3298,8 @@ def session_divergence(
         typer.echo(f"  step_index   {result.divergence.step_index}")
     if cause is not None:
         typer.echo(f"  drift cause  {cause.value}")
+    if result.assumed_redactor:
+        _err(ASSUMED_REDACTOR_NOTE)
     _err("")
     raise typer.Exit(1)
 
@@ -3198,6 +3365,7 @@ def session_replay_cmd(
     store: Path = typer.Option(  # noqa: B008
         Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Replay every tape reachable within SESSION_ID with the SAME --agent
     and report the earliest genuine divergence, if any (see
@@ -3209,11 +3377,12 @@ def session_replay_cmd(
     """
 
     from tracefork import session_replay
-    from tracefork.replay import DriftDoctor
+    from tracefork.replay import ASSUMED_REDACTOR_NOTE, DriftDoctor, ProvenanceMismatchError
     from tracefork.session_ops import build_uniform_agent_manifest
     from tracefork.store import TapeStore
 
     agent_fn = _resolve_agent(agent)
+    matcher = _load_matcher(matcher_spec)
 
     db = TapeStore(str(store))
     try:
@@ -3223,7 +3392,13 @@ def session_replay_cmd(
             typer.echo(f"  {exc}")
             raise typer.Exit(1) from exc
         manifest = build_uniform_agent_manifest(run_ids, agent_fn)
-        result = session_replay.session_divergence_rollup(db, session_id, manifest)
+        try:
+            result = session_replay.session_divergence_rollup(
+                db, session_id, manifest, matcher=matcher
+            )
+        except ProvenanceMismatchError as exc:
+            _err(str(exc))
+            raise typer.Exit(1) from exc
     finally:
         db.close()
 
@@ -3242,6 +3417,8 @@ def session_replay_cmd(
         typer.echo(f"  step_index   {result.divergence.step_index}")
     if cause is not None:
         typer.echo(f"  drift cause  {cause.value}")
+    if result.assumed_redactor:
+        _err(ASSUMED_REDACTOR_NOTE)
     _err("")
     raise typer.Exit(1)
 
@@ -3270,6 +3447,7 @@ def session_fork(
         "--allowed-host",
         help="Hostname a ConfinementSpec permits socket.connect to (repeatable)",
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Fork RUN_ID within SESSION_ID, guarding session membership first.
 
@@ -3299,6 +3477,7 @@ def session_fork(
         desc=desc,
         writable_root=writable_root,
         allowed_host=allowed_host,
+        matcher_spec=matcher_spec,
     )
 
 
@@ -3340,6 +3519,7 @@ def session_blame(
     store: Path = typer.Option(  # noqa: B008
         Path(_DEFAULT_CONFIG.db_path), "--store", help="Path to store.db"
     ),
+    matcher_spec: str | None = _MATCHER_OPTION,
 ) -> None:
     """Run causal blame analysis on RUN_ID within SESSION_ID, guarding session
     membership first.
@@ -3375,6 +3555,7 @@ def session_blame(
         fdr_q=fdr_q,
         null_flip_rate=null_flip_rate,
         store=store,
+        matcher_spec=matcher_spec,
     )
 
 
@@ -3492,10 +3673,17 @@ def session_serve(
     uvicorn.run(fastapi_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 
 
-def _print_receipt(tape_path: Path, result: VerificationResult, tape: Tape) -> None:
+def _print_receipt(
+    tape_path: Path, result: VerificationResult, tape: Tape, *, forensic: bool = False
+) -> None:
     from tracefork.replay import DriftDoctor
 
     status = "PASS" if result.bit_exact else "FAIL"
+    if forensic:
+        status = (
+            "FORENSIC ONLY (structure matched; message content was redacted, "
+            "so a changed prompt cannot be detected)"
+        )
     typer.echo("\n  tracefork — replay receipt")
     typer.echo(f"  {'─' * 40}")
     typer.echo(f"  tape            {tape_path.name}")
