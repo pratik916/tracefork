@@ -1288,7 +1288,7 @@ class BlameEngine:
         Interchangeable causes stay uncredited (in `(a OR b) AND c`, reverting
         `a` alone does not restore the run), only one pivot is tested, and the
         threshold applies to a point estimate, so a stochastic agent with very
-        small `k`/`m_samples` can be noisy.
+        small `k`/`m_samples` can be noisy: keep at least the defaults there.
 
         `async_batches` (default `None`, pass `tape.async_batches`) closes that
         gap for tapes recorded through `AsyncTraceforkTransport`: a batch's

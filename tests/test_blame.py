@@ -1350,6 +1350,28 @@ def test_conjunction_check_gives_no_credit_on_undefined_trials(monkeypatch, brok
     assert report.conjunction == ()
 
 
+def test_conjunction_check_measures_against_a_fresh_control(monkeypatch):
+    """The walk's failing value was selected for being high, so a control that
+    comes back clean must cancel the credit (not be replaced by the walk's 1.0)."""
+    original = BlameEngine._run_coalition_trials
+    calls: list[frozenset[int]] = []
+
+    def _spy(*args, **kwargs):
+        tally = original(*args, **kwargs)
+        calls.append(kwargs.get("pinned") or frozenset())
+        if len(calls) == 4:  # after the walk's 3 calls: the control
+            return type(tally)(no_flips=1)
+        return tally
+
+    monkeypatch.setattr(BlameEngine, "_run_coalition_trials", staticmethod(_spy))
+    report = _conjunction_report(m_samples=1, detect_conjunctions=True)
+    assert calls[3] == frozenset()
+    assert calls[4] == frozenset({0})
+    assert _step(report, 0).but_for_score == 0.0
+    assert _step(report, 0).necessity is False
+    assert report.conjunction == ()
+
+
 def test_conjunction_check_leaves_interchangeable_causes_uncredited():
     def fails(body: bytes) -> bool:
         return (b"<m0>" in body or b"<m1>" in body) and b"<m2>" in body
