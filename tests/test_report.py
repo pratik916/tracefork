@@ -734,8 +734,11 @@ def test_gzip_b64_payload_shrinks_a_large_report_dramatically():
         uncompressed_size = uncompressed.stat().st_size
         compressed_size = compressed.stat().st_size
         assert compressed_size < uncompressed_size
-        # a conservative floor, real ratio measured far higher
-        assert uncompressed_size / compressed_size > 5
+        # a conservative floor, real ratio measured far higher. Compares the
+        # injected data only: the fixed template is in both files, so counting it
+        # would make this fail whenever the UI grows.
+        template_size = (Path(__file__).parent.parent / "web" / "report.html").stat().st_size
+        assert (uncompressed_size - template_size) / (compressed_size - template_size) > 5
 
 
 def test_report_under_threshold_is_byte_for_byte_identical_to_default_behavior():

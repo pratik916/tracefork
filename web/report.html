@@ -132,6 +132,11 @@
   .scrubber-track { position: relative; height: 16px; margin-top: 6px; }
   .scrubber-tick { position: absolute; top: 0; width: 2px; height: 10px; background: var(--muted); cursor: pointer; }
   .scrubber-tick.active { background: var(--blue); height: 14px; }
+  .live-tail-bar { display: flex; align-items: center; gap: var(--sp-2); padding: 6px 14px;
+                   border-bottom: 1px solid var(--border); font-size: var(--text-xs); }
+  .live-tail-bar[hidden] { display: none; }
+  #live-tail-count { color: var(--muted); }
+  #live-tail-toggle { margin-left: auto; flex: none; }
   .exchange-item { padding: 10px 14px; border-bottom: 1px solid var(--border); cursor: pointer; }
   .exchange-item:hover, .exchange-item.active { background: var(--surface); }
   .exchange-item .step { font-size: 10px; color: var(--muted); }
@@ -364,6 +369,11 @@
         <h2 class="panel-header">Timeline
           <button type="button" class="rail-toggle" id="rail-left-toggle" onclick="toggleRail('left')" aria-label="collapse timeline rail" aria-expanded="true" title="collapse timeline rail">«</button>
         </h2>
+        <div id="live-tail-bar" class="live-tail-bar" hidden>
+          <span id="live-tail-status" role="status"></span>
+          <span id="live-tail-count"></span>
+          <button type="button" id="live-tail-toggle" class="nav-btn" onkeydown="if (event.key === ' ') event.stopPropagation()"></button>
+        </div>
         <div id="timeline-scrubber"></div>
         <div id="timeline-content" role="listbox" aria-label="Recorded exchanges"><div class="loading">loading…</div></div>
       </div>
@@ -615,27 +625,29 @@ async function loadData() {
 
 // ── render ─────────────────────────────────────────────────────────────────
 function renderTimeline(data) {
+  const html = data.exchanges.map((ex, i) => _timelineRowHtml(data, ex, i)).join('');
+  document.getElementById('timeline-content').innerHTML = html;
+}
+
+function _timelineRowHtml(data, ex, i) {
   const blame = data.blame || {};
   const divergence = (data.replay && data.replay.divergence) || null;
-  const html = data.exchanges.map((ex, i) => {
-    const flipRate = blame[i] ? blame[i].flip_rate : null;
-    const isDecisive = flipRate !== null && flipRate >= 0.7;
-    const badgeHtml = flipRate !== null
-      ? `<span class="blame-badge${isDecisive ? ' high' : ''}">${Math.round(flipRate*100)}%</span>`
-      : '';
-    const divergeHtml = divergence && divergence.step_index === i
-      ? `<span class="blame-badge high" title="replay diverged here">⚡ diverged</span>`
-      : '';
-    const shapleyHtml = shapleyQuadrantHtml((data.shapley || {})[i]);
-    const roleClass = ex.role === 'user' ? 'role-user' : ex.role === 'assistant' ? 'role-assistant' : 'role-tool';
-    return `<div class="exchange-item" data-i="${i}" role="option" aria-selected="false" tabindex="-1" onclick="selectExchange(${i})">
+  const flipRate = blame[i] ? blame[i].flip_rate : null;
+  const isDecisive = flipRate !== null && flipRate >= 0.7;
+  const badgeHtml = flipRate !== null
+    ? `<span class="blame-badge${isDecisive ? ' high' : ''}">${Math.round(flipRate*100)}%</span>`
+    : '';
+  const divergeHtml = divergence && divergence.step_index === i
+    ? `<span class="blame-badge high" title="replay diverged here">⚡ diverged</span>`
+    : '';
+  const shapleyHtml = shapleyQuadrantHtml((data.shapley || {})[i]);
+  const roleClass = ex.role === 'user' ? 'role-user' : ex.role === 'assistant' ? 'role-assistant' : 'role-tool';
+  return `<div class="exchange-item" data-i="${i}" role="option" aria-selected="false" tabindex="-1" onclick="selectExchange(${i})">
       ${divergeHtml}${badgeHtml}${shapleyHtml}
       <div class="step">exchange ${i}</div>
       <div class="role ${roleClass}">${escape(ex.role || 'unknown')}</div>
       <div class="preview">${escape(ex.preview || '')}</div>
     </div>`;
-  }).join('');
-  document.getElementById('timeline-content').innerHTML = html;
 }
 
 // Shapley necessity/sufficiency quadrant badge: reuses blame.py's already-shipped
@@ -912,6 +924,10 @@ function renderForkUi(i) {
     el.innerHTML = '<p class="detail-empty">live-mode-only: open via \'tracefork serve\' to edit &amp; fork this response</p>';
     return;
   }
+  if (_tail.path !== null) {
+    el.innerHTML = '<p class="detail-empty">forking needs a saved run</p>';
+    return;
+  }
   el.innerHTML = `<button class="nav-btn" onclick="startForkEdit(${i})">Edit &amp; Fork</button>
     <div id="fork-edit-${i}"></div>`;
 }
@@ -1010,10 +1026,7 @@ function renderScrubber(data) {
     return;
   }
   const max = Math.max(0, n - 1);
-  const ticksHtml = data.exchanges.map((ex, i) => {
-    const pct = (tickPosition(ex, i, n) * 100).toFixed(2);
-    return `<div class="scrubber-tick" data-i="${i}" style="left:${pct}%" onclick="selectExchange(${i})" title="exchange ${i}"></div>`;
-  }).join('');
+  const ticksHtml = _scrubberTicksHtml(data);
   // Reduced-motion hint: playPause() itself refuses to start the interval
   // either way (defense in depth for the keyboard Space binding, which
   // calls playPause() directly) -- this is purely the visible affordance
@@ -1028,6 +1041,14 @@ function renderScrubber(data) {
              oninput="selectExchange(Number(this.value))" ${n <= 1 ? 'disabled' : ''}>
     </div>
     <div class="scrubber-track" id="scrubber-ticks">${ticksHtml}</div>`;
+}
+
+function _scrubberTicksHtml(data) {
+  const n = data.exchanges.length;
+  return data.exchanges.map((ex, i) => {
+    const pct = (tickPosition(ex, i, n) * 100).toFixed(2);
+    return `<div class="scrubber-tick" data-i="${i}" style="left:${pct}%" onclick="selectExchange(${i})" title="exchange ${i}"></div>`;
+  }).join('');
 }
 
 function updateScrubberPosition(i) {
@@ -1603,8 +1624,149 @@ function toggleShortcutsOverlay(show) {
   TF.keys.register(map);
 })();
 
+// ── live tail ──────────────────────────────────────────────────────────────
+// `/?checkpoint=<path>` watches an in-progress `CheckpointWriter` recording
+// over `GET /api/checkpoint/tail` (server-sent events). Observation only:
+// stopping closes this page's stream and never touches the recording agent.
+// EventSource reconnects by itself with its original URL (replaying rows), so
+// it is closed on `done` and on `error`; Resume reconnects from the last seq.
+const _tail = { path: null, source: null, lastSeq: 0, opened: false };
+
+function liveTailPath() {
+  if (window.__TRACEFORK_DATA__ || window.__TRACEFORK_DATA_GZIP_B64__) return null;
+  if (window.__TRACEFORK_SERVER_URL__ === undefined) return null;
+  const params = new URLSearchParams(location.search);
+  if (params.has('run_id')) return null;
+  return params.get('checkpoint') || null;
+}
+
+function startLiveTail(path) {
+  _tail.path = path;
+  DATA = { exchanges: [] };
+  const mode = document.getElementById('mode-tag');
+  mode.textContent = 'live tail';
+  mode.className = 'tag tag-live';
+  document.getElementById('run-meta').textContent = path;
+  document.getElementById('live-tail-bar').hidden = false;
+  document.getElementById('live-tail-toggle').onclick = toggleLiveTail;
+  renderForkTree(DATA);
+  renderCostProfile(DATA);
+  window.addEventListener('pagehide', _stopLiveTail);
+  _connectLiveTail();
+}
+
+// `buttonLabel === null` hides the button: there is nothing left to do.
+function _setLiveTail(status, buttonLabel) {
+  document.getElementById('live-tail-status').textContent = status;
+  const button = document.getElementById('live-tail-toggle');
+  button.hidden = buttonLabel === null;
+  button.textContent = buttonLabel || '';
+}
+
+function _liveTailPlaceholder(message) {
+  if (DATA.exchanges.length > 0) return;
+  document.getElementById('timeline-content').innerHTML = `<div class="loading">${escape(message)}</div>`;
+}
+
+function _closeLiveTail() {
+  if (_tail.source) _tail.source.close();
+  _tail.source = null;
+}
+
+function _connectLiveTail() {
+  _closeLiveTail();
+  if (typeof EventSource === 'undefined') {
+    _setLiveTail('live tail needs a browser with EventSource support', null);
+    _liveTailPlaceholder('no exchanges to show');
+    return;
+  }
+  _setLiveTail('watching', 'Stop watching');
+  _liveTailPlaceholder('waiting for the first exchange…');
+  const url = window.__TRACEFORK_SERVER_URL__;
+  const source = new EventSource(`${url}/api/checkpoint/tail?path=${encodeURIComponent(_tail.path)}&since_seq=${_tail.lastSeq}`);
+  _tail.source = source;
+  const on = (name, handler) => source.addEventListener(name, (e) => {
+    if (_tail.source === source) handler(e); // a closed source may still deliver
+  });
+  on('open', () => { _tail.opened = true; });
+  on('exchange', (e) => { _tail.opened = true; _onLiveExchange(JSON.parse(e.data)); });
+  on('done', _onLiveDone);
+  on('error', _onLiveError);
+}
+
+function _onLiveExchange(frame) {
+  const { seq, ...exchange } = frame;
+  if (!(seq > _tail.lastSeq)) return;
+  _tail.lastSeq = seq;
+  DATA.exchanges.push(exchange);
+  const i = DATA.exchanges.length - 1;
+  const panel = document.getElementById('timeline-panel');
+  const atBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 4;
+  const list = document.getElementById('timeline-content');
+  if (i === 0) list.innerHTML = '';
+  list.insertAdjacentHTML('beforeend', _timelineRowHtml(DATA, exchange, i));
+  if (i === 0) {
+    renderScrubber(DATA);
+    selectExchange(0);
+  } else {
+    // Patch in place, so a drag, focus or playback on the scrubber survives.
+    const slider = document.getElementById('scrubber-slider');
+    slider.max = String(i);
+    slider.disabled = false;
+    document.getElementById('scrubber-ticks').innerHTML = _scrubberTicksHtml(DATA);
+    updateScrubberPosition(_selected);
+    _syncDetailNav();
+  }
+  document.getElementById('live-tail-count').textContent = `${i + 1} exchange(s)`;
+  if (atBottom) panel.scrollTop = panel.scrollHeight;
+}
+
+// The open detail view's "i / N" and "next" go stale as rows arrive; patch
+// only those, leaving the selection, scroll and focus alone.
+function _syncDetailNav() {
+  const nav = document.querySelector('#detail-content .detail-nav');
+  if (!nav) return;
+  const last = DATA.exchanges.length - 1;
+  nav.querySelector('span').textContent = `exchange ${_selected} / ${last}`;
+  nav.querySelectorAll('button')[1].disabled = _selected >= last;
+}
+
+function _onLiveDone() {
+  _closeLiveTail();
+  const empty = DATA.exchanges.length === 0;
+  _setLiveTail(empty ? 'no exchanges recorded' : 'recording finished', null);
+  _liveTailPlaceholder('no exchanges recorded');
+}
+
+// EventSource cannot read a 403/404 body, so name the likely causes.
+function _onLiveError() {
+  _closeLiveTail();
+  _setLiveTail(_tail.opened
+    ? 'connection lost'
+    : 'could not open this checkpoint: it does not exist, or its directory is not allowed (start `tracefork serve` with `--allow-checkpoint-dir`)',
+  'Resume');
+  _liveTailPlaceholder('no exchanges yet');
+}
+
+// Also the `pagehide` handler: a page restored from the back/forward cache
+// comes back stopped and resumable.
+function _stopLiveTail() {
+  if (!_tail.source) return;
+  _closeLiveTail();
+  _setLiveTail('stopped watching', 'Resume');
+  _liveTailPlaceholder('no exchanges yet');
+}
+
+function toggleLiveTail() {
+  if (_tail.source) _stopLiveTail();
+  else _connectLiveTail();
+}
+// ── end live tail ──────────────────────────────────────────────────────────
+
 // ── boot ───────────────────────────────────────────────────────────────────
 (async () => {
+  const tail = liveTailPath();
+  if (tail !== null) { startLiveTail(tail); return; }
   try {
     DATA = await loadData();
     document.getElementById('run-meta').textContent = [

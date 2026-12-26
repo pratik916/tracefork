@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Shapley value; `shapley_value` is unchanged, only one pivot is tested, and it adds trials
   that `BudgetGovernor.estimate` prices. Off by default. `tracefork bench` uses it and now
   resolves 11/11. (#52)
+- Live checkpoint tail in the web UI: `/?checkpoint=<path>` (or the path box on `/runs`)
+  streams an in-progress recording into the Timeline. Read-only; the directory must still be
+  allowlisted with `tracefork serve --allow-checkpoint-dir`. (#55)
+- A corpus-blame panel on `/runs` (regressions and top responsible steps), backed by the new
+  `GET /api/corpus`. (#55)
 - The architecture self-audit now runs as its own step in `scripts/e2e.sh` and CI
   (`python -m tracefork.selfaudit`, exit 1 on an unsanctioned call or an empty scan).
 - The Forks panel now draws every fork-of-fork level as a collapsible,
@@ -33,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The checkpoint tail could report `done` without sending an exchange committed just before
+  finalization, and its blocking SQLite reads ran on the server's event loop. (#55)
 - The packaging tests now skip with a clear reason, instead of failing, when uv is missing
   or older than 0.9.6 (#47).
 - Bundle export/import and `prune()` now keep all branch metadata (`branch_digest`,
@@ -40,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of resetting it; an existing `store.db` is migrated when opened. As a result,
   `bundle-import` now refuses a branch whose recorded parent tape has since changed, before
   writing anything. Metadata already lost in an earlier import or prune is not recovered. (#67)
+
+### Removed
+
+- The internal `tracefork.checkpoint_stream` module, whose router was never mounted. (#55)
 
 ## [1.0.0] - 2026-09-04
 

@@ -10,9 +10,9 @@ edge rows): a corpus-wide "who's most responsible, across every run we've
 ever blamed" index, plus a simple z-score outlier check over each
 `(agent_name, step_index, method)`'s history that flags a step whose most
 recent flip_rate/shapley_value jumped well outside its own prior spread —
-the "did this agent's causal profile just change" regression-dashboard slice
-(a full web/report.html panel is out of scope here; see `tracefork
-corpus-blame`'s module-level CLI docstring for the deferral rationale).
+the "did this agent's causal profile just change" regression-dashboard slice,
+shown by `tracefork corpus-blame` and the `/runs` page's corpus panel (both
+serialize it through `corpus_report_to_dict`).
 
 Both surfaces are read-only and add zero new SQL: they only call
 `TapeStore.list_runs()`/`causal_edges_for_run()`, never write to the store,
@@ -30,7 +30,8 @@ a step's history "in run order" is well-defined without parsing dates.
 from __future__ import annotations
 
 import statistics
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from typing import Any
 
 from .store import TapeStore
 
@@ -40,6 +41,7 @@ __all__ = [
     "RegressionFlag",
     "build_corpus_blame_index",
     "detect_regressions",
+    "corpus_report_to_dict",
 ]
 
 
@@ -235,3 +237,14 @@ def detect_regressions(
 
     flags.sort(key=lambda f: abs(f.z_score), reverse=True)
     return flags
+
+
+def corpus_report_to_dict(index: CorpusBlameIndex, flags: list[RegressionFlag]) -> dict[str, Any]:
+    """The JSON-safe view shared by ``corpus-blame --output`` and ``GET /api/corpus``."""
+    return {
+        "run_count": index.run_count,
+        "edge_count": index.edge_count,
+        "by_method": index.by_method,
+        "top_responsible": [asdict(s) for s in index.top_responsible],
+        "regressions": [asdict(f) for f in flags],
+    }

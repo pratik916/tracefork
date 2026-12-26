@@ -112,6 +112,9 @@ Also available: `coalition-fork`, `tournament`, `diff`, `converge`, `conflicts`,
 `divergence`, `record`, `replay`, `fork`, `blame`, `cross-blame`, `chaos`, `serve`).
 Run `--help` on any command for details.
 
+With `serve`, the `/runs` page also shows corpus-wide blame and can watch a recording in progress
+(`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`.
+
 > Replay, verify, fork, and the offline demos need no key. `blame` on a *real* run re-runs
 > the agent's counterfactual tails against the live API, so it's budget-capped — the offline,
 > $0 proof that blame works is `tracefork validate`.

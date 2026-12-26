@@ -93,6 +93,18 @@
   .runs-empty { padding: 40px; color: var(--muted); text-align: center; }
   .loading { padding: 40px; color: var(--muted); text-align: center; }
   .error { padding: 20px; color: var(--red); }
+  section, .watch-form { margin-bottom: var(--sp-6); }
+  h2.section-title, h3 { font-size: var(--text-md); margin: var(--sp-4) 0 var(--sp-2); }
+  .watch-row { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-1); }
+  .watch-row input { flex: 1; min-width: 200px; background: var(--surface); border: 1px solid var(--border);
+                     color: var(--text); font-family: var(--font-mono); font-size: var(--text-sm);
+                     padding: 4px 8px; border-radius: 3px; }
+  .watch-row button { background: var(--surface); border: 1px solid var(--border); color: var(--text);
+                      font-family: inherit; font-size: var(--text-sm); padding: 4px 12px; cursor: pointer;
+                      border-radius: 3px; }
+  .watch-row button:hover { border-color: var(--blue); }
+  .hint { color: var(--muted); font-size: var(--text-xs); margin-top: var(--sp-1); }
+  td a { color: var(--blue); }
 
   /* ── Responsive breakpoints (same values as report.html/session_report.html) ── */
   @media (max-width: 860px) {
@@ -137,8 +149,20 @@
   <button type="button" id="theme-toggle" class="theme-toggle" onclick="toggleTheme()" aria-label="toggle color theme" title="toggle color theme">◐</button>
 </header>
 <main class="container" id="runs-main" tabindex="-1">
+  <form class="watch-form" onsubmit="watchCheckpoint(event)">
+    <label for="checkpoint-path">Watch a recording in progress (checkpoint file path)</label>
+    <div class="watch-row">
+      <input type="text" id="checkpoint-path" autocomplete="off" spellcheck="false" aria-describedby="checkpoint-hint">
+      <button type="submit">Watch</button>
+    </div>
+    <p class="hint" id="checkpoint-hint">The server must allow its directory: <code>tracefork serve --allow-checkpoint-dir &lt;dir&gt;</code></p>
+  </form>
   <h2 class="visually-hidden">All runs</h2>
   <div id="runs-content"><div class="loading">loading…</div></div>
+  <section aria-labelledby="corpus-title">
+    <h2 class="section-title" id="corpus-title">Corpus blame</h2>
+    <div id="corpus-content"><div class="loading">loading…</div></div>
+  </section>
 </main>
 
 <script>
@@ -196,7 +220,69 @@ function renderRuns(runs) {
     </table></div>`;
 }
 
+// ── live tail entry point ────────────────────────────────────────────────
+// Navigates from JS: the CSP's `form-action 'none'` blocks a real submit.
+function watchCheckpoint(event) {
+  event.preventDefault();
+  const path = document.getElementById('checkpoint-path').value.trim();
+  if (path) location.assign('/?checkpoint=' + encodeURIComponent(path));
+}
+
+// ── corpus blame ─────────────────────────────────────────────────────────
+async function loadCorpus() {
+  const resp = await fetch('/api/corpus');
+  if (!resp.ok) throw new Error(`server ${resp.status}: could not load corpus blame`);
+  return resp.json();
+}
+
+function _runLink(runId, step) {
+  return `<a href="/?run_id=${encodeURIComponent(runId)}&amp;step=${Number(step).toFixed(0)}">${escape(runId)}</a>`;
+}
+
+function _table(headings, rows) {
+  return `<div class="table-wrap"><table>
+      <thead><tr>${headings.map(h => `<th>${h}</th>`).join('')}</tr></thead>
+      <tbody>${rows.map(cells => `<tr>${cells.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table></div>`;
+}
+
+function renderCorpus(corpus) {
+  const el = document.getElementById('corpus-content');
+  if (!corpus.edge_count) {
+    el.innerHTML = '<div class="runs-empty">no blame results yet: run <code>tracefork blame</code></div>';
+    return;
+  }
+  const byMethod = Object.entries(corpus.by_method)
+    .map(([method, n]) => `${escape(method)} ${Number(n).toFixed(0)}`).join(', ');
+  const summary = `<p>${Number(corpus.run_count).toFixed(0)} runs · ${Number(corpus.edge_count).toFixed(0)} edges (${byMethod})</p>`;
+  const regressions = corpus.regressions.length === 0
+    ? '<p class="hint">no regressions</p>'
+    : _table(['agent', 'step', 'method', 'run', 'value', 'history mean', 'z'], corpus.regressions.map(f => [
+        escape(f.agent_name || '(unknown agent)'), Number(f.step_index).toFixed(0), escape(f.method),
+        _runLink(f.run_id, f.step_index), Number(f.value).toFixed(3),
+        Number(f.history_mean).toFixed(3), Number(f.z_score).toFixed(2),
+      ]));
+  // Score mirrors CorpusEdgeSummary.score: each method's own number, null as 0.
+  const top = _table(['agent', 'run', 'step', 'method', 'score'], corpus.top_responsible.map(s => [
+    escape(s.agent_name || '(unknown agent)'), _runLink(s.run_id, s.step_index),
+    Number(s.step_index).toFixed(0), escape(s.method),
+    Number((s.method === 'blame' ? s.flip_rate : s.shapley_value) ?? 0).toFixed(3),
+  ]));
+  el.innerHTML = summary
+    + '<h3>Regressions</h3>'
+    + `<p class="hint">|z| ≥ ${Number(corpus.z_threshold).toFixed(1)} against at least ${Number(corpus.min_history).toFixed(0)} earlier runs</p>`
+    + regressions + '<h3>Top responsible</h3>' + top;
+}
+
 // ── boot ─────────────────────────────────────────────────────────────────
+// Runs and corpus load separately, so either can fail without hiding the other.
+(async () => {
+  try {
+    renderCorpus(await loadCorpus());
+  } catch (e) {
+    document.getElementById('corpus-content').innerHTML = `<div class="error">${escape(e.message)}</div>`;
+  }
+})();
 (async () => {
   try {
     const runs = await loadRuns();

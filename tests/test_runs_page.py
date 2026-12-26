@@ -5,8 +5,12 @@ test_server_app_renders_ui_and_serves_run_json_same_origin pattern."""
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from tracefork.server import app as fastapi_app
@@ -119,3 +123,107 @@ def test_session_report_html_links_each_lane_back_to_its_own_run_report():
     content = _SESSION_REPORT_HTML.read_text()
     assert 'href="/?run_id=${encodeURIComponent(lane.run_id)}"' in content
     assert 'class="lane-run-id"' in content
+
+
+# ── corpus panel and checkpoint form, executed in Node ──────────────────────
+
+_NODE = shutil.which("node")
+
+_STUB = """
+const elements = {};
+const document = {
+  documentElement: { dataset: {} },
+  getElementById: (id) => (elements[id] ||= { innerHTML: '', value: '', setAttribute() {} }),
+};
+const localStorage = { setItem() {} };
+const assigned = [];
+const location = { assign: (url) => assigned.push(url) };
+"""
+
+
+def _run_page(tmp_path, responses: dict, body: str = "") -> dict:
+    """Boot runs.html's script with a fake `fetch`; a `null` response is a 500."""
+    if _NODE is None:
+        pytest.skip("node not installed")
+    source = _RUNS_HTML.read_text().rsplit("<script>", 1)[1].split("</script>")[0]
+    fetch = (
+        f"const responses = {json.dumps(responses)};\n"
+        "const fetch = async (url) => ({ ok: responses[url] !== null, status: 500,"
+        " json: async () => responses[url] });\n"
+    )
+    report = (
+        "setImmediate(() => console.log(JSON.stringify({ assigned,"
+        " runs: elements['runs-content'].innerHTML,"
+        " corpus: elements['corpus-content'].innerHTML })));\n"
+    )
+    path = tmp_path / "runs.js"
+    path.write_text("\n".join([_STUB, fetch, source, body, report]), encoding="utf-8")
+    result = subprocess.run([_NODE, str(path)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _corpus(agent: str = "agent", run_id: str = "run-1") -> dict:
+    edge = {"agent_name": agent, "run_id": run_id, "step_index": 2, "method": "blame"}
+    return {
+        "run_count": 4,
+        "edge_count": 2,
+        "by_method": {"blame": 1, "shapley": 1},
+        "top_responsible": [
+            {**edge, "flip_rate": 0.75, "shapley_value": None},
+            {**edge, "method": "shapley", "flip_rate": None, "shapley_value": None},
+        ],
+        "regressions": [{**edge, "value": 0.9, "history_mean": 0.1, "z_score": 16.97}],
+        "z_threshold": 2.0,
+        "min_history": 3,
+    }
+
+
+def test_corpus_panel_renders_tables_links_and_thresholds(tmp_path):
+    html = _run_page(tmp_path, {"/api/runs": [], "/api/corpus": _corpus()})["corpus"]
+    assert "4 runs · 2 edges (blame 1, shapley 1)" in html
+    assert 'href="/?run_id=run-1&amp;step=2"' in html
+    for value in ("0.750", "0.000", "0.900", "0.100", "16.97", "|z| ≥ 2.0 against at least 3"):
+        assert value in html
+
+
+def test_corpus_panel_empty_states(tmp_path):
+    empty = {**_corpus(), "edge_count": 0}
+    html = _run_page(tmp_path, {"/api/runs": [], "/api/corpus": empty})["corpus"]
+    assert "no blame results yet" in html
+    quiet = {**_corpus(), "regressions": []}
+    html = _run_page(tmp_path, {"/api/runs": [], "/api/corpus": quiet})["corpus"]
+    assert "no regressions" in html
+
+
+def test_corpus_panel_escapes_stored_strings(tmp_path):
+    hostile = '"><img src=x onerror=alert(1)>'
+    corpus = _corpus(agent=hostile, run_id=hostile)
+    corpus["by_method"] = {hostile: 1}
+    html = _run_page(tmp_path, {"/api/runs": [], "/api/corpus": corpus})["corpus"]
+    assert "<img" not in html
+
+
+@pytest.mark.parametrize("failing", ["/api/runs", "/api/corpus"])
+def test_one_failed_fetch_does_not_hide_the_other(tmp_path, failing):
+    responses = {
+        "/api/runs": [{"run_id": "run-1", "agent_name": "a", "created_at": "t"}],
+        "/api/corpus": _corpus(),
+    }
+    out = _run_page(tmp_path, {**responses, failing: None})
+    failed, ok = ("runs", "corpus") if failing == "/api/runs" else ("corpus", "runs")
+    assert 'class="error"' in out[failed]
+    assert "run-1" in out[ok]
+
+
+def test_watch_form_navigates_to_the_encoded_path_and_ignores_blank(tmp_path):
+    body = """
+const submit = (value) => {
+  document.getElementById('checkpoint-path').value = value;
+  watchCheckpoint({ preventDefault() {} });
+};
+submit('   ');
+submit(' /tmp/a b&c.db ');
+"""
+    out = _run_page(tmp_path, {"/api/runs": [], "/api/corpus": _corpus()}, body)
+    assert out["assigned"] == ["/?checkpoint=%2Ftmp%2Fa%20b%26c.db"]

@@ -2154,9 +2154,12 @@ def corpus_blame(
     always exits 0.
     """
     import json as _json
-    from dataclasses import asdict
 
-    from tracefork.corpus import build_corpus_blame_index, detect_regressions
+    from tracefork.corpus import (
+        build_corpus_blame_index,
+        corpus_report_to_dict,
+        detect_regressions,
+    )
     from tracefork.store import TapeStore
 
     db = TapeStore(str(store))
@@ -2198,16 +2201,7 @@ def corpus_blame(
 
     if output is not None:
         output.write_text(
-            _json.dumps(
-                {
-                    "run_count": index.run_count,
-                    "edge_count": index.edge_count,
-                    "by_method": index.by_method,
-                    "top_responsible": [asdict(s) for s in index.top_responsible],
-                    "regressions": [asdict(f) for f in flags],
-                },
-                indent=2,
-            ),
+            _json.dumps(corpus_report_to_dict(index, flags), indent=2),
             encoding="utf-8",
         )
         typer.echo(f"  Report saved to {output}\n")

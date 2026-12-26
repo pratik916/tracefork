@@ -50,6 +50,7 @@ from tests.fixtures.fork_ui_agent import run_agent as fork_ui_run_agent
 from tracefork import server
 from tracefork.blame import BlameReport, CIMethod, FlipRateResult, ShapleyReport, ShapleyResult
 from tracefork.checkpoint import CheckpointWriter
+from tracefork.corpus import detect_regressions
 from tracefork.fork import ForkEngine
 from tracefork.server import app as fastapi_app
 from tracefork.server import init_checkpoint_dirs, init_fork_allowlist, init_store
@@ -474,3 +475,103 @@ def test_get_run_populates_nested_branches(tmp_path):
     assert [(b["branch_id"], b["parent_run_id"]) for b in body["nested_branches"]] == [
         (nested_id, branch_id)
     ]
+
+
+# ── one checkpoint route, one gate ──────────────────────────────────────────
+
+
+def _finished_checkpoint(path) -> str:
+    writer = CheckpointWriter(str(path), agent_name="a")
+    writer.append_exchange(b"req1", b"resp1")
+    writer.finalize(Tape(agent_name="a"))
+    return str(path)
+
+
+def test_tail_is_the_only_checkpoint_route():
+    paths = [p for p in fastapi_app.openapi()["paths"] if "checkpoint" in p]
+    assert paths == ["/api/checkpoint/tail"]
+    resp = TestClient(fastapi_app).get("/api/checkpoint/stream", params={"path": "x"})
+    assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("escape", ["symlink", "dotdot", "sibling-prefix"])
+def test_tail_checkpoint_403_for_escapes_from_the_allowed_dir(tmp_path, escape):
+    allowed = tmp_path / "checkpoints"
+    allowed.mkdir()
+    sibling = tmp_path / "checkpoints-evil"
+    sibling.mkdir()
+    target = _finished_checkpoint(sibling / "c.sqlite")
+    if escape == "symlink":
+        (allowed / "link.sqlite").symlink_to(target)
+        path = str(allowed / "link.sqlite")
+    elif escape == "dotdot":
+        path = f"{allowed}/../checkpoints-evil/c.sqlite"
+    else:
+        path = target
+    init_checkpoint_dirs([str(allowed)])
+    resp = TestClient(fastapi_app).get("/api/checkpoint/tail", params={"path": path})
+    assert resp.status_code == 403
+
+
+def test_tail_checkpoint_404_for_the_allowed_directory_itself(tmp_path):
+    init_checkpoint_dirs([str(tmp_path)])
+    resp = TestClient(fastapi_app).get("/api/checkpoint/tail", params={"path": str(tmp_path)})
+    assert resp.status_code == 404
+
+
+# ── GET /api/corpus ─────────────────────────────────────────────────────────
+
+
+def test_get_corpus_empty_store(tmp_path):
+    init_store(str(tmp_path / "store.db"))
+    resp = TestClient(fastapi_app).get("/api/corpus")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "run_count": 0,
+        "edge_count": 0,
+        "by_method": {},
+        "top_responsible": [],
+        "regressions": [],
+        "z_threshold": 2.0,
+        "min_history": 3,
+    }
+
+
+def test_get_corpus_reports_edges_and_regressions_for_both_methods(tmp_path):
+    db = str(tmp_path / "store.db")
+    store = TapeStore(db)
+    for i, score in enumerate([0.1, 0.2, 0.1, 0.9]):
+        run_id = f"run-{i}"
+        created = f"2026-01-0{i + 1}T00:00:00+00:00"
+        store.save_tape(_small_tape(run_id.encode()), run_id=run_id, created_at=created)
+        store.save_blame_report(
+            run_id,
+            BlameReport(
+                results=[FlipRateResult(0, score, 0.0, 1.0, int(score * 10), 10, 10, False)],
+                k=10,
+                total_forks=10,
+                ci_method=CIMethod.WILSON,
+            ),
+            created_at=created,
+        )
+        store.save_shapley_report(
+            run_id,
+            ShapleyReport(
+                results=[ShapleyResult(1, score, 0.0, 1.0, 5)],
+                n_permutation_samples=5,
+                k=10,
+                total_forks=50,
+            ),
+            created_at=created,
+        )
+    expected = {m: detect_regressions(store, method=m) for m in ("blame", "shapley")}
+    store.close()
+
+    init_store(db)
+    data = TestClient(fastapi_app).get("/api/corpus").json()
+    assert data["run_count"] == 4
+    assert data["by_method"] == {"blame": 4, "shapley": 4}
+    assert len(data["top_responsible"]) == 8
+    assert sorted(f["method"] for f in data["regressions"]) == ["blame", "shapley"]
+    for flag in data["regressions"]:
+        assert flag["z_score"] == expected[flag["method"]][0].z_score
