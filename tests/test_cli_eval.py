@@ -6,6 +6,7 @@ import json
 
 import httpx2
 import pytest
+from click import unstyle  # Typer styles usage errors on GitHub Actions
 from typer.testing import CliRunner
 
 from tests.fakes import ScriptedFakeLLM
@@ -178,14 +179,14 @@ def test_live_run(dataset, tmp_path, fake_live):
 @pytest.mark.parametrize("where", ["missing/report.json", "."])
 def test_unwritable_output_stops_before_any_trial(dataset, tmp_path, fake_live, where):
     result = run_cli(dataset, "--live", "--output", str(tmp_path / where))
-    assert result.exit_code == 2 and "--output" in result.output
+    assert result.exit_code == 2 and "--output" in unstyle(result.output)
     assert not fake_live
 
 
 @pytest.mark.parametrize("budget", ["nan", "inf", "-1"])
 def test_bad_budget_is_a_usage_error(dataset, fake_live, budget):
     result = run_cli(dataset, "--live", "--budget", budget)
-    assert result.exit_code == 2 and "--budget" in result.output
+    assert result.exit_code == 2 and "--budget" in unstyle(result.output)
     assert not fake_live
 
 
