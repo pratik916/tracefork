@@ -16,11 +16,19 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   attributes); ``bind`` never imports ``litellm`` itself. It also flushes
   litellm's client cache, so a client built before ``bind`` is not reused.
 
-  **Limits.** Only calls that go through litellm are captured. CrewAI 1.x sends
+  **Limits.** Only calls that go through litellm's OpenAI and Azure paths are
+  captured: those read ``client_session``/``aclient_session``. CrewAI 1.x sends
   ``LLM(model="gpt-4o")`` through its own native provider class, which ``bind``
-  does not touch, so it reaches the live API even in replay: construct the LLM
-  with ``is_litellm=True``. Within litellm, only the OpenAI and Azure paths read
-  ``client_session``/``aclient_session``; other providers are not captured.
+  does not touch: construct the LLM with ``is_litellm=True``.
+
+  Because ``bind`` is global it cannot inspect the LLMs a crew will use. So from
+  a replay ``bind`` until ``teardown``, a model-API request leaving through a real
+  httpx, httpx2, aiohttp, requests or botocore transport (native providers, other
+  litellm providers) raises ``RuntimeError`` before anything is sent. Such a
+  request is recognised by its URL path (``_MODEL_API_PATH``). It is NOT blocked:
+  on other paths, over websockets or gRPC, from a subprocess, or after
+  ``teardown``. Record mode does not warn about uncaptured providers. For a hard
+  guarantee run the replay under ``BoundaryGuard(confinement=...)``.
 * **``on_step`` / ``make_event_listener``** turn ``crewai_event_bus`` events
   (crew/agent/task/tool/LLM-call boundaries) into neutral ``Step``s. The event
   bus is OBSERVER-ONLY here — it feeds the step-DAG, never a second capture
@@ -41,12 +49,17 @@ with it NOT installed.
 
 from __future__ import annotations
 
+import importlib
+import re
+import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..nondet import NondetSource
 from ..tape import Tape
+from ._upstream import UpstreamRouter, original_client, routed_client
 from .base import (
     BaseFrameworkAdapter,
     BindResult,
@@ -335,6 +348,91 @@ def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
     return TraceforkEventListener()
 
 
+# ── replay: refuse model calls that bypass the bound sessions ──────────────────
+
+# Chat/completion/embedding endpoints of the providers crewai and litellm speak to.
+_MODEL_API_PATH = re.compile(
+    r"(/chat/completions|/completions|/responses|/embeddings|/v\d+(beta)?/messages"
+    r"|:(g|streamG)enerateContent|:(r|streamR)awPredict|/converse(-stream)?"
+    r"|/invoke(-with-response-stream)?|/api/(chat|generate)|/v\d+/chat)$"
+)
+
+
+def _refuse_model_call(method: Any, url: Any) -> None:
+    parts = urlsplit(str(url))
+    if str(method).upper() == "POST" and _MODEL_API_PATH.search(parts.path):
+        raise RuntimeError(
+            f"tracefork replay: a model call to {parts.hostname}{parts.path} went around "
+            "litellm's client_session and was refused. Only litellm's OpenAI and Azure "
+            "paths replay; construct the LLM with is_litellm=True."
+        )
+
+
+# (module, class, method, is_async, how to read (method, url) off the arguments)
+_REAL_TRANSPORTS: tuple[tuple[str, str, str, bool, Callable[..., tuple[Any, Any]]], ...] = (
+    ("httpx", "HTTPTransport", "handle_request", False, lambda r: (r.method, r.url)),
+    ("httpx", "AsyncHTTPTransport", "handle_async_request", True, lambda r: (r.method, r.url)),
+    ("httpx2", "HTTPTransport", "handle_request", False, lambda r: (r.method, r.url)),
+    ("httpx2", "AsyncHTTPTransport", "handle_async_request", True, lambda r: (r.method, r.url)),
+    ("aiohttp", "ClientSession", "_request", True, lambda method, url, **_: (method, url)),
+    ("requests.adapters", "HTTPAdapter", "send", False, lambda r, **_: (r.method, r.url)),
+    ("botocore.httpsession", "URLLib3Session", "send", False, lambda r: (r.method, r.url)),
+)
+
+
+def _guarded(original: Any, is_async: bool, read: Callable[..., tuple[Any, Any]]) -> Any:
+    if is_async:
+
+        async def send_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if send_async.live:  # type: ignore[attr-defined]
+                _refuse_model_call(*read(*args, **kwargs))
+            return await original(self, *args, **kwargs)
+
+        send_async.live = True  # type: ignore[attr-defined]
+        return send_async
+
+    def send(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if send.live:  # type: ignore[attr-defined]
+            _refuse_model_call(*read(*args, **kwargs))
+        return original(self, *args, **kwargs)
+
+    send.live = True  # type: ignore[attr-defined]
+    return send
+
+
+def _guard_real_transports() -> list[tuple[Any, str, Any, Any]]:
+    """Patch every installed real transport; returns what ``_unguard`` undoes."""
+    patched: list[tuple[Any, str, Any, Any]] = []
+    for module_name, class_name, method, is_async, read in _REAL_TRANSPORTS:
+        try:
+            cls = getattr(importlib.import_module(module_name), class_name)
+        except (ImportError, AttributeError):
+            continue
+        original = cls.__dict__[method]
+        wrapper = _guarded(original, is_async, read)
+        setattr(cls, method, wrapper)
+        patched.append((cls, method, original, wrapper))
+    return patched
+
+
+def _unguard(patched: list[tuple[Any, str, Any, Any]]) -> None:
+    for cls, method, original, wrapper in reversed(patched):
+        # A wrapper another guard has since wrapped stays in place, switched off.
+        wrapper.live = False
+        if cls.__dict__.get(method) is wrapper:
+            setattr(cls, method, original)
+
+
+def _litellm_default_client(target: Any, client_cls: Any, is_async: bool) -> Any:
+    """The client litellm would build when the session is unset."""
+    utils = sys.modules.get("litellm.llms.openai.common_utils")
+    if utils is not None and target is sys.modules.get("litellm"):
+        factory = utils.BaseOpenAILLM
+        build = factory._get_async_http_client if is_async else factory._get_sync_http_client
+        return build()
+    return client_cls(follow_redirects=True)
+
+
 # ── the adapter ────────────────────────────────────────────────────────────────
 
 
@@ -342,6 +440,15 @@ class CrewAIAdapter(BaseFrameworkAdapter):
     """Bind CrewAI's LiteLLM httpx chokepoint to tracefork + annotate its run."""
 
     name = "crewai"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._guard: list[tuple[Any, str, Any, Any]] = []
+
+    def teardown(self) -> None:
+        _unguard(self._guard)
+        self._guard = []
+        super().teardown()
 
     def bind(
         self,
@@ -357,17 +464,23 @@ class CrewAIAdapter(BaseFrameworkAdapter):
     ) -> BindResult:
         """Route ``target`` (the ``litellm`` module, or a duck-typed stand-in) through tracefork.
 
-        ``replay`` mode needs no inner transport; ``record`` mode reuses
-        ``target``'s current ``client_session``/``aclient_session`` (if any) as
-        the inner so live calls still reach the network — that path needs a
-        real litellm install + live key and is not offline-testable.
+        ``replay`` mode needs no inner transport, raises ``RuntimeError`` for any
+        other target (a ``Crew``, ``Agent`` or ``LLM``), and refuses model calls
+        that bypass the sessions until ``teardown`` (see the module docstring).
+        ``record`` mode sends each call out through the session ``target`` held,
+        or litellm's default client when it held none. With ``patch_uuid=True``,
+        ``uuid.uuid4`` draws are logged to the tape in record mode and served from
+        it in replay.
         """
         looks_like_litellm = all(hasattr(target, attr) for attr in _LITELLM_SIGNATURE_ATTRS)
+        if mode == "replay" and not looks_like_litellm:
+            raise RuntimeError(
+                f"tracefork cannot bind {type(target).__name__}: CrewAI is bound globally, "
+                "so pass the litellm module. Otherwise its calls would reach the live API "
+                "during replay."
+            )
 
-        inner = inner_async = None
-        if mode == "record":  # pragma: no cover - needs real litellm + live key
-            inner = getattr(getattr(target, "client_session", None), "_transport", None)
-            inner_async = getattr(getattr(target, "aclient_session", None), "_transport", None)
+        router = UpstreamRouter() if mode == "record" and looks_like_litellm else None
 
         # litellm.client_session/aclient_session are documented (see this
         # method's own docstring above) as real httpx.Client/AsyncClient --
@@ -377,8 +490,8 @@ class CrewAIAdapter(BaseFrameworkAdapter):
         sync_client, async_client, sync_t, async_t = build_http_clients(
             tape,
             mode,
-            inner=inner,
-            async_inner=inner_async,
+            inner=router,
+            async_inner=router,
             matcher=matcher,
             redactor=redactor,
             client_lib="httpx",
@@ -386,6 +499,20 @@ class CrewAIAdapter(BaseFrameworkAdapter):
 
         injected: list[str] = []
         if looks_like_litellm:
+            if router is not None:
+                upstream, async_upstream = (
+                    original_client(target, name, getattr(target, name, None))
+                    or _litellm_default_client(target, type(client), is_async)
+                    for name, client, is_async in (
+                        ("client_session", sync_client, False),
+                        ("aclient_session", async_client, True),
+                    )
+                )
+                sync_client = routed_client(type(sync_client), sync_t, upstream)
+                async_client = routed_client(type(async_client), async_t, async_upstream)
+            else:
+                for name in ("client_session", "aclient_session"):
+                    original_client(target, name, getattr(target, name, None))
             # litellm caches its provider clients under a key that ignores
             # client_session: one built before this bind would keep being used.
             cache = getattr(target, "in_memory_llm_clients_cache", None)
@@ -395,12 +522,9 @@ class CrewAIAdapter(BaseFrameworkAdapter):
             target.aclient_session = async_client
             injected = ["client_session", "aclient_session"]
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        _unguard(self._guard)
+        self._guard = _guard_real_transports() if mode == "replay" else []
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
             ""

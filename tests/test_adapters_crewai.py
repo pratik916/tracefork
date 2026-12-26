@@ -12,8 +12,10 @@ never imports ``litellm`` or ``crewai`` at all; it is duck-typed).
 import asyncio
 import json
 import socket
+import threading
 import types
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -28,6 +30,11 @@ from tracefork.adapters.crewai import (
 from tracefork.nondet import DivergenceError, ReplayNondet
 from tracefork.tape import Tape
 from tracefork.transport import TraceforkTransport
+
+try:  # the flavour build_http_clients picks: real httpx when installed
+    import httpx
+except ImportError:
+    import httpx2 as httpx
 
 # ── fake litellm module (mimics the two top-level callables + client attrs) ─────
 
@@ -73,14 +80,11 @@ def test_bind_flushes_litellms_cached_clients():
         adapter.teardown()
 
 
-def test_bind_unknown_target_reports_notes():
-    adapter = CrewAIAdapter()
-    result = adapter.bind(object(), Tape(), mode="replay", patch_uuid=False)
-    try:
-        assert result.injected_fields == ()
-        assert "nothing was injected" in result.notes
-    finally:
-        adapter.teardown()
+def test_bind_replay_raises_for_a_target_it_cannot_bind():
+    real_uuid4 = uuid.uuid4
+    with pytest.raises(RuntimeError, match="pass the litellm module"):
+        CrewAIAdapter().bind(object(), Tape(), mode="replay")
+    assert uuid.uuid4 is real_uuid4
 
 
 def test_bind_replay_serves_recorded_bytes_bit_exact():
@@ -388,7 +392,8 @@ class _AnyRequestMatcher:
 
 @pytest.fixture
 def real_litellm(monkeypatch):
-    """The real litellm with telemetry off, no sockets, and its globals restored."""
+    """The real litellm with telemetry off, no sockets beyond the ``loopback``
+    server, and its globals restored."""
     for name, value in (
         # importing litellm otherwise fetches a price map from GitHub
         ("LITELLM_LOCAL_MODEL_COST_MAP", "True"),
@@ -406,15 +411,21 @@ def real_litellm(monkeypatch):
         attempts.append(args)
         raise OSError("network is blocked in this test")
 
-    connect = socket.socket.connect
+    connect, resolve = socket.socket.connect, socket.getaddrinfo
 
     def guarded_connect(sock, address):
-        if sock.family == socket.AF_UNIX:  # asyncio's own self-pipe
+        # asyncio's own self-pipe, or this test's model server
+        if sock.family == socket.AF_UNIX or address[1] in _LOOPBACK_PORTS:
             return connect(sock, address)
         return refuse(address)
 
+    def guarded_getaddrinfo(host, port, *args, **kwargs):
+        if port in _LOOPBACK_PORTS:
+            return resolve(host, port, *args, **kwargs)
+        return refuse(host, port)
+
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
-    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
     litellm = pytest.importorskip("litellm")
     monkeypatch.setattr(litellm, "client_session", None)
     monkeypatch.setattr(litellm, "aclient_session", None)
@@ -503,3 +514,186 @@ def test_real_crew_replays_and_every_step_has_outputs(real_litellm):
     steps = list(listener.dag)
     assert sorted(s.kind for s in steps) == ["agent", "agent", "crew", "llm", "llm", "task", "task"]
     assert [s.kind for s in steps if s.outputs is None] == []
+
+
+# ── replay refuses model calls that go around the sessions ───────────────────
+
+_DEAD = "http://127.0.0.1:9"
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1beta/models/m:generateContent"]
+)
+def test_replay_refuses_a_model_call_on_a_real_transport_until_teardown(path, is_async):
+    def post():
+        if not is_async:
+            with httpx.Client(trust_env=False) as client:
+                return client.post(_DEAD + path)
+
+        async def go():
+            async with httpx.AsyncClient(trust_env=False) as client:
+                return await client.post(_DEAD + path)
+
+        return asyncio.run(go())
+
+    original = httpx.HTTPTransport.handle_request
+    adapter = CrewAIAdapter()
+    adapter.bind(_fake_litellm_module(), Tape(), mode="replay", patch_uuid=False)
+    adapter.bind(_fake_litellm_module(), Tape(), mode="replay", patch_uuid=False)
+    try:
+        with pytest.raises(RuntimeError, match="was refused"):
+            post()
+        with pytest.raises(httpx.ConnectError), httpx.Client(trust_env=False) as client:
+            client.post(_DEAD + "/a-tools-own-endpoint")
+    finally:
+        adapter.teardown()
+    assert httpx.HTTPTransport.handle_request is original
+    with pytest.raises(httpx.ConnectError):
+        post()
+
+
+_LOOPBACK_PORTS: set[int] = set()
+
+
+@pytest.fixture
+def loopback():
+    """A loopback model server answering every POST with a chat completion, or
+    with the next body queued in ``replies``."""
+    served, replies = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            served.append((self.path, self.headers.get("x-mine")))
+            body = replies.pop(0) if replies else _completion("from the server")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _LOOPBACK_PORTS.add(server.server_address[1])
+    yield f"http://127.0.0.1:{server.server_address[1]}", served, replies
+    _LOOPBACK_PORTS.discard(server.server_address[1])
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("own_session", [False, True], ids=["default", "own-session"])
+def test_record_sends_through_the_sessions_litellm_would_use(loopback, own_session):
+    url, served, _ = loopback
+    litellm = _fake_litellm_module()
+    litellm.client_session = litellm.aclient_session = None
+    if own_session:
+        litellm.client_session = httpx.Client(headers={"x-mine": "1"}, trust_env=False)
+        litellm.aclient_session = httpx.AsyncClient(headers={"x-mine": "1"}, trust_env=False)
+    tape, adapter = Tape(), CrewAIAdapter()
+
+    async def post():
+        return await litellm.aclient_session.post(url + "/v1/chat/completions", content=b"{}")
+
+    adapter.bind(litellm, tape, mode="record")
+    try:
+        litellm.client_session.post(url + "/v1/chat/completions", content=b"{}")
+        assert asyncio.run(post()).status_code == 200
+        assert uuid.uuid4().hex == tape.draws[-1][1]
+    finally:
+        adapter.teardown()
+    assert len(tape.exchanges) == len(served) == 2
+    assert served[0][1] == ("1" if own_session else None)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "model", ["gpt-4o", "anthropic/claude-sonnet-4-5-litellm"], ids=["native", "other-provider"]
+)
+def test_real_uncaptured_providers_are_refused_in_replay(
+    real_litellm, monkeypatch, model, is_async
+):
+    pytest.importorskip("crewai")
+    from crewai import LLM
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "placeholder")
+    adapter = CrewAIAdapter()
+    adapter.bind(real_litellm, Tape(), mode="replay", patch_uuid=False)
+    try:
+        llm = LLM(model=model, is_litellm=model != "gpt-4o")
+        with pytest.raises(Exception) as info:  # each SDK wraps it its own way
+            asyncio.run(llm.acall("hi")) if is_async else llm.call("hi")
+    finally:
+        adapter.teardown()
+    assert "was refused" in _chain(info.value)
+
+
+def _chain(error):
+    seen = []
+    while error is not None:
+        seen.append(repr(error))
+        error = error.__cause__ or error.__context__
+    return " <- ".join(seen)
+
+
+def test_real_crew_with_a_tool_records_and_replays_with_default_arguments(
+    real_litellm, loopback, monkeypatch
+):
+    pytest.importorskip("crewai")
+    from crewai import LLM, Agent, Crew, Task
+    from crewai.tools import tool
+
+    url, served, replies = loopback
+    call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    tool_call = json.loads(_completion(""))
+    tool_call["choices"][0]["message"] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [call],
+    }
+    tool_call["choices"][0]["finish_reason"] = "tool_calls"
+    replies.append(json.dumps(tool_call).encode())
+    monkeypatch.setenv("OPENAI_API_BASE", url + "/v1")
+
+    @tool("lookup")
+    def lookup() -> str:
+        """Look something up."""
+        return "found"
+
+    def kickoff():
+        agent = Agent(
+            role="r",
+            goal="g",
+            backstory="b",
+            tools=[lookup],
+            llm=LLM(model="gpt-4o", is_litellm=True),
+        )
+        task = Task(description="d", expected_output="x", agent=agent)
+        return str(Crew(agents=[agent], tasks=[task]).kickoff())
+
+    tape = Tape()
+    for mode in ("record", "replay"):
+        adapter = CrewAIAdapter()
+        result = adapter.bind(real_litellm, tape, mode=mode)
+        try:
+            assert kickoff() == "from the server"
+        finally:
+            adapter.teardown()
+    assert len(served) == len(tape.exchanges) == 2
+    assert result.transport.fully_consumed()
+    assert result.nondet.fully_consumed()
+
+
+def test_guards_torn_down_out_of_order_leave_nothing_refusing():
+    first, second = CrewAIAdapter(), CrewAIAdapter()
+    for adapter in (first, second):
+        adapter.bind(_fake_litellm_module(), Tape(), mode="replay", patch_uuid=False)
+    first.teardown()
+    with pytest.raises(RuntimeError, match="was refused"), httpx.Client(trust_env=False) as client:
+        client.post(_DEAD + "/v1/messages")
+    second.teardown()
+    with pytest.raises(httpx.ConnectError), httpx.Client(trust_env=False) as client:
+        client.post(_DEAD + "/v1/messages")
