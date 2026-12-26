@@ -414,11 +414,17 @@ def _confinement_violation_from(exc: BaseException) -> ConfinementViolationError
 
 def _load_branch_or_exit(db: TapeStore, branch_id: str, store_path: str) -> dict[str, Any]:
     """Load a branch by `branch_id` from an open `TapeStore`, or print an
-    actionable stderr message and exit 1 instead of a raw `KeyError`."""
+    actionable stderr message and exit 1 instead of a raw `KeyError` (or
+    `ForkPointDriftError`)."""
+    from tracefork.store import ForkPointDriftError
+
     try:
         return db.load_branch(branch_id)
     except KeyError as exc:
         _err(f"branch {branch_id!r} not found in {store_path!r}")
+        raise typer.Exit(1) from exc
+    except ForkPointDriftError as exc:
+        _err(str(exc))
         raise typer.Exit(1) from exc
 
 
@@ -706,6 +712,9 @@ def fork(
             delta_tape=branch.delta_tape,
             mutation_desc=desc,
             branch_digest=branch.branch_digest,
+            parent_tape_digest=branch.parent_tape_digest,
+            divergence_exchange_digest=branch.divergence_exchange_digest,
+            intervened_steps=branch.intervened_steps,
             confinement_tier=branch.confinement_tier,
         )
 
@@ -860,6 +869,9 @@ def coalition_fork(
             delta_tape=branch.delta_tape,
             mutation_desc=mutation_desc_json,
             branch_digest=branch.branch_digest,
+            parent_tape_digest=branch.parent_tape_digest,
+            divergence_exchange_digest=branch.divergence_exchange_digest,
+            intervened_steps=branch.intervened_steps,
             confinement_tier=branch.confinement_tier,
         )
 
@@ -2673,7 +2685,7 @@ def locate(
         _print_locate_receipt(heading, hit, branch_id=None, depth=None)
         raise typer.Exit(0 if hit is not None else 1)
 
-    from tracefork.store import TapeStore
+    from tracefork.store import ForkPointDriftError, TapeStore
 
     heading = f"tracefork locate {value!r} {run_id}"
     db = TapeStore(str(store))
@@ -2681,6 +2693,9 @@ def locate(
         hits = locate_in_lineage(db, run_id, value, follow_lineage=not no_lineage)
     except KeyError as exc:
         typer.echo(str(exc))
+        raise typer.Exit(1) from exc
+    except ForkPointDriftError as exc:
+        _err(str(exc))
         raise typer.Exit(1) from exc
     finally:
         db.close()

@@ -293,6 +293,10 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
         delta_tape=branch.delta_tape,
         mutation_desc=body.mutation_desc,
         branch_digest=branch.branch_digest,
+        parent_tape_digest=branch.parent_tape_digest,
+        divergence_exchange_digest=branch.divergence_exchange_digest,
+        intervened_steps=branch.intervened_steps,
+        confinement_tier=branch.confinement_tier,
     )
     return JSONResponse(
         {
