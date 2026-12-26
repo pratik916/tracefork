@@ -378,7 +378,7 @@ that makes the intervention *provably* faithful rather than merely plausible —
 [How it works](#how-it-works).
 
 For interop rather than comparison: tracefork's OTel export (`interop.py`, `tracefork export
---format otel`) targets the
+--otel`) targets the
 [**OpenTelemetry GenAI semantic conventions**](https://opentelemetry.io/docs/specs/semconv/gen-ai/)
 (`gen_ai.*` spans/attributes) as the vendor-neutral wire format for handing a recorded run to
 other observability tooling — not a research citation, but the interop target these `gen_ai.*`
