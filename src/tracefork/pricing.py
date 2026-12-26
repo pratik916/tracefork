@@ -131,10 +131,10 @@ def get_rates(model: str | None, provider: str | None = None) -> tuple[float, fl
 # 5-minute-TTL write, since a recorded tape doesn't currently distinguish
 # which TTL produced a given ``cache_creation_input_tokens`` count -- this is
 # a documented, conservative (under-estimating, never over-estimating) gap
-# for the rarer 1-hour-TTL case, not a silently-assumed one. (Any
-# model-specific cache-rate exception, e.g. a cheaper cache-read rate for
-# the Fable/Mythos models, is NOT modeled: those model ids are in this
-# snapshot but are priced with the same uniform multipliers.)
+# for the rarer 1-hour-TTL case, not a silently-assumed one. (Claude Fable
+# 5.1/Mythos 5.1's cheaper 0.025x cache-read rate is a documented
+# model-specific exception; those model ids aren't in this snapshot's
+# provider set yet, so it isn't modeled here.)
 CACHE_READ_MULTIPLIER = 0.1
 CACHE_WRITE_MULTIPLIER_5M = 1.25
 

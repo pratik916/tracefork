@@ -18,7 +18,7 @@ whether the coalition/temporal-Shapley engine discriminates *several* simultaneo
 planted causes — `tracefork bench`; see README → Validation scope for exactly what each
 number does and doesn't claim). `src/tracefork_spike/` keeps the original Spike 0 that
 de-risked the load-bearing assumption (bit-exact, no-key replay within a declared
-determinism boundary). Product plan: `../tracefork-planning/docs/PRODUCT_PLAN.md`;
+determinism boundary). Design/feature list: `../ideas/2026-06-11-tracefork-features.md`;
 spike finding: `SPIKE0.md`.
 
 ## Commands
@@ -765,7 +765,7 @@ The product lives in `src/tracefork/`:
   `causal_closure` the same way. `generate_report` additionally takes
   `branch_details_cap_bytes` (default `DEFAULT_BRANCH_DETAILS_CAP_BYTES` = 256 KiB; `report
   --branch-details-cap-bytes`) and `compression_step_threshold` (default
-  `DEFAULT_COMPRESSION_STEP_THRESHOLD` = 50 steps, above which the tape data is gzip-embedded).
+  `DEFAULT_COMPRESSION_STEP_THRESHOLD` = 50 steps, at or above which the tape data is gzip-embedded).
   `web/report.html` also ships a Timeline scrubber (play/pause + a tick-per-exchange slider).
   `server.py` additionally exposes: click-to-fork endpoints `POST /api/run/{id}/fork
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a

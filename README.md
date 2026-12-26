@@ -378,8 +378,8 @@ causes resolved, the one documented `[LIMITATION]` from Validation scope above),
 Monte Carlo CI-coverage calibration sweep (`ci_calibration.py`) against `blame.py`'s real
 Wilson/Jeffreys/Clopper-Pearson/Agresti-Coull backends. Published honestly rather than
 green-washed: 126/144 calibration cells clear their tolerance band, and the 18 that don't are
-every one of them at small trial counts (`n=5/10/20/50`) — mostly the near-0-or-1-`true_p` regime
-(plus `true_p` 0.1/0.3/0.7/0.9 at `n=5/10`) — where Wilson/Jeffreys/Agresti-Coull are documented to
+every one of them at small trial counts (`n=5/10/20/50`) — 6 at `true_p` 0.05/0.95
+(`n=10/20/50`) and 12 at `true_p` 0.1/0.3/0.7/0.9 (`n=5/10`) — where Wilson/Jeffreys/Agresti-Coull are documented to
 run slightly under nominal coverage — a known property of those unmodified statistical
 backends, not a regression — so the receipt's own
 `calibration.all_within_tolerance` is `false` and `release-receipt`'s exit code is 1. Unsigned

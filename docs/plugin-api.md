@@ -105,7 +105,7 @@ A package on `sys.path` that advertises a `tracefork.providers` (or
 Merely installing a dependency must never be enough, by itself, to inject
 code into tracefork's record/replay/fork/blame path — that would let any
 transitive dependency silently take over a security-relevant seam. Every
-built-in implementation (the Anthropic provider adapter, `IdentityMatcher`,
+built-in implementation (`IdentityMatcher`,
 `StringMatchOracle`, the binary tape codec, the Anthropic/OpenAI/Gemini/Bedrock provider
 adapters, the LangChain/OpenAI-Agents/CrewAI/AutoGen/ADK/Pydantic-AI/Shepherd framework adapters) is registered directly by its owning
 module at import time, never through this entry-point path, so default
