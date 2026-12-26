@@ -700,7 +700,11 @@ The product lives in `src/tracefork/`:
   CLI surface (new command only; `report.py`/`server.py` untouched — a
   tournament result is a new artifact, not yet wired into the report UI).
 - `evals.py` — eval datasets (`dataset.json` + `tapes/`, versioned plain data, no code
-  names) and their runner. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
+  names) and their runner. `add_case` saves only a minimised tape (`_minimise_tape`:
+  exchanges, status/content type, URLs without query/fragment/userinfo, matcher name,
+  boundary) as `tapes/<digest>.tape`, never `*.tape.sqlite` (gitignored), and refuses
+  content-redacted tapes. Comparison tests successes out of `k`, so undefined trials count
+  against their version. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
   copy of the tape prefix `[:start_step]`; oracles are a closed set (`string_match`,
   `field_diff`); budget math goes through `BudgetGovernor.estimate`; comparison is per-case
   Fisher plus a sign test in one `benjamini_hochberg` family. `propose_case` reads stored

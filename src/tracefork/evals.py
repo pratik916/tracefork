@@ -1,7 +1,7 @@
 """Eval cases built from recorded runs: a versioned dataset, a runner, a gate.
 
 A **dataset** is a committable directory holding ``dataset.json`` plus
-``tapes/<digest>.tape.sqlite``. Each case names a tape, a ``start_step``, an
+``tapes/<digest>.tape``. Each case names a tape, a ``start_step``, an
 oracle and a human-written expected behaviour. The format is plain data: nothing
 in a dataset names code to import or run, and the agent is always supplied by
 the caller.
@@ -12,7 +12,12 @@ the caller.
 fresh response is graded. A trial that raises, diverges inside the recorded
 prefix, makes no fresh call or grades as ambiguous is *undefined*.
 
-**Statistics.** A case passes only if all ``k`` trials succeed, and the dataset
+**Saved tapes** are minimised: only what a run reads is written (see
+``_minimise_tape``). Prompts and responses are kept verbatim, because prefix
+matching needs them, so a human has to check them for secrets.
+
+**Statistics.** A case passes only if all ``k`` trials succeed (an undefined
+trial is not a success, here and in the comparison), and the dataset
 pass rate is a proportion CI over *cases* (trials within a case are clustered,
 so they are never pooled). Two reports of the same dataset are compared with a
 one-sided Fisher exact test per case plus an exact sign test over cases, all in
@@ -30,11 +35,13 @@ import json
 import math
 import os
 import re
+import sqlite3
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import anthropic
 import httpx2
@@ -283,6 +290,11 @@ def _check_fields(raw: Any) -> None:
 def _check_tape(case_id: str, tape: Tape, digest: str, start_step: int) -> None:
     if tape.digest() != digest:
         raise EvalDatasetError(f"case {case_id!r}: tape digest does not match tape_digest")
+    if tape.content_redacted:
+        raise EvalDatasetError(
+            f"case {case_id!r}: tape is content-redacted, so its prompts and responses are "
+            "placeholders that cannot be replayed or graded; record without content redaction"
+        )
     n = len(tape.exchanges)
     if n == 0:
         raise EvalDatasetError(f"case {case_id!r}: tape has no exchanges")
@@ -306,6 +318,12 @@ def _load_case(root: Path, raw: Any) -> EvalCase:
         raise EvalDatasetError(f"case {case_id!r}: tape {raw['tape']!r} is missing")
     try:
         tape = Tape.load(str(path))
+    except (OSError, sqlite3.OperationalError) as exc:
+        # SQLite needs to create its -wal/-shm files next to the tape.
+        raise EvalDatasetError(
+            f"case {case_id!r}: cannot open tape {raw['tape']!r} ({exc}); "
+            "check that the file and its directory are readable and writable"
+        ) from exc
     except Exception as exc:
         raise EvalDatasetError(f"case {case_id!r}: corrupt tape ({exc})") from exc
     _check_tape(case_id, tape, raw["tape_digest"], raw["start_step"])
@@ -360,9 +378,35 @@ def _temp_path(directory: Path) -> Path:
     return Path(name)
 
 
+def _bare_url(url: str) -> str:
+    """``url`` without userinfo, query or fragment ("" if it cannot be parsed)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
+def _minimise_tape(tape: Tape) -> Tape:
+    """The part of ``tape`` that loading, running and pricing a case read:
+    exchanges, response status and content type, bare request URLs (the model
+    id of some providers is in the path), the matcher name, and the boundary and
+    content-redaction markers. Nondeterminism draws, tool exchanges and all
+    other metadata are left out."""
+    kept = _prefix_tape(tape, len(tape.exchanges))
+    kept.agent_name = ""
+    kept.content_redacted = tape.content_redacted
+    kept.request_urls = [_bare_url(url) for url in kept.request_urls]
+    matcher = tape.provenance.get("matcher_name")
+    if matcher:
+        kept.provenance = {"matcher_name": matcher}
+    return kept
+
+
 def add_case(directory: str | os.PathLike[str], case: dict[str, Any], tape: Tape) -> Path:
     """Append ``case`` (without its ``tape``/``tape_digest`` keys) to a dataset,
-    creating it if absent. An existing dataset is validated first and is never
+    creating it if absent. Only a minimised copy of ``tape`` is saved, and
+    ``tape_digest`` is that copy's digest. An existing dataset is validated first and is never
     rewritten if it is invalid. Returns the ``dataset.json`` path."""
     root = Path(directory).resolve()
     target = root / _DATASET_FILE
@@ -370,8 +414,9 @@ def add_case(directory: str | os.PathLike[str], case: dict[str, Any], tape: Tape
     if any(c.id == case["id"] for c in existing):
         raise EvalDatasetError(f"case id {case['id']!r} already exists in {target}")
 
+    tape = _minimise_tape(tape)
     digest = tape.digest()
-    relative = f"tapes/{digest}.tape.sqlite"
+    relative = f"tapes/{digest}.tape"
     entry = {**case, "tape": relative, "tape_digest": digest}
     _check_fields(entry)
     _check_tape(entry["id"], tape, digest, entry["start_step"])
@@ -583,7 +628,11 @@ def run_dataset(
                 diverged = find_divergence(exc)
                 if diverged is not None:
                     divergences += 1
-                    error = f"prefix divergence: {diverged}"
+                    error = (
+                        f"prefix divergence: {diverged} (start_step > 0 needs the agent to "
+                        "rebuild the same prefix requests; for a prompt change use "
+                        "start_step 0, e.g. 'eval propose --step 0')"
+                    )
                 else:
                     error = f"{type(exc).__name__}: {exc}"
             finally:
@@ -713,8 +762,10 @@ def compare_reports(baseline: EvalReport, candidate: EvalReport, *, fdr_q: float
     """Per-case Fisher tests and an overall sign test in one BH family.
 
     A test joins the family only if its smallest attainable p is ``<= fdr_q``,
-    which depends on sample sizes and not on the pass/fail split. Cases that are
-    untrustworthy on either side are excluded.
+    which depends on sample sizes and not on the pass/fail split. Each test counts
+    successes out of ``k``, so an undefined trial counts against the version that
+    had it. Cases that are untrustworthy (mostly undefined) on either side are
+    excluded.
     """
     check_comparable(
         baseline,
@@ -736,10 +787,10 @@ def compare_reports(baseline: EvalReport, candidate: EvalReport, *, fdr_q: float
             continue
         comparison = CaseComparison(
             id=new.id,
-            baseline=f"{base.successes}/{base.valid}",
-            candidate=f"{new.successes}/{new.valid}",
-            p_value=_fisher_worse(base.successes, base.valid, new.successes, new.valid),
-            in_family=_fisher_min_p(base.valid, new.valid) <= fdr_q,
+            baseline=f"{base.successes}/{base.k}",
+            candidate=f"{new.successes}/{new.k}",
+            p_value=_fisher_worse(base.successes, base.k, new.successes, new.k),
+            in_family=_fisher_min_p(base.k, new.k) <= fdr_q,
         )
         cases.append(comparison)
         if comparison.in_family:
@@ -789,7 +840,7 @@ def sample_size_problem(
     Checked before any trial (and so before any spend).
     """
     if baseline is not None:
-        per_case = any(_fisher_min_p(c.valid, k) <= fdr_q for c in baseline.cases if c.valid)
+        per_case = _fisher_min_p(k, k) <= fdr_q
         if not per_case and 0.5**n_cases > fdr_q:
             needed_k = next((i for i in range(1, 200) if _fisher_min_p(i, i) <= fdr_q), None)
             needed_n = next((i for i in range(1, 2000) if 0.5**i <= fdr_q), None)

@@ -2554,6 +2554,7 @@ def eval_run(
     Exit codes: 0 passed or report-only, 1 significant regression, pass rate
     below the threshold or an error, 2 usage error, 3 inconclusive.
     """
+    import math
     import os
 
     import httpx2
@@ -2567,6 +2568,13 @@ def eval_run(
         raise typer.BadParameter("--confidence must be in (0, 1)")
     if not 0.0 < fdr_q < 1.0:
         raise typer.BadParameter("--fdr-q must be in (0, 1)")
+    if not math.isfinite(budget) or budget < 0:
+        raise typer.BadParameter("--budget must be a finite number >= 0")
+    if output is not None:
+        # Checked now so a bad path cannot lose the report after the money is spent.
+        target = output if output.exists() else output.parent
+        if output.is_dir() or not output.parent.is_dir() or not os.access(target, os.W_OK):
+            raise typer.BadParameter(f"--output {output} is not a writable file path")
     try:
         method = CIMethod(ci_method)
     except ValueError as exc:
@@ -2744,8 +2752,13 @@ def eval_propose(
     if case["recorded_verdict"]:
         _err("warning: the recorded run PASSES this oracle")
     _err(
-        "note: the tape's recorded prompts and responses were copied into the dataset; "
-        "check them for secrets before committing"
+        "note: saved to the dataset: every exchange's request and response body verbatim "
+        "(prompts, tool results and outputs; a canonicalizing matcher's request also holds "
+        "URL query values and matched headers), response status and content type, request "
+        "URLs without query, fragment or userinfo, the matcher name and boundary label, and "
+        "in dataset.json the run id, blame numbers, oracle, expected behavior and input. "
+        "Nondeterminism draws and tool-exchange frames are not copied. Nothing is "
+        "redacted: check these files for secrets before committing"
     )
 
 

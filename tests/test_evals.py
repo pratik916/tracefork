@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import subprocess
 from pathlib import Path
 
 import httpx2
 import pytest
+import zstandard as zstd
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
 from tracefork import evals
@@ -17,6 +20,7 @@ from tracefork.transport import TraceforkTransport
 
 SUCCESS = make_text_response("SUCCESS done")
 FAILURE = make_text_response("FAIL done")
+REPO = Path(__file__).resolve().parents[1]
 ORACLE = {"type": "string_match", "success_re": "SUCCESS", "failure_re": "FAIL"}
 
 
@@ -235,6 +239,7 @@ def test_undefined_trials(tmp_path, agent, response, divergences, error):
     case = run(tmp_path, agent, scripted(response)).cases[0]
     assert (case.valid, case.undefined, case.divergences) == (0, 3, divergences)
     assert error in case.first_error
+    assert ("start_step 0" in case.first_error) == bool(divergences)
     assert not case.passed and not case.trustworthy
 
 
@@ -326,6 +331,112 @@ def test_sample_size_problem_and_warning():
     assert "at least" in message
     big = report_of([5] * 30)
     assert "undetectable" in evals.detection_warning(evals.compare_reports(big, big, fdr_q=0.1))
+
+
+def test_undefined_trials_count_against_their_version():
+    broken = report_of([5], k=10, valid=5)
+    result = evals.compare_reports(report_of([10], k=10), broken, fdr_q=0.1)
+    assert result.cases[0].candidate == "5/10"
+    assert result.cases[0].regressed
+    # the same rule on the baseline side: its crashes are not held against the candidate
+    fixed = evals.compare_reports(broken, report_of([10], k=10), fdr_q=0.1)
+    assert fixed.cases[0].baseline == "5/10" and not fixed.regressed
+
+
+def test_sample_size_uses_k_not_valid_trials():
+    baseline = report_of([2], k=3, valid=2)
+    assert (
+        evals.sample_size_problem(n_cases=1, k=3, baseline=baseline, min_pass_rate=None, fdr_q=0.06)
+        is None
+    )
+
+
+def test_case_verdict_uses_the_q_value_not_the_raw_p():
+    result = evals.compare_reports(report_of([5, 5, 5]), report_of([2, 5, 5]), fdr_q=0.1)
+    worse = result.cases[0]
+    assert worse.in_family and worse.p_value <= 0.1 < worse.q_value
+    assert not worse.regressed and not result.regressed
+
+
+# ── what a saved case holds ─────────────────────────────────────────────────
+
+
+def _saved_content(root: Path) -> bytes:
+    """Every byte a dataset holds, including SQLite cells and decompressed blobs."""
+    chunks = []
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        raw = path.read_bytes()
+        chunks.append(raw)
+        if not raw.startswith(b"SQLite format 3"):
+            continue
+        con = sqlite3.connect(path)
+        try:
+            for (table,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                for row in con.execute(f'SELECT * FROM "{table}"'):
+                    for cell in row:
+                        data = cell if isinstance(cell, bytes) else str(cell).encode()
+                        if data.startswith(zstd.FRAME_HEADER):
+                            data = zstd.ZstdDecompressor().decompress(data)
+                        chunks.append(data)
+        finally:
+            con.close()
+    return b"\n".join(chunks)
+
+
+def test_saved_case_holds_only_what_a_run_uses(tmp_path):
+    tape = recorded_tape()
+    tape.draws = [("env", "SECRET-env"), ("read_file", "SECRET-file")]
+    tape.tool_exchanges = [(b"SECRET-tool-request", b"SECRET-tool-response")]
+    tape.request_urls = [
+        "https://SECRET-user:SECRET-password@api.example.test:8443/v1/messages"
+        "?key=SECRET-query#SECRET-fragment"
+    ] * 2
+    tape.agent_name = "SECRET-agent"
+    tape.provenance = {"matcher_name": "identity", "git_sha": "SECRET-provenance"}
+    make_dataset(tmp_path, tape=tape)
+
+    content = _saved_content(tmp_path)
+    assert b"next after plan" in content  # the check does see inside compressed blobs
+    assert b"SECRET" not in content
+    saved = evals.load_dataset(tmp_path).cases[0].tape
+    assert saved.exchanges == tape.exchanges
+    assert saved.request_urls == ["https://api.example.test:8443/v1/messages"] * 2
+    assert saved.provenance == {"matcher_name": "identity"}
+    assert not saved.draws and not saved.tool_exchanges
+    assert run(tmp_path).cases[0].passed
+
+
+def test_add_refuses_a_content_redacted_tape(tmp_path):
+    tape = recorded_tape()
+    tape.content_redacted = True
+    with pytest.raises(evals.EvalDatasetError, match="content-redacted"):
+        evals.add_case(tmp_path, case_dict(), tape)
+    assert not (tmp_path / "dataset.json").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file modes")
+def test_unopenable_tape_is_not_called_corrupt(tmp_path):
+    make_dataset(tmp_path)
+    tapes = tmp_path / "tapes"
+    tapes.chmod(0o500)
+    try:
+        with pytest.raises(evals.EvalDatasetError, match="cannot open tape") as caught:
+            evals.load_dataset(tmp_path)
+    finally:
+        tapes.chmod(0o700)
+    assert "corrupt" not in str(caught.value)
+
+
+def test_saved_tapes_are_not_git_ignored(tmp_path):
+    make_dataset(tmp_path / "evals")
+    (tmp_path / ".gitignore").write_text((REPO / ".gitignore").read_text())
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    saved = [str(p) for p in (tmp_path / "evals").rglob("*") if p.is_file()]
+    assert len(saved) == 2
+    ignored = subprocess.run(
+        ["git", "-C", str(tmp_path), "check-ignore", *saved], capture_output=True, text=True
+    )
+    assert (ignored.returncode, ignored.stdout) == (1, "")
 
 
 # ── budget ──────────────────────────────────────────────────────────────────

@@ -134,16 +134,26 @@ uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --baseline 
 ```
 
 `propose` reads the results `blame` already stored ($0) and writes a **draft**; `run` skips
-drafts. It copies the tape's recorded prompts and responses into the dataset, so check them
-for secrets before committing.
+drafts. The dataset gets a minimised copy of the tape: request and response bodies, response
+status and content type, request URLs without query, fragment or userinfo, the matcher name
+and the boundary label. Nondeterminism draws (environment values, file contents) and
+tool-exchange frames are left out. Bodies are **not** redacted (prefix matching needs them,
+and a canonicalizing matcher's request body also holds URL query values and matched headers),
+so a human has to check them, and `dataset.json`, for secrets before committing.
+Content-redacted tapes are refused.
 
 `run` re-executes the agent: exchanges before the case's `start_step` come from the tape,
 later calls are fresh, and the last response is graded (`string_match` or `field_diff`).
+A case with `start_step` above 0 only works while the agent rebuilds the same prefix
+requests; to evaluate a prompt change, use `start_step` 0 (`eval propose --step 0`).
 The agent is `fn(client)`, or `fn(client, input)` when the case has an `input`. Instead of
 `--live`, `--transport pkg.mod:factory` supplies `factory(case_id, trial)` returning an
 `httpx2` transport, priced at $0.
 
-A case passes only if all `--k` trials succeed; the pass rate is a CI over cases.
+A case passes only if all `--k` trials succeed; the pass rate is a CI over cases. An
+undefined trial (crash, divergence, no fresh call, ambiguous grade) is not a success: the
+comparison counts successes out of `--k`, so it counts against the version that had it. A
+case with fewer than half its trials valid on either side is excluded and inconclusive.
 `--baseline` runs a one-sided Fisher exact test per case plus a sign test over cases, in one
 Benjamini-Hochberg family (`--fdr-q`). `--min-pass-rate` gates on the CI. `--live` is
 estimated before the first trial and re-checked between trials, so one runaway trial can

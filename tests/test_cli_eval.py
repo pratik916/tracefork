@@ -119,6 +119,76 @@ def test_live_over_budget_and_missing_key(dataset, monkeypatch):
     assert over.exit_code == 1 and "exceeds budget" in over.output
 
 
+_calls: list[int] = []
+
+
+def flaky_agent(client):
+    _calls.append(1)
+    if len(_calls) % 2 == 0:
+        raise RuntimeError("crashed")
+    return two_step_agent(client)
+
+
+def test_partial_crashes_against_a_clean_baseline_fail_the_gate(dataset, tmp_path):
+    base = tmp_path / "base.json"
+    assert run_cli(dataset, *GOOD, "--k", "10", "--output", str(base)).exit_code == 0
+    _calls.clear()
+    args = [*GOOD, "--k", "10", "--baseline", str(base)]
+    result = run_cli(dataset, *args, agent="tests.test_cli_eval:flaky_agent")
+    assert result.exit_code == 1, result.output
+    assert "significant regression" in result.output
+
+
+def test_straddling_threshold_is_inconclusive(tmp_path):
+    dataset = make_dataset(tmp_path, *[case_dict(id=f"c{i}") for i in range(4)])
+    args = ["--transport", "tests.test_cli_eval:one_bad_transport", "--min-pass-rate", "0.5"]
+    result = run_cli(dataset, *args)
+    assert result.exit_code == 3 and "straddles" in result.output
+
+
+def one_bad_transport(case_id, trial):
+    return ScriptedFakeLLM([FAILURE if case_id == "c0" else SUCCESS])
+
+
+@pytest.fixture
+def fake_live(monkeypatch):
+    """A fake HTTP transport for --live; returns the transports constructed."""
+    built: list[ScriptedFakeLLM] = []
+
+    def transport():
+        built.append(ScriptedFakeLLM([SUCCESS]))
+        return built[-1]
+
+    monkeypatch.setattr(httpx2, "HTTPTransport", transport)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fake")
+    return built
+
+
+def test_live_run(dataset, tmp_path, fake_live):
+    out = tmp_path / "live.json"
+    result = run_cli(dataset, "--live", "--output", str(out))
+    assert result.exit_code == 0, result.output
+    assert "Eval estimate" in result.output
+    report = json.loads(out.read_text())
+    assert (report["mode"], report["cases_passed"]) == ("live", 1)
+    assert report["spend_usd"] > 0
+    assert [len(t.requests_received) for t in fake_live] == [1] * 5
+
+
+@pytest.mark.parametrize("where", ["missing/report.json", "."])
+def test_unwritable_output_stops_before_any_trial(dataset, tmp_path, fake_live, where):
+    result = run_cli(dataset, "--live", "--output", str(tmp_path / where))
+    assert result.exit_code == 2 and "--output" in result.output
+    assert not fake_live
+
+
+@pytest.mark.parametrize("budget", ["nan", "inf", "-1"])
+def test_bad_budget_is_a_usage_error(dataset, fake_live, budget):
+    result = run_cli(dataset, "--live", "--budget", budget)
+    assert result.exit_code == 2 and "--budget" in result.output
+    assert not fake_live
+
+
 # ── propose ─────────────────────────────────────────────────────────────────
 
 
