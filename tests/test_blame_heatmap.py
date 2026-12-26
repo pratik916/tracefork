@@ -204,3 +204,17 @@ def test_server_get_run_includes_causal_edges(tmp_path):
     body = resp.json()
     assert body["causal_edges"] == expected
     assert "branches" in body
+
+
+def test_a_necessary_and_sufficient_node_has_its_own_ring():
+    """`-necessary` and `-sufficient` both set `stroke` at equal specificity, so
+    without a compound rule the later one erases the necessary ring."""
+    css = (Path(__file__).resolve().parent.parent / "web" / "report.html").read_text(
+        encoding="utf-8"
+    )
+    selector = ".forktree-node-necessary.forktree-node-sufficient {"
+    assert selector in css
+    rule = css[css.index(selector) : css.index("}", css.index(selector))]
+    assert "stroke: var(--yellow)" in rule
+    assert "stroke-dasharray" in rule
+    assert css.index(selector) > css.index(".forktree-node-sufficient { stroke: var(--muted)")

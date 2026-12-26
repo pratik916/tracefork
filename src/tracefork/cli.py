@@ -1335,16 +1335,17 @@ def report(
     blame_report: Path = typer.Option(  # noqa: B008
         None,
         "--blame-report",
-        help="Optional blame_<run_id>.json (from `tracefork blame`) to embed "
-        "per-step trust flags (divergence rate, UNDEFINED trial counts) in the report",
+        help="Optional blame_<run_id>.json (from `tracefork blame`) to use instead of "
+        "the run's stored blame results; it also carries per-step trust flags "
+        "(divergence rate, UNDEFINED trial counts) the store does not keep",
     ),
     shapley_report: Path = typer.Option(  # noqa: B008
         None,
         "--shapley-report",
         help="Optional shapley_<run_id>.json (step_index-keyed ShapleyResult "
         "fields: necessity/necessity_score/sufficiency/sufficiency_score/"
-        "shapley_value) to embed a per-step necessity/sufficiency quadrant "
-        "badge in the report's Timeline panel",
+        "shapley_value) to use instead of the run's stored Shapley results for the "
+        "Timeline panel's necessity/sufficiency badges",
     ),
     branch_details_cap_bytes: int | None = typer.Option(
         None,
@@ -1361,12 +1362,21 @@ def report(
     When loaded via `run_id` (from `store`), the run's saved branches are
     looked up and embedded as the report's fork-tree panel data, together
     with the run's persisted causal edges (`tracefork blame`'s saved
-    blame/Shapley results, a free read — no recompute) and each branch's
-    full delta-tape detail, so the fork tree's causal highlighting and
-    click-to-inspect work with zero live server. A branch whose cited fork
+    blame/Shapley results, a free read — no recompute, shown in the Blame
+    panel and Timeline badges) and each branch's full delta-tape detail, so
+    the fork tree's causal highlighting and click-to-inspect work with zero
+    live server. A branch whose cited fork
     point has drifted since it was forked is surfaced as an explicit
     `{"error": "fork_point_drift", ...}` marker rather than aborting the
-    whole report. The `--tape` path has no
+    whole report.
+
+    `--blame-report`/`--shapley-report` take precedence over the stored
+    results of their own method. Stored blame rows keep no trial counts or
+    trust flags, so without a file the Blame panel omits them, as `serve`
+    does. A file changes the Blame panel and badges only: the fork tree's
+    causal highlighting keeps using the stored edges.
+
+    The `--tape` path has no
     store to look any of this up in — an honest, documented scope limit:
     those reports render an empty fork tree rather than a silently-populated
     one.
@@ -1374,7 +1384,11 @@ def report(
     import json as _json
 
     from tracefork.cost_profile import compute_cost_profile, cost_profile_to_dict
-    from tracefork.report import DEFAULT_BRANCH_DETAILS_CAP_BYTES, _tape_to_data, generate_report
+    from tracefork.report import (
+        DEFAULT_BRANCH_DETAILS_CAP_BYTES,
+        _run_report_fields,
+        generate_report,
+    )
 
     effective_branch_details_cap_bytes = (
         branch_details_cap_bytes
@@ -1382,40 +1396,14 @@ def report(
         else DEFAULT_BRANCH_DETAILS_CAP_BYTES
     )
 
-    branches: list[dict[str, Any]] | None = None
-    nested_branches: list[dict[str, Any]] | None = None
-    causal_edges: list[dict[str, Any]] | None = None
-    branch_details: dict[str, dict[str, Any]] | None = None
-    causal_closure: list[dict[str, Any]] | None = None
-    report_run_id: str | None = None
     if tape_path:
         tape = _load_tape_or_exit(tape_path)
+        fields: dict[str, Any] = {"cost_profile": cost_profile_to_dict(compute_cost_profile(tape))}
     elif run_id:
-        from tracefork.store import ForkPointDriftError
-
         db = _open_store_or_exit(store)
         try:
             tape = _load_run_or_exit(db, run_id, str(store))
-            branches = db.list_branches(run_id)
-            nested_branches = db.nested_branches(run_id)
-            causal_edges = db.causal_edges_for_run(run_id)
-            causal_closure = db.causal_closure(run_id)
-            report_run_id = run_id
-            branch_details = {}
-            for b in branches:
-                bid = b["branch_id"]
-                try:
-                    branch = db.load_branch(bid)
-                except ForkPointDriftError as exc:
-                    branch_details[bid] = {"error": "fork_point_drift", "detail": str(exc)}
-                    continue
-                branch_details[bid] = {
-                    **_tape_to_data(branch["delta_tape"]),
-                    "divergence_step": branch["divergence_step"],
-                    "mutation_desc": branch["mutation_desc"],
-                    "branch_digest": branch["branch_digest"],
-                    "parent_run_id": branch["parent_run_id"],
-                }
+            fields = _run_report_fields(db, run_id, tape)
         finally:
             db.close()
     else:
@@ -1430,32 +1418,21 @@ def report(
         result = _verify_for_artifact_or_exit(tape, agent_fn, matcher_spec)
         replay_data = verification_result_to_dict(result)
 
-    blame_dict = None
+    # An explicit file replaces the store's results for its method, even when empty.
     if blame_report is not None:
         blame_data = _json.loads(blame_report.read_text(encoding="utf-8"))
-        blame_dict = {r["step_index"]: r for r in blame_data.get("results", [])}
+        fields["blame"] = {r["step_index"]: r for r in blame_data.get("results", [])}
 
-    shapley_dict = None
     if shapley_report is not None:
         shapley_data = _json.loads(shapley_report.read_text(encoding="utf-8"))
-        shapley_dict = {r["step_index"]: r for r in shapley_data.get("results", [])}
-
-    cost_profile_dict = cost_profile_to_dict(compute_cost_profile(tape))
+        fields["shapley"] = {r["step_index"]: r for r in shapley_data.get("results", [])}
 
     generate_report(
         tape,
         output,
-        blame=blame_dict,
         replay=replay_data,
-        branches=branches,
-        nested_branches=nested_branches,
-        causal_edges=causal_edges,
-        branch_details=branch_details,
-        shapley=shapley_dict,
-        cost_profile=cost_profile_dict,
-        causal_closure=causal_closure,
-        run_id=report_run_id,
         branch_details_cap_bytes=effective_branch_details_cap_bytes,
+        **fields,
     )
     typer.echo(f"Report written to {output}")
     _print_trust_lines(tape)

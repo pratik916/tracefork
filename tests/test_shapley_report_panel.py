@@ -5,11 +5,14 @@ the Timeline panel (no new panel)."""
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
 import anthropic
 import httpx2
+import pytest
 from typer.testing import CliRunner
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
@@ -136,3 +139,44 @@ def test_report_html_ships_shapley_badge_wiring():
         content = out.read_text()
         assert "shapleyQuadrantHtml" in content
         assert "shapley-badge" in content
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_quadrant_tooltip_shows_scores_and_omits_unrecorded_ones(tmp_path):
+    """A NULL score (a row saved before the store kept scores) is left out, not
+    shown as `(?)`; a score of 0 is a real score."""
+    html = (Path(__file__).resolve().parent.parent / "web" / "report.html").read_text(
+        encoding="utf-8"
+    )
+    escapes = [line for line in html.splitlines() if line.startswith("function escape")]
+    start = html.index("function shapleyQuadrantHtml(")
+    function = html[start : html.index("\n}", start) + 2]
+    rows = [
+        {"necessity_score": 0.75, "sufficiency_score": 0.25},
+        {"necessity_score": None, "sufficiency_score": None},
+        {"necessity_score": 0, "sufficiency_score": 0},
+        {},
+    ]
+    script = "\n".join(
+        [
+            *escapes,
+            function,
+            f"const rows = {json.dumps(rows)};",
+            "const titles = rows.map(r => shapleyQuadrantHtml("
+            '{ necessity: true, sufficiency: true, ...r }).match(/title="([^"]*)"/)[1]);',
+            "console.log(JSON.stringify(titles));",
+        ]
+    )
+    path = tmp_path / "tooltip.js"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        [shutil.which("node"), str(path)], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    bare = "necessity=true · sufficiency=true"
+    assert json.loads(result.stdout) == [
+        "necessity=true (0.750) · sufficiency=true (0.250)",
+        bare,
+        "necessity=true (0.000) · sufficiency=true (0.000)",
+        bare,
+    ]
