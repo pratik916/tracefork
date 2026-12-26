@@ -15,14 +15,14 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import sqlite3
-import struct
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import typer
-import zstandard
+import typer.core
 
 from tracefork.config import TraceforkConfig
 
@@ -90,7 +90,50 @@ __all__ = [
     "session_serve",
 ]
 
-app = typer.Typer(name="tracefork", help="Time-travel debugger for AI agents.")
+
+def _exit_on_storage_error(exc: BaseException, what: str) -> None:
+    """Print one line naming `what` and exit 1 if `exc` says a tape or store file
+    cannot be read. Otherwise return, so the caller re-raises: a programming
+    error keeps its traceback."""
+    from tracefork.tape import CorruptTapeError
+
+    if isinstance(exc, sqlite3.OperationalError):
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if code == sqlite3.SQLITE_ERROR and not re.match(r"no such (table|column)", str(exc)):
+            return  # our own SQL is wrong
+        damaged = code in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+    elif type(exc) is sqlite3.DatabaseError or isinstance(exc, CorruptTapeError):
+        damaged = True
+    elif isinstance(exc, OSError):
+        damaged = False
+    else:
+        return
+    problem = "corrupt or truncated" if damaged else "cannot open"
+    _err(" ".join(f"{problem} {what} ({exc})".split()))
+    raise typer.Exit(1) from exc
+
+
+class _StorageErrorGroup(typer.core.TyperGroup):
+    """Turns a storage error no command handled into one line and exit 1. Only
+    errors raised inside the storage modules count: an agent's own sqlite3 or
+    file error keeps its traceback."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except (sqlite3.DatabaseError, OSError, ValueError) as exc:
+            tb = exc.__traceback__
+            while tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+            module = tb.tb_frame.f_globals.get("__name__") if tb is not None else None
+            if module in ("tracefork.tape", "tracefork.store"):
+                _exit_on_storage_error(exc, "tape or store")
+            raise
+
+
+app = typer.Typer(
+    name="tracefork", help="Time-travel debugger for AI agents.", cls=_StorageErrorGroup
+)
 
 # Module-level so `TRACEFORK_DB_PATH`/`TRACEFORK_BUDGET_USD` (if set) become the
 # CLI's own option defaults below; unset (the common case), these equal today's
@@ -334,35 +377,50 @@ def _fork_matcher_or_exit(tape: Tape, spec: str | None) -> RequestMatcher | None
     return matcher
 
 
-# Every way a truncated/bit-corrupted tape (disk corruption, a crash
-# mid-write outside the checkpoint path, a hand-edited file, or a mistyped
-# path) can raise on `Tape.load`/`Tape.from_bytes` -- caught by both
-# `_load_tape_or_exit` and `_load_run_or_exit` below so either surfaces one
-# clean stderr line + exit 1 instead of a raw traceback into `zstandard`/
-# `json`/`struct`/`sqlite3`'s internals (tracefork-sis.32).
-_CORRUPT_TAPE_EXCEPTIONS: tuple[type[Exception], ...] = (
-    sqlite3.OperationalError,
-    FileNotFoundError,
-    zstandard.ZstdError,
-    json.JSONDecodeError,
-    struct.error,
-)
+def _require_store_or_exit(path: Path) -> None:
+    """Exit 1 unless `path` holds a tracefork store. Read-only, so another
+    application's database does not gain our tables."""
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            con.execute("SELECT run_id, tape_bytes FROM tapes LIMIT 0")
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as exc:
+        if re.match(r"no such (table|column)", str(exc)):
+            _err(f"{str(path)!r} is not a tracefork store ({exc})")
+            raise typer.Exit(1) from exc
+        _exit_on_storage_error(exc, f"store at {str(path)!r}")
+        raise
+
+
+def _open_store_or_exit(path: Path, *, create: bool = False) -> TapeStore:
+    """Open a store, or print one line and exit 1. A missing path is an error
+    unless `create` is set."""
+    from tracefork.store import TapeStore
+
+    if path.exists():
+        _require_store_or_exit(path)
+    elif not create:
+        _err(f"No store found at {path}")
+        raise typer.Exit(1)
+    try:
+        return TapeStore(str(path))
+    except (sqlite3.DatabaseError, OSError) as exc:
+        _exit_on_storage_error(exc, f"store at {str(path)!r}")
+        raise
 
 
 def _load_tape_or_exit(path: Path) -> Tape:
-    """Load a single `.tape.sqlite` file, or print an actionable stderr
-    message and exit 1 instead of letting `sqlite3.OperationalError` (no such
-    file), `FileNotFoundError` (a mistyped path -- see `Tape.load`), or a
-    truncated/bit-corrupted tape (`zstandard.ZstdError`, `json.JSONDecodeError`,
-    `struct.error` -- disk corruption, a crash mid-write, a hand-edited file)
-    surface as a raw traceback."""
+    """Load a single `.tape.sqlite` file, or print one line and exit 1 for a
+    missing, unreadable, truncated or tampered file (see `_storage_error`)."""
     from tracefork.tape import Tape
 
     try:
         return Tape.load(str(path))
-    except _CORRUPT_TAPE_EXCEPTIONS as exc:
-        _err(f"corrupt or truncated tape at {str(path)!r} ({exc})")
-        raise typer.Exit(1) from exc
+    except (sqlite3.DatabaseError, OSError, ValueError) as exc:
+        _exit_on_storage_error(exc, f"tape at {str(path)!r}")
+        raise
 
 
 def _load_run_or_exit(db: TapeStore, run_id: str, store_path: str) -> Tape:
@@ -377,9 +435,9 @@ def _load_run_or_exit(db: TapeStore, run_id: str, store_path: str) -> Tape:
             f"'tracefork query --store {store_path} --cmd \"tree\"' to list runs"
         )
         raise typer.Exit(1) from exc
-    except _CORRUPT_TAPE_EXCEPTIONS as exc:
-        _err(f"corrupt or truncated tape for run {run_id!r} in {store_path!r} ({exc})")
-        raise typer.Exit(1) from exc
+    except (sqlite3.DatabaseError, ValueError) as exc:
+        _exit_on_storage_error(exc, f"tape for run {run_id!r} in {store_path!r}")
+        raise
 
 
 def _trial_progress_printer(label: str) -> Callable[[int, int], None]:
@@ -654,13 +712,8 @@ def _run_store_fsck(store_path: Path) -> None:
     decode or a branch's parent can't resolve (orphaned parent); never
     mutates the store."""
     from tracefork.fsck import store_fsck
-    from tracefork.store import TapeStore
 
-    if not store_path.exists():
-        _err(f"No store found at {store_path}")
-        raise typer.Exit(1)
-
-    db = TapeStore(str(store_path))
+    db = _open_store_or_exit(store_path)
     try:
         result = store_fsck(db)
     finally:
@@ -712,9 +765,8 @@ def fork(
     from tracefork.boundary_guard import ConfinementSpec
     from tracefork.confinement_diagnostics import diagnose_confinement
     from tracefork.fork import BranchSpec, ForkEngine
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         parent_tape = _load_run_or_exit(db, run_id, str(store))
 
@@ -841,7 +893,6 @@ def coalition_fork(
     from tracefork.boundary_guard import ConfinementSpec
     from tracefork.confinement_diagnostics import diagnose_confinement
     from tracefork.fork import CoalitionSpec, ForkEngine, StepIntervention
-    from tracefork.store import TapeStore
 
     interventions = []
     for spec in intervene:
@@ -866,7 +917,7 @@ def coalition_fork(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         parent_tape = _load_run_or_exit(db, run_id, str(store))
 
@@ -965,9 +1016,8 @@ def diff(
     one step (--step). Reuses `divergence.py`'s structural-diff primitive,
     walked over a range of steps -- see `diff.py`."""
     from tracefork.diff import branch_diff, tape_diff
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         if step is not None:
             tape_a = _load_run_or_exit(db, id_a, str(store))
@@ -1030,9 +1080,8 @@ def converge(
     producing byte-identical continuations again? Reuses `fork.py`'s
     per-exchange fingerprint -- see `convergence.py`."""
     from tracefork.convergence import find_reconvergence
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         branch_a = _load_branch_or_exit(db, branch_id_a, str(store))
         branch_b = _load_branch_or_exit(db, branch_id_b, str(store))
@@ -1091,9 +1140,8 @@ def conflicts(
     logic. Exits 1 iff a conflict is found, else 0.
     """
     from tracefork.effects import diff_effects
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         branch_a = _load_branch_or_exit(db, branch_id_a, str(store))
         branch_b = _load_branch_or_exit(db, branch_id_b, str(store))
@@ -1181,9 +1229,8 @@ def settlement_diff(
     import json as _json
 
     from tracefork.settlement import branch_settlement_diff, to_settlement_json
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         parent_tape = _load_run_or_exit(db, run_id, str(store))
         branch_row = _load_branch_or_exit(db, branch_id, str(store))
@@ -1293,9 +1340,9 @@ def report(
     if tape_path:
         tape = _load_tape_or_exit(tape_path)
     elif run_id:
-        from tracefork.store import ForkPointDriftError, TapeStore
+        from tracefork.store import ForkPointDriftError
 
-        db = TapeStore(str(store))
+        db = _open_store_or_exit(store)
         try:
             tape = _load_run_or_exit(db, run_id, str(store))
             branches = db.list_branches(run_id)
@@ -1419,9 +1466,7 @@ def receipt(
     if tape_path:
         tape = _load_tape_or_exit(tape_path)
     elif run_id:
-        from tracefork.store import TapeStore
-
-        db = TapeStore(str(store))
+        db = _open_store_or_exit(store)
         try:
             tape = _load_run_or_exit(db, run_id, str(store))
         finally:
@@ -1609,7 +1654,13 @@ def serve(
         _err(f"invalid {source}: {exc}")
         raise typer.Exit(1) from exc
 
-    init_store(str(store))
+    if store.exists():  # a checkpoint-only live tail needs no store
+        _require_store_or_exit(store)
+    try:
+        init_store(str(store))
+    except (sqlite3.DatabaseError, OSError) as exc:
+        _exit_on_storage_error(exc, f"store at {str(store)!r}")
+        raise
     init_fork_allowlist(allowlist)
     init_checkpoint_dirs([*parse_checkpoint_dirs_env(), *allow_checkpoint_dir])
     typer.echo(f"  tracefork serve → http://127.0.0.1:{port}")
@@ -1672,7 +1723,6 @@ def blame(
     from tracefork import narrative
     from tracefork.blame import BlameEngine, BudgetGovernor, CIMethod, Oracle, StringMatchOracle
     from tracefork.fork import MissingCredentialError
-    from tracefork.store import TapeStore
     from tracefork.wire import make_text_response
 
     try:
@@ -1680,7 +1730,7 @@ def blame(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         tape = _load_run_or_exit(db, run_id, str(store))
 
@@ -2078,9 +2128,7 @@ def export(
     if tape_path:
         tape = _load_tape_or_exit(tape_path)
     elif run_id:
-        from tracefork.store import TapeStore
-
-        db = TapeStore(str(store))
+        db = _open_store_or_exit(store)
         try:
             tape = _load_run_or_exit(db, run_id, str(store))
         finally:
@@ -2186,9 +2234,8 @@ def bundle_export(
     direction.
     """
     from tracefork.bundle import export_bundle
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         result = export_bundle(db, run_id, str(output))
     except KeyError as exc:
@@ -2219,13 +2266,14 @@ def bundle_import(
     bundle-export` for the reverse direction.
     """
     from tracefork.bundle import import_bundle
-    from tracefork.store import ForkPointDriftError, TapeConflictError, TapeStore
+    from tracefork.store import ForkPointDriftError, TapeConflictError
 
     if not bundle_path.exists():
         _err(f"No bundle found at {bundle_path}")
         raise typer.Exit(1)
 
-    db = TapeStore(str(store))
+    _require_store_or_exit(bundle_path)
+    db = _open_store_or_exit(store, create=True)
     try:
         result = import_bundle(db, str(bundle_path))
     except (TapeConflictError, ForkPointDriftError) as exc:
@@ -2286,8 +2334,6 @@ def prune(
     """
     import datetime as _dt
 
-    from tracefork.store import TapeStore
-
     if dry_run and vacuum:
         _err("Pass at most one of --dry-run or --vacuum (vacuum always mutates the file)")
         raise typer.Exit(1)
@@ -2297,7 +2343,7 @@ def prune(
         cutoff = _dt.datetime.now(_dt.UTC) - _dt.timedelta(days=older_than_days)
         older_than_iso = cutoff.isoformat()
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         report = db.prune(older_than_iso=older_than_iso, run_ids=list(run_id), dry_run=dry_run)
         vacuum_sizes = db.vacuum() if vacuum else None
@@ -2380,7 +2426,7 @@ def proxy(
         if not upstream:
             _err("record mode requires --upstream <base_url>")
             raise typer.Exit(1)
-        tape = Tape.load(str(tape_path)) if tape_path.exists() else Tape()
+        tape = _load_tape_or_exit(tape_path) if tape_path.exists() else Tape()
         record_app = build_record_app(tape, upstream, matcher=m)
 
         typer.echo(f"\n  tracefork proxy record -> http://127.0.0.1:{port} -> {upstream}")
@@ -2396,7 +2442,7 @@ def proxy(
     if not tape_path.exists():
         _err(f"No tape found at {tape_path}")
         raise typer.Exit(1)
-    tape = Tape.load(str(tape_path))
+    tape = _load_tape_or_exit(tape_path)
     replay_app = build_replay_app(tape, matcher=m)
     typer.echo(f"\n  tracefork proxy replay -> http://127.0.0.1:{port}")
     typer.echo(f"  tape: {tape_path} ({len(tape.exchanges)} exchange(s))\n")
@@ -2515,9 +2561,8 @@ def corpus_blame(
         corpus_report_to_dict,
         detect_regressions,
     )
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         index = build_corpus_blame_index(db, top_n=top_n)
         flags = detect_regressions(
@@ -2619,7 +2664,6 @@ def tournament(
 
     from tracefork.blame import BudgetExceededError, CIMethod, StringMatchOracle, fisher_min_p
     from tracefork.fork import MissingCredentialError
-    from tracefork.store import TapeStore
     from tracefork.tournament import TournamentEngine, Variant
     from tracefork.wire import make_text_response
 
@@ -2628,7 +2672,7 @@ def tournament(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         tape = _load_run_or_exit(db, run_id, str(store))
     finally:
@@ -2792,10 +2836,10 @@ def locate(
         _print_locate_receipt(heading, hit, branch_id=None, depth=None)
         raise typer.Exit(0 if hit is not None else 1)
 
-    from tracefork.store import ForkPointDriftError, TapeStore
+    from tracefork.store import ForkPointDriftError
 
     heading = f"tracefork locate {value!r} {run_id}"
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         hits = locate_in_lineage(db, run_id, value, follow_lineage=not no_lineage)
     except KeyError as exc:
@@ -2861,9 +2905,8 @@ def query(
     """
     from tracefork.query import QueryError, dispatch
     from tracefork.repl import run_repl
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         if cmd is not None:
             try:
@@ -3081,7 +3124,6 @@ def eval_propose(
     "confirmed" and writes `expected_behavior` in dataset.json.
     """
     from tracefork import evals
-    from tracefork.store import TapeStore
 
     try:
         input_value = json.loads(input_json) if input_json is not None else None
@@ -3091,7 +3133,7 @@ def eval_propose(
     if field is not None:
         oracle = {**oracle, "type": "field_diff", "field_path": field}
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         tape = _load_run_or_exit(db, run_id, str(store))
         edges = db.causal_edges_for_run(run_id)
@@ -3147,9 +3189,8 @@ def branch_descendants_cmd(
 ) -> None:
     """Every branch reachable from RUN_ID via fork-of-fork chains (BFS over
     `branches.parent_run_id`, promoted branches only recursed into)."""
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         descendants = db.branch_descendants(run_id)
     finally:
@@ -3169,9 +3210,8 @@ def branch_ancestors_cmd(
     ),
 ) -> None:
     """Walk RUN_ID's parent_run_id chain upward, nearest-parent-first."""
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         ancestors = db.branch_ancestors(run_id)
     finally:
@@ -3191,9 +3231,8 @@ def branch_siblings_cmd(
     ),
 ) -> None:
     """Every other branch forked from RUN_ID's own parent_run_id."""
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         siblings = db.branch_siblings(run_id)
     finally:
@@ -3228,9 +3267,7 @@ def session_create(
     """
     import sqlite3
 
-    from tracefork.store import TapeStore
-
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         session_id = db.create_session(root_run_id=root_run_id)
     except sqlite3.IntegrityError as exc:
@@ -3265,9 +3302,7 @@ def session_spawn(
     """
     import sqlite3
 
-    from tracefork.store import TapeStore
-
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         edge_id = db.add_spawn_edge(
             session_id=session_id,
@@ -3298,9 +3333,8 @@ def session_show(
 ) -> None:
     """Show a session's root tape and every tape reachable via spawn edges
     (a BFS over `spawn_edges`, see `store.py`'s `session_tapes`)."""
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             session = db.get_session(session_id)
@@ -3352,7 +3386,6 @@ def session_board(
 
     from tracefork import session_replay
     from tracefork.report_session import generate_session_report
-    from tracefork.store import TapeStore
 
     resolved_agent_map = None
     if agent_map is not None:
@@ -3362,7 +3395,7 @@ def session_board(
     from tracefork.replay import AssumedRedactorError, ProvenanceMismatchError
 
     matcher = _load_matcher(matcher_spec)
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             generate_session_report(
@@ -3410,9 +3443,8 @@ def session_cost(
     import json
 
     from tracefork.session_cost import plan_session_fork
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             plan = plan_session_fork(
@@ -3492,7 +3524,6 @@ def session_divergence(
 
     from tracefork import session_replay
     from tracefork.replay import ASSUMED_REDACTOR_NOTE, DriftDoctor
-    from tracefork.store import TapeStore
 
     manifest = json.loads(agents_manifest.read_text(encoding="utf-8"))
     agent_fns = session_replay.resolve_agent_manifest(manifest)
@@ -3500,7 +3531,7 @@ def session_divergence(
     from tracefork.replay import ProvenanceMismatchError
 
     matcher = _load_matcher(matcher_spec)
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             result = session_replay.session_divergence_rollup(
@@ -3561,9 +3592,8 @@ def session_record(
     import sqlite3
 
     from tracefork.session_ops import record_session
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             session_id, edges = record_session(db, root_run_id, spawn)
@@ -3612,12 +3642,11 @@ def session_replay_cmd(
     from tracefork import session_replay
     from tracefork.replay import ASSUMED_REDACTOR_NOTE, DriftDoctor, ProvenanceMismatchError
     from tracefork.session_ops import build_uniform_agent_manifest
-    from tracefork.store import TapeStore
 
     agent_fn = _resolve_agent(agent)
     matcher = _load_matcher(matcher_spec)
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             run_ids = db.session_tapes(session_id)
@@ -3691,9 +3720,8 @@ def session_fork(
     same fork engine, no second implementation.
     """
     from tracefork.session_ops import ensure_run_in_session
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             ensure_run_in_session(db, session_id, run_id)
@@ -3765,9 +3793,8 @@ def session_blame(
     same blame engine, no second implementation.
     """
     from tracefork.session_ops import ensure_run_in_session
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             ensure_run_in_session(db, session_id, run_id)
@@ -3816,9 +3843,8 @@ def session_cross_blame(
     import json
 
     from tracefork.cross_tape_blame import cross_tape_causal_edges
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             db.get_session(session_id)
@@ -3856,9 +3882,8 @@ def session_chaos_cmd(
     import json
 
     from tracefork.session_chaos import session_chaos_release_orders, session_sibling_chaos_order
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         try:
             db.get_session(session_id)
@@ -3892,9 +3917,8 @@ def session_serve(
     from tracefork.server import app as fastapi_app
     from tracefork.server import init_store
     from tracefork.session_ops import session_deep_link_path
-    from tracefork.store import TapeStore
 
-    db = TapeStore(str(store))
+    db = _open_store_or_exit(store)
     try:
         db.get_session(session_id)
     except KeyError as exc:
