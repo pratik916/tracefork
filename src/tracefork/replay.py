@@ -35,7 +35,7 @@ from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher, get_matcher, registered_matchers
 from .nondet import DivergenceError, find_divergence
 from .observability import instrument
-from .redact import safe_defaults
+from .redact import capture_redactor, safe_defaults, shows_redaction
 from .tape import Tape
 from .transport import TraceforkTransport
 
@@ -295,11 +295,18 @@ def verify_for_artifact(
 ) -> VerificationResult:
     """`ReplayVerifier` for results that get written to a file (report, receipt,
     session board): raises `AssumedRedactorError` instead of returning a
-    divergence found under an assumed redactor."""
+    divergence found under an assumed redactor, or without one on a tape that
+    shows redaction. The diff would hold the live request."""
     matcher, assumed = matcher_for_tape(tape, supplied)
     result = ReplayVerifier(tape, agent_fn, matcher=matcher).verify()
-    if assumed and not result.bit_exact:
-        raise AssumedRedactorError(f"replay diverged: {ASSUMED_REDACTOR_NOTE}")
+    if not result.bit_exact:
+        if assumed:
+            raise AssumedRedactorError(f"replay diverged: {ASSUMED_REDACTOR_NOTE}")
+        if capture_redactor(matcher) is None and shows_redaction(tape):
+            raise AssumedRedactorError(
+                "replay diverged, and the tape shows redaction but was replayed without a "
+                "redactor. Name it with --matcher module:fn"
+            )
     return result
 
 

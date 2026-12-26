@@ -248,12 +248,19 @@ def _fork_matcher_or_exit(tape: Tape, spec: str | None) -> RequestMatcher | None
 
     matcher, assumed = _matcher_or_exit(tape, spec)
     if not assumed and getattr(matcher, "redactor", None) is None and shows_redaction(tape):
+        remedy = "fn must return RedactingMatcher(IDENTITY_MATCHER, redactor, name='identity')"
+        if tape.provenance.get("matcher_name") == "identity":
+            _err(
+                "tape holds redacted tool frames (or was recorded with redactor= on a bare "
+                f"transport), and a fork saves new exchanges. Pass --matcher module:fn; {remedy}"
+            )
+            raise typer.Exit(1)
         _err(
             "tape shows redaction (a redaction marker, or the REDACTED placeholder on a tape "
             "too old to carry one), and a fork saves new exchanges. Name the redactor: "
             "--matcher module:fn, or --matcher tracefork.redact:safe_defaults. If the tape was "
-            "recorded with redactor= on a bare transport, fn must return "
-            "RedactingMatcher(IDENTITY_MATCHER, redactor, name='identity')"
+            "recorded with redactor= on a bare transport, "
+            f"{remedy}"
         )
         raise typer.Exit(1)
     if assumed:

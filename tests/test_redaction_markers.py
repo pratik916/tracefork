@@ -34,14 +34,22 @@ from tracefork.recorder import Recorder
 from tracefork.redact import (
     REDACTED,
     Redactor,
+    regex_redactor,
     safe_defaults,
+    stored_url,
     with_content_redaction,
 )
+from tracefork.replay import AssumedRedactorError, verify_for_artifact
 from tracefork.server import app as fastapi_app
 from tracefork.server import init_fork_allowlist, init_store
 from tracefork.synthetic import FakeAWSPreparedRequest, ScriptedBedrockSender
 from tracefork.tape import Tape
-from tracefork.tools import ToolTransport
+from tracefork.tools import (
+    ToolForkTransport,
+    ToolTransport,
+    make_result_frame,
+    make_tool_call_frame,
+)
 from tracefork.transport import TraceforkTransport
 
 
@@ -344,3 +352,110 @@ def test_every_aws_header_type_is_filtered_and_kept():
 def test_an_empty_filter_set_leaves_a_broken_stream_alone():
     body = _secret_frame()[:-3]
     assert Redactor().apply_response(body, content_type=_EVENTSTREAM) == body
+
+
+# ── Every redactor in play applies ──────────────────────────────────────────
+
+_OTHER = "other-secret-1234567890"
+
+
+def _other_redactor() -> Redactor:
+    scrub = regex_redactor(_OTHER)
+    return Redactor(request_filters=(scrub,), response_filters=(scrub,))
+
+
+def test_a_matcher_redactor_and_an_explicit_one_both_apply(monkeypatch):
+    monkeypatch.setenv("OTHER", _OTHER)
+    fake = ScriptedFakeLLM([make_text_response(f"{_OTHER} and {ENV_SECRET}")] * 2)
+    with Recorder(
+        _client(fake), redactor=safe_defaults(), matcher=_other_redactor().matcher()
+    ) as rec:
+        agent(rec.client)
+        assert rec._nondet is not None
+        assert rec._nondet.get_env("OTHER") == _OTHER
+        tape = rec.tape
+    stored = tape.to_bytes() + b"".join(b for pair in tape.exchanges for b in pair)
+    stored += repr(tape.draws).encode()
+    assert _OTHER.encode() not in stored
+    assert ENV_SECRET.encode() not in stored
+
+
+def test_nested_redactors_both_scrub_the_stored_url():
+    matcher = safe_defaults().matcher(_other_redactor().matcher())
+    url = stored_url(f"https://h/{_OTHER}/{ENV_SECRET}/m", matcher)
+    assert url == "https://h/REDACTED/REDACTED/m"
+
+
+@pytest.mark.parametrize("cut", [0, 5])
+def test_a_custom_content_redactor_never_stores_a_stream(cut):
+    redactor = Redactor(response_filters=safe_defaults().response_filters, content_redacted=True)
+    body = _secret_frame()
+    assert redactor.apply_response(body[: len(body) - cut]) == REDACTED
+
+
+# ── Tool forks ──────────────────────────────────────────────────────────────
+
+
+def _redacted_tool_parent() -> Tape:
+    tape = Tape()
+    seam = ToolTransport("record", tape, redactor=safe_defaults())
+    for i in (1, 2):
+        seam.handle_frame(
+            make_tool_call_frame(i, "t", {"key": ENV_SECRET}),
+            inner=lambda _f, i=i: make_result_frame(i, {"n": i}),
+        )
+    return tape
+
+
+def test_a_tool_fork_scrubs_what_it_stores_and_serves_the_raw_frame():
+    delta = Tape()
+    tail = make_result_frame(2, {"k": ENV_SECRET})
+    fork = ToolForkTransport(
+        _redacted_tool_parent(),
+        0,
+        make_result_frame(1, {"m": ENV_SECRET}),
+        delta,
+        inner=lambda _f: tail,
+        redactor=safe_defaults(),
+    )
+    fork.handle_frame(make_tool_call_frame(1, "t", {"key": ENV_SECRET}))
+    assert fork.handle_frame(make_tool_call_frame(2, "t", {"key": ENV_SECRET})) == tail
+    assert len(delta.tool_exchanges) == 2
+    assert all(ENV_SECRET.encode() not in b for pair in delta.tool_exchanges for b in pair)
+
+
+def test_a_tool_fork_of_a_redacted_tape_needs_a_redactor():
+    with pytest.raises(ValueError, match="redactor"):
+        ToolForkTransport(_redacted_tool_parent(), 0, b"{}", Tape())
+
+
+# ── Artifacts and messages ──────────────────────────────────────────────────
+
+
+def test_an_old_redacted_tape_that_diverges_writes_no_artifact():
+    tape = _legacy("key REDACTED")
+
+    def drifted(client):
+        client.messages.create(
+            model="claude-opus-4-8",
+            max_tokens=9,
+            messages=[{"role": "user", "content": f"drift {ENV_SECRET}"}],
+        )
+
+    with pytest.raises(AssumedRedactorError):
+        verify_for_artifact(tape, drifted)
+
+
+def test_the_refusal_for_an_identity_matcher_tape_names_the_working_remedy(tail):
+    with Recorder(_client()) as rec:
+        agent(rec.client)
+        ToolTransport("record", rec.tape, redactor=safe_defaults()).handle_frame(
+            make_tool_call_frame(1, "t", {}), inner=lambda _f: make_result_frame(1, {})
+        )
+        tape = rec.tape
+    _saved(tape)
+    result = _invoke(*_fork_commands(AGENT)["fork"])
+    assert result.exit_code == 1
+    assert "name='identity'" in result.output
+    assert "tracefork.redact:safe_defaults" not in result.output
+    assert tail.calls == 0

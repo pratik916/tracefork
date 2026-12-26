@@ -92,6 +92,7 @@ __all__ = [
     "Redactor",
     "safe_defaults",
     "with_content_redaction",
+    "capture_redactor",
     "stored_url",
     "stored_response",
     "mark_capture",
@@ -376,12 +377,14 @@ class Redactor:
         `bytes` field that carries the model's JSON, and re-framed so it still
         decodes. One that does not decode completely is stored as `REDACTED`:
         the plain byte filter cannot see inside its frames. A content-redacting
-        filter replaces the whole stream, as it does SSE."""
+        `Redactor` replaces the whole stream, as `content_redactor` does SSE."""
         is_stream = bool(resp_body) and (
             _EVENTSTREAM_CONTENT_TYPE in content_type.lower() or has_valid_prelude(resp_body)
         )
-        if not (is_stream and self.response_filters) or self.content_redacted:
+        if not (is_stream and self.response_filters):
             return self._filter_response(resp_body)
+        if self.content_redacted:
+            return REDACTED
         try:
             messages = decode_messages(resp_body)
             frames = [
@@ -496,15 +499,27 @@ class Redactor:
         return data
 
 
-def _capture_redactor(matcher: RequestMatcher, redactor: Redactor | None) -> Redactor | None:
-    """The redactor a capture seam applies: `redactor`, else the one inside
-    `matcher` (`BedrockTransport` and the record proxy take no `redactor`)."""
-    if redactor is None and isinstance(matcher, RedactingMatcher):
-        return matcher.redactor
-    return redactor
+def capture_redactor(
+    matcher: RequestMatcher | None, redactor: Redactor | None = None
+) -> Redactor | None:
+    """The redactor a capture seam applies: every one in play (`redactor` and
+    those inside `matcher`, nested ones included) merged, innermost first.
+    `None` when there is none."""
+    found: list[Redactor] = []
+    for r in reversed(_redactors(matcher, redactor)):
+        if r not in found:
+            found.append(r)
+    if len(found) < 2:
+        return found[0] if found else None
+    return Redactor(
+        request_filters=tuple(fn for r in found for fn in r.request_filters),
+        response_filters=tuple(fn for r in found for fn in r.response_filters),
+        redact_headers=frozenset().union(*(r.redact_headers for r in found)),
+        content_redacted=any(r.content_redacted for r in found),
+    )
 
 
-def _redactors(matcher: RequestMatcher, redactor: Redactor | None) -> list[Redactor]:
+def _redactors(matcher: RequestMatcher | None, redactor: Redactor | None) -> list[Redactor]:
     """Every redactor that touches a capture, including nested matcher ones."""
     found = [redactor] if redactor else []
     while isinstance(matcher, RedactingMatcher):
@@ -571,14 +586,14 @@ def stored_response(
     """The response body a capture seam may put on `tape`; also marks the tape
     (`mark_capture`)."""
     mark_capture(tape, matcher, redactor)
-    redactor = _capture_redactor(matcher, redactor)
+    redactor = capture_redactor(matcher, redactor)
     return redactor.apply_response(body, content_type) if redactor else body
 
 
 def stored_url(url: str, matcher: RequestMatcher, redactor: Redactor | None = None) -> str:
     """The URL a capture seam may put on a tape: scrubbed by the capture
     redactor, and always without userinfo, query or fragment."""
-    redactor = _capture_redactor(matcher, redactor)
+    redactor = capture_redactor(matcher, redactor)
     return redactor.apply_url(url) if redactor else bare_url(url)
 
 

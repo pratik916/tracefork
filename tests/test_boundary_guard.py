@@ -1078,11 +1078,16 @@ def test_confinement_denies_metadata_changes_through_a_link_that_leaves_a_root(b
 # ── References taken during the window ───────────────────────────────────────
 
 
+def _unresolvable(_fd: int) -> str:
+    raise OSError("no path for this descriptor")
+
+
 def _window_references() -> dict[str, object]:
     """What a module first imported now would hold after `from x import y`."""
     found: dict[str, object] = {
         "os.open": os.open,
         "getaddrinfo": socket.getaddrinfo,
+        "connect": socket.socket.connect,
         "sleep": time.sleep,
         "monotonic": time.monotonic,
         "random": random.random,
@@ -1100,14 +1105,20 @@ def _window_references() -> dict[str, object]:
     "confinement",
     [pytest.param(None, id="unconfined"), pytest.param(ConfinementSpec(), id="confined")],
 )
-def test_references_taken_during_the_window_are_inert_after_exit(box, confinement):
+def test_references_taken_during_the_window_are_inert_after_exit(box, confinement, monkeypatch):
     with BoundaryGuard(confinement=confinement):
         held = _window_references()
     held["getaddrinfo"]("127.0.0.1", 80)
     held["sleep"](0)
     held["monotonic"]()
     held["random"]()
-    os.close(held["os.open"](box.new, _CREATE))
+    if os.name == "posix":
+        # A dir_fd that cannot be resolved is refused only while confined.
+        monkeypatch.setattr("tracefork.boundary_guard._fd_path", _unresolvable)
+        os.close(held["os.open"]("new", _CREATE, dir_fd=box.outside_fd))
+        assert box.new.exists()
+    with socket.create_server(("127.0.0.1", 0)) as server, socket.socket() as sock:
+        held["connect"](sock, server.getsockname())
     for name, function in held.items():
         if name.startswith("_"):
             # Called with no arguments, the real function rejects the call.

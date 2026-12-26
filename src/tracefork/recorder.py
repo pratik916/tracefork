@@ -51,7 +51,7 @@ from .config import TraceforkConfig
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import RecordingNondet
 from .observability import traced_span
-from .redact import RedactingMatcher, Redactor, mark_capture
+from .redact import Redactor, capture_redactor, mark_capture
 from .tape import Tape
 from .transport import AsyncTraceforkTransport, TraceforkTransport
 
@@ -170,9 +170,7 @@ class Recorder:
         # is in use, byte-identical to before this parameter existed.
         effective_matcher = redactor.matcher(self._matcher) if redactor else self._matcher
         # A redactor may arrive inside `matcher=` alone; it covers draws too.
-        capture = redactor
-        if capture is None and isinstance(effective_matcher, RedactingMatcher):
-            capture = effective_matcher.redactor
+        capture = capture_redactor(effective_matcher, redactor)
         self._nondet = RecordingNondet(
             redact_fn=capture.apply_request if capture is not None else None
         )
@@ -323,9 +321,7 @@ class AsyncRecorder:
         # See the sync Recorder for the redact_fn and `capture` contracts.
         effective_matcher = redactor.matcher(self._matcher) if redactor else self._matcher
         # A redactor may arrive inside `matcher=` alone; it covers draws too.
-        capture = redactor
-        if capture is None and isinstance(effective_matcher, RedactingMatcher):
-            capture = effective_matcher.redactor
+        capture = capture_redactor(effective_matcher, redactor)
         self._nondet = RecordingNondet(
             redact_fn=capture.apply_request if capture is not None else None
         )
