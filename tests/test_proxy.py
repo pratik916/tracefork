@@ -396,3 +396,42 @@ def test_cli_replay_prints_no_note_when_method_and_url_are_recorded(tmp_path, mo
     tape.append_exchange(b"{}", b"{}", request_method="POST", request_url="http://h/v1")
 
     assert "record no request method" not in _replay_cli(tmp_path, monkeypatch, tape)
+
+
+async def test_replay_serves_the_recorded_status_and_content_type():
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/limited":
+            return httpx2.Response(429, json={"error": "slow down"})
+        return httpx2.Response(200, content=b"plain", headers={"content-type": "text/plain"})
+
+    tape = Tape()
+    requests = [("POST", "/limited"), ("POST", "/text")]
+    for app, client_app in (
+        (build_record_app(tape, "https://u.example", transport=httpx2.MockTransport(upstream)), 0),
+        (None, 1),
+    ):
+        async with _client_for(app or build_replay_app(tape)) as client:
+            limited, text = [await client.request(m, p, content=b"{}") for m, p in requests]
+        assert limited.status_code == 429, client_app
+        assert text.headers["content-type"].startswith("text/plain")
+
+
+async def test_an_old_proxy_tape_still_replays_a_stream_as_a_stream():
+    tape = Tape()
+    tape.append_exchange(b"{}", b"event: x\ndata: {}\n\n")
+    async with _client_for(build_replay_app(tape)) as client:
+        response = await client.post("/v1/messages", content=b"{}")
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+
+async def test_an_encoded_slash_reaches_the_upstream_still_encoded():
+    seen = []
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.url.raw_path)
+        return httpx2.Response(200, content=b"{}")
+
+    record = build_record_app(Tape(), "https://u.example", transport=httpx2.MockTransport(upstream))
+    async with _client_for(record) as client:
+        await client.post("/model/arn%3Aaws%2Fx/invoke?a=b%2Fc", content=b"{}")
+    assert seen == [b"/model/arn%3Aaws%2Fx/invoke?a=b%2Fc"]

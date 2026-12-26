@@ -19,6 +19,7 @@ from tracefork.cross_tape_blame import session_topological_order
 from tracefork.report_session import _session_to_data
 from tracefork.session_chaos import session_sibling_chaos_order
 from tracefork.session_cost import plan_session_fork
+from tracefork.session_ops import session_deep_link_path
 from tracefork.store import SessionStore, StorageBackend, TapeStore
 from tracefork.tape import Tape
 
@@ -361,3 +362,20 @@ def test_cycles_and_self_edges_visit_every_run_once(tmp_path):
             assert result.exit_code == 0, result.output
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("step", ["99999999999999999999", "-99999999999999999999"])
+def test_cli_session_spawn_rejects_a_step_sqlite_cannot_hold(tmp_path, step):
+    store, db = _store_with(tmp_path, "a", "b")
+    sid = store.create_session(root_run_id="a")
+    store.close()
+    result = CliRunner().invoke(
+        app, ["session", "spawn", sid, "a", "b", "--store", db, "--spawn-step", step]
+    )
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "out of range" in result.output
+
+
+def test_the_session_deep_link_encodes_the_id():
+    assert session_deep_link_path("a/b#1") == "/api/session/a%2Fb%231"

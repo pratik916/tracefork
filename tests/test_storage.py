@@ -1696,3 +1696,31 @@ def test_v8_bytes_upcast_to_unknown_method_and_no_headers():
     assert restored.request_methods == [""] * len(restored.exchanges)
     assert restored.response_headers == [{}] * len(restored.exchanges)
     assert restored.digest() == GOLDEN_DIGEST
+
+
+def test_two_processes_may_migrate_the_same_old_store_at_once(tmp_path, monkeypatch):
+    """Another process adds the columns between our check and our ALTER."""
+    path = str(tmp_path / "old.db")
+    TapeStore(path).close()
+    con = sqlite3.connect(path)
+    for table, column in (
+        ("causal_edges", "necessity_score"),
+        ("spawn_edges", "spawn_step_index"),
+        ("branches", "confinement_tier"),
+    ):
+        con.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    con.commit()
+    con.close()
+    original = TapeStore._add_column
+
+    def racing(self, table, column, declaration):
+        other = sqlite3.connect(path)
+        other.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+        other.commit()
+        other.close()
+        original(self, table, column, declaration)
+
+    monkeypatch.setattr(TapeStore, "_add_column", racing)
+    store = TapeStore(path)
+    assert store.causal_edges_for_run("none") == []
+    store.close()

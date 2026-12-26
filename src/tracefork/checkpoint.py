@@ -83,7 +83,10 @@ _CREATE_CHECKPOINT_SCHEMA = """
         resp BLOB NOT NULL,
         arrival INTEGER,
         request_method TEXT,
-        request_url TEXT
+        request_url TEXT,
+        response_status INTEGER,
+        response_content_type TEXT,
+        response_headers TEXT
     );
     CREATE TABLE IF NOT EXISTS checkpoint_meta (
         key TEXT PRIMARY KEY,
@@ -93,7 +96,16 @@ _CREATE_CHECKPOINT_SCHEMA = """
 
 
 #: Columns added since the first schema; all nullable.
-_ADDED_COLUMNS = (("arrival", "INTEGER"), ("request_method", "TEXT"), ("request_url", "TEXT"))
+_ADDED_COLUMNS = (
+    ("arrival", "INTEGER"),
+    ("request_method", "TEXT"),
+    ("request_url", "TEXT"),
+    ("response_status", "INTEGER"),
+    ("response_content_type", "TEXT"),
+    ("response_headers", "TEXT"),
+)
+_NO_METADATA = (None,) * len(_ADDED_COLUMNS)
+_METADATA_COLUMNS = ", ".join(name for name, _kind in _ADDED_COLUMNS)
 
 
 def _ensure_schema(con: sqlite3.Connection) -> None:
@@ -202,7 +214,7 @@ class CheckpointWriter:
         self.path = path
         self._marked: tuple[dict[str, str], bool] | None = None
         # The next exchange's arrival, method and URL, stashed by `mark_tape`.
-        self._pending: tuple[int | None, str, str] = (None, "", "")
+        self._pending: tuple[int | str | None, ...] = _NO_METADATA
         self._token = secrets.token_hex(8)
         con = open_sqlite(path)
         try:
@@ -263,11 +275,18 @@ class CheckpointWriter:
         tape keeps them. The transports call this before `append_exchange` when
         that is their `on_exchange` hook. Markers only accumulate.
 
-        Also stashes the just-appended exchange's arrival ordinal, request method
-        and URL, keeping `append_exchange`'s two-argument hook signature."""
+        Also stashes the just-appended exchange's per-exchange metadata, keeping
+        `append_exchange`'s two-argument hook signature."""
         last = len(tape.exchanges) - 1
         url = tape.request_urls[last] if last < len(tape.request_urls) else ""
-        self._pending = (tape.exchange_arrival(last), tape.exchange_method(last), url)
+        self._pending = (
+            tape.exchange_arrival(last),
+            tape.exchange_method(last),
+            url,
+            tape.exchange_status(last),
+            tape.exchange_content_type(last),
+            json.dumps(tape.exchange_headers(last)),
+        )
         state = (dict(tape.provenance), tape.content_redacted)
         if state == self._marked:
             return
@@ -299,11 +318,11 @@ class CheckpointWriter:
         try:
             self._begin(con)
             con.execute(
-                "INSERT INTO checkpoint_exchanges "
-                "(req, resp, arrival, request_method, request_url) VALUES (?, ?, ?, ?, ?)",
+                f"INSERT INTO checkpoint_exchanges (req, resp, {_METADATA_COLUMNS}) "
+                f"VALUES (?, ?{', ?' * len(_ADDED_COLUMNS)})",
                 (request_body, response_body, *self._pending),
             )
-            self._pending = (None, "", "")
+            self._pending = _NO_METADATA
             con.execute("COMMIT")
         finally:
             con.close()
@@ -398,16 +417,18 @@ def recover_checkpoint(path: str) -> tuple[Tape, bool]:
             content_redacted=meta.get("content_redacted") == "1",
         )
         rows = con.execute(
-            "SELECT req, resp, arrival, request_method, request_url "
-            "FROM checkpoint_exchanges ORDER BY seq"
+            f"SELECT req, resp, {_METADATA_COLUMNS} FROM checkpoint_exchanges ORDER BY seq"
         ).fetchall()
-        for req, resp, arrival, method, url in rows:
+        for req, resp, arrival, method, url, status, content_type, headers in rows:
             tape.append_exchange(
                 bytes(req),
                 bytes(resp),
                 arrival=arrival,
                 request_method=method,
                 request_url=url,
+                response_status=status,
+                response_content_type=content_type,
+                response_headers=json.loads(headers) if headers else None,
             )
         tape.provenance = dict(json.loads(meta.get("provenance", "{}")))
         return tape, False

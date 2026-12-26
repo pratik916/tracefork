@@ -435,3 +435,21 @@ def test_topological_order_keeps_child_when_parent_tape_is_shortened(tmp_path, n
         assert order == [RunRef("root", i) for i in range(new_length)] + [RunRef("child", 0)]
     finally:
         store.close()
+
+
+def test_a_very_deep_spawn_chain_is_ordered(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    runs = [f"r{i}" for i in range(1500)]
+    blob = _tape(1, "a").to_bytes()
+    store._con.executemany(
+        "INSERT INTO tapes (run_id, agent_name, tape_bytes, created_at) VALUES (?, '', ?, '')",
+        [(r, blob) for r in runs],
+    )
+    sid = store.create_session(root_run_id="r0")
+    store._con.executemany(
+        "INSERT INTO spawn_edges (edge_id, session_id, parent_run_id, child_run_id, "
+        "spawn_reason, created_at) VALUES (?, ?, ?, ?, '', '')",
+        [(f"e{i}", sid, a, b) for i, (a, b) in enumerate(zip(runs, runs[1:], strict=False))],
+    )
+    assert [ref.run_id for ref in session_topological_order(store, sid)] == runs
+    store.close()

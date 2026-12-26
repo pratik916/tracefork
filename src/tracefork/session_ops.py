@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from .store import TapeStore
@@ -128,4 +129,4 @@ def session_deep_link_path(session_id: str) -> str:
     """The `server.py`-hosted deep-link path for SESSION_ID -- `session
     serve`'s only new surface. `GET /api/session/{id}` is an EXISTING route
     on `server.py`, not a new one."""
-    return f"/api/session/{session_id}"
+    return f"/api/session/{quote(session_id, safe='')}"

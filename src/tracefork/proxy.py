@@ -57,13 +57,13 @@ it).
 *while forwarding* it (``httpx2``'s ``stream=True`` + ``aiter_bytes()``, wired
 into a ``StreamingResponse``) rather than buffering the whole body before the
 client sees the first byte, so a real streaming exchange is captured
-correctly without adding latency. This proxy appends only body bytes to the tape (unlike
-``transport.py``, it never passes ``response_status``/``response_content_type``
-to ``Tape.append_exchange``, so those fall back to the 200 /
-``application/json`` defaults), so replay recovers the SSE-vs-JSON distinction
-with a framing heuristic (``_sniff_content_type``:
-bytes starting with ``event:``/``data:`` serve as ``text/event-stream``, else
-``application/json``) rather than a persisted header.
+correctly without adding latency. The response's status and content
+type are recorded and replayed. A tape recorded before that holds neither: it
+replays as 200, and ``_sniff_content_type`` tells SSE from JSON by its framing.
+
+**Browsers.** Both proxies refuse requests another web page makes (see
+``local_guard.py``). They never add credentials, so such a request carries none
+of the user's, but it could still pollute a recording or use up a recorded reply.
 """
 
 from __future__ import annotations
@@ -134,6 +134,16 @@ def _path_and_query(request: Request) -> str:
     return path
 
 
+def _raw_path_and_query(request: Request) -> str:
+    """The path as the client sent it, for the upstream: `request.url.path` is
+    percent-decoded, which would turn an encoded slash into a separator."""
+    raw = request.scope.get("raw_path")
+    if not raw:
+        return _path_and_query(request)
+    path = str(raw.decode("latin-1")).partition("?")[0]
+    return path + ("?" + request.url.query if request.url.query else "")
+
+
 def _matcher_request_view(request: Request, body: bytes) -> httpx2.Request:
     """The `httpx2.Request` the matcher fingerprints — see `_MATCHER_ORIGIN`."""
     return httpx2.Request(
@@ -170,8 +180,8 @@ def _paths_match(recorded_host: str, recorded: str, live: str) -> bool:
 
 
 def _sniff_content_type(body: bytes) -> str:
-    """Infer a response content-type from stored bytes (see module docstring's
-    Streaming section for why this is a heuristic, not persisted metadata)."""
+    """Infer a response content-type from stored bytes, for a tape that did not
+    record one."""
     head = body[:16].lstrip()
     if head.startswith(b"event:") or head.startswith(b"data:"):
         return "text/event-stream"
@@ -228,7 +238,7 @@ class RecordProxy:
 
         upstream_req = self._client.build_request(
             request.method,
-            _path_and_query(request),
+            _raw_path_and_query(request),
             headers=_forwardable_headers(request.headers),
             content=body,
         )
@@ -260,6 +270,8 @@ class RecordProxy:
                 # the client's path, without any upstream base path.
                 request_url=stored_url(str(client_req.url), matcher),
                 request_method=client_req.method,
+                response_status=status_code,
+                response_content_type=content_type,
             )
             try:
                 self.save()
@@ -337,7 +349,14 @@ class ReplayProxy:
         queue.remove(idx)
         _rec_req, rec_resp = self.tape.exchange(idx)
         self.matched += 1
-        return Response(content=rec_resp, status_code=200, media_type=_sniff_content_type(rec_resp))
+        content_type = self.tape.exchange_content_type(idx)
+        if content_type == "application/json":  # also what a tape that recorded none reports
+            content_type = _sniff_content_type(rec_resp)
+        return Response(
+            content=rec_resp,
+            status_code=self.tape.exchange_status(idx),
+            media_type=content_type,
+        )
 
     def fully_consumed(self) -> bool:
         return self.matched == len(self.tape.exchanges)
@@ -356,6 +375,7 @@ def _guard_host(app: FastAPI, allowed_hosts: Iterable[str]) -> None:
     app.add_middleware(
         LocalGuard,
         extra_hosts=tuple(allowed_hosts),
+        refuse_cross_site=True,
         hint="; allow it with `tracefork proxy --allow-host NAME`",
     )
 

@@ -535,6 +535,15 @@ class TapeStore:
             self._con.close()
             raise
 
+    def _add_column(self, table: str, column: str, declaration: str) -> None:
+        """``ALTER TABLE ... ADD COLUMN``, tolerating another process that opened
+        the same old store and added it since the caller looked."""
+        try:
+            self._con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
+
     def _migrate_branch_metadata_columns(self) -> None:
         """Guarded ``ALTER TABLE`` for a ``store.db`` built before
         ``branch_digest``/``parent_tape_digest``/``divergence_exchange_digest``/
@@ -559,9 +568,7 @@ class TapeStore:
             cols = {row[1] for row in self._con.execute(f"PRAGMA table_info({table})").fetchall()}
             for column, default in _BRANCH_METADATA_DEFAULTS.items():
                 if column not in cols:
-                    self._con.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT {default}"
-                    )
+                    self._add_column(table, column, f"TEXT NOT NULL DEFAULT {default}")
         self._con.execute(
             "CREATE INDEX IF NOT EXISTS idx_branches_branch_digest ON branches(branch_digest)"
         )
@@ -583,7 +590,7 @@ class TapeStore:
         """
         cols = {row[1] for row in self._con.execute("PRAGMA table_info(spawn_edges)").fetchall()}
         if "spawn_step_index" not in cols:
-            self._con.execute("ALTER TABLE spawn_edges ADD COLUMN spawn_step_index INTEGER")
+            self._add_column("spawn_edges", "spawn_step_index", "INTEGER")
 
     def _migrate_causal_edge_columns(self) -> None:
         """Guarded ``ALTER TABLE`` adding the two Shapley score columns to an
@@ -598,7 +605,7 @@ class TapeStore:
         missing = [c for c in _EDGE_SCORE_COLUMNS if c not in cols]
         for column in missing:
             try:
-                self._con.execute(f"ALTER TABLE causal_edges ADD COLUMN {column} REAL")
+                self._add_column("causal_edges", column, "REAL")
             except sqlite3.OperationalError as exc:
                 # The low byte is the primary code; extended codes sit above it.
                 if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_READONLY:
@@ -1486,6 +1493,8 @@ class TapeStore:
         """Insert one ``spawn_edges`` row inside the caller's write transaction
         and return its id (a fresh one if omitted). A step outside the parent
         tape raises ``ValueError``; the caller's rollback then removes the row."""
+        if spawn_step_index is not None and not -(2**63) <= spawn_step_index < 2**63:
+            raise ValueError(f"spawn_step_index {spawn_step_index} is out of range")
         edge_id = edge_id or uuid.uuid4().hex[:12]
         self._con.execute(
             """INSERT INTO spawn_edges

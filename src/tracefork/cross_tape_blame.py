@@ -49,6 +49,7 @@ system already has.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -110,34 +111,36 @@ def session_topological_order(store: TapeStore, session_id: str) -> list[RunRef]
     root_run_id = store.get_session(session_id)["root_run_id"]
     placed: set[str] = set()
 
-    def expand(run_id: str) -> list[RunRef]:
-        placed.add(run_id)
+    def walk(run_id: str) -> Iterator[RunRef | str]:
+        """One run's steps, with a child's run_id where it is to be spliced in."""
         step_count = len(store.load_tape(run_id).exchanges)
-        by_step: dict[int, list[dict[str, Any]]] = {}
-        deferred: list[dict[str, Any]] = []
+        by_step: dict[int, list[str]] = {}
+        deferred: list[str] = []
         for edge in children_by_parent.get(run_id, []):
-            if edge["child_run_id"] in placed:
-                continue
             # None or a step the parent lacks (old rows, an overwritten tape).
             if edge["spawn_step_index"] not in range(step_count):
-                deferred.append(edge)
+                deferred.append(edge["child_run_id"])
             else:
-                by_step.setdefault(edge["spawn_step_index"], []).append(edge)
-
-        result: list[RunRef] = []
+                by_step.setdefault(edge["spawn_step_index"], []).append(edge["child_run_id"])
         for step_index in range(step_count):
-            result.append(RunRef(run_id, step_index))
-            for edge in by_step.get(step_index, []):
-                child = edge["child_run_id"]
-                if child not in placed:
-                    result.extend(expand(child))
-        for edge in deferred:
-            child = edge["child_run_id"]
-            if child not in placed:
-                result.extend(expand(child))
-        return result
+            yield RunRef(run_id, step_index)
+            yield from by_step.get(step_index, [])
+        yield from deferred
 
-    return expand(root_run_id)
+    # An explicit stack: a spawn chain can be deeper than Python's recursion limit.
+    result: list[RunRef] = []
+    placed.add(root_run_id)
+    stack = [walk(root_run_id)]
+    while stack:
+        item = next(stack[-1], None)
+        if item is None:
+            stack.pop()
+        elif isinstance(item, RunRef):
+            result.append(item)
+        elif item not in placed:
+            placed.add(item)
+            stack.append(walk(item))
+    return result
 
 
 def cross_tape_causal_edges(store: TapeStore, session_id: str) -> list[dict[str, Any]]:

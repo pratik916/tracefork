@@ -238,6 +238,8 @@ def test_a_failed_save_on_sigterm_exits_1_not_by_the_signal(tmp_path, monkeypatc
         other.append_exchange(b"theirs", b"resp")
         other.save(str(path))
         with contextlib.suppress(KeyboardInterrupt):  # as `uvicorn.run` does
+            # Otherwise the signal would kill the whole test run.
+            assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
             real_raise(signal.SIGTERM)
 
     monkeypatch.setattr("uvicorn.run", serve)

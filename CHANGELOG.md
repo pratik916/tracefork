@@ -44,6 +44,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Security: the live server and both proxies refuse a `Host` that is not loopback
+  (`proxy --allow-host` adds names), the server refuses cross-origin POSTs, and the proxies
+  refuse requests made by another web page.
+- `proxy replay` matches method and path as well as body, and serves the recorded status and
+  content type, so another request's response or a 429 replayed as 200 is no longer possible on
+  new tapes. Query strings are not checked under the default matcher.
+- `proxy record` saves each exchange as it completes and on SIGTERM, and never overwrites a tape
+  someone else changed.
+- Bedrock replay serves the recorded status, content type and error type. Tapes recorded earlier
+  still replay as 200 and need re-recording. (#71)
+- Tape format v9 records request methods and the response headers replay needs. Older tapes load;
+  older builds refuse v9 files. Crash recovery keeps response status, content type and headers.
+- `tracefork report <run_id>` shows the run's stored blame and Shapley results. Shapley necessity
+  and sufficiency scores are stored, and left out where they were never recorded.
+- Report keyboard handling: arrow keys move one exchange, Space activates a focused button, and
+  browser shortcuts are left alone. A fork-tree node that is both necessary and sufficient keeps
+  its own ring.
+- Runs and branches whose ids contain `#`, `?`, `&`, `%` or `/` open correctly.
+- `session cost` and `session board` stay inside their own session. `session record` is all or
+  nothing, `--spawn-step` must exist in the parent tape, and a stored bad step or a very deep
+  spawn chain no longer drops or crashes the cross-tape order.
+- Sessions and spawn edges are timestamped, and duplicate edges are read once.
+- `query tree` and `query causes` report an unknown run id; other commands list the runs there are.
 - Loading a tape verifies every blob against its sha256 and raises `CorruptTapeError`. This
   detects corruption and casual edits, not someone who recomputes the hashes.
 - A failed `Tape.save` leaves the previous tape intact, and readers never see a partial one.

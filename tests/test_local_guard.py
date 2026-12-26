@@ -74,7 +74,14 @@ def test_server_accepts_loopback_hosts(client, host):
 
 @pytest.mark.parametrize(
     "origin",
-    ["https://evil.example", "null", "http://127.0.0.1:9999", "http://localhost", "file://"],
+    [
+        "https://evil.example",
+        "null",
+        "http://127.0.0.1:9999",
+        "http://localhost",
+        "file://",
+        "http://[",
+    ],
 )
 def test_server_refuses_a_cross_origin_post(client, origin):
     for path in ("fork", "fork/estimate"):
@@ -126,7 +133,62 @@ async def test_replay_proxy_refuses_a_foreign_host():
     assert replay.state.proxy.matched == 0
 
 
-async def test_proxy_accepts_an_allowed_host_and_any_origin():
+_CROSS_SITE = [
+    {"origin": "https://evil.example"},
+    {"origin": "null"},
+    {"origin": "http://["},
+    {"origin": "http://127.0.0.1:1234"},
+    {"sec-fetch-site": "cross-site"},
+    {"sec-fetch-site": "same-site"},
+    {"sec-fetch-site": "cross-site", "origin": "app://desktop"},
+]
+
+
+@pytest.mark.parametrize("headers", _CROSS_SITE, ids=str)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_proxies_refuse_a_request_from_another_site(headers, method):
+    tape, upstream = Tape(), _CountingUpstream()
+    recorded = Tape()
+    recorded.append_exchange(b"", b"secret")
+    record = build_record_app(tape, "https://upstream.example", transport=upstream)
+    replay = build_replay_app(recorded)
+    for proxy_app in (record, replay):
+        transport = httpx2.ASGITransport(app=proxy_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            assert (await client.request(method, "/v1/x", headers=headers)).status_code == 403
+    assert (upstream.calls, tape.exchanges, replay.state.proxy.matched) == (0, [], 0)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"origin": "app://desktop"},
+        {"origin": "http://127.0.0.1"},
+        {"sec-fetch-site": "same-origin"},
+        {"sec-fetch-site": "none"},
+    ],
+    ids=str,
+)
+async def test_proxies_accept_tools_and_desktop_clients(headers):
+    record = build_record_app(Tape(), "https://upstream.example", transport=_CountingUpstream())
+    transport = httpx2.ASGITransport(app=record)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        assert (await client.post("/v1/x", content=b"{}", headers=headers)).status_code == 200
+
+
+async def test_an_allowed_host_may_be_given_with_a_port():
+    record = build_record_app(
+        Tape(),
+        "https://upstream.example",
+        transport=_CountingUpstream(),
+        allowed_hosts=["dev.internal:8080", "[fd00::1]:8080"],
+    )
+    assert (await _post(record, "dev.internal:8080")).status_code == 200
+    assert (await _post(record, "[fd00::1]:9")).status_code == 200
+
+
+async def test_proxy_accepts_an_allowed_host_and_a_desktop_origin():
     tape = Tape()
     record = build_record_app(
         tape,

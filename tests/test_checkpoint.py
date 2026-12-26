@@ -636,3 +636,24 @@ def test_checkpoint_file_without_the_request_columns_still_opens_and_writes(tmp_
     writer = CheckpointWriter(path)
     writer.append_exchange(b"a", b"b")
     assert recover_checkpoint(path)[0].exchanges == [(b"a", b"b")]
+
+
+def test_response_metadata_survives_a_crash(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer, tape = CheckpointWriter(path), Tape()
+    tape.append_exchange(
+        b"q",
+        b"r",
+        response_status=429,
+        response_content_type="text/plain",
+        response_headers={"x-amzn-errortype": "Throttled"},
+    )
+    writer.mark_tape(tape)
+    writer.append_exchange(b"q", b"r")
+    writer.append_exchange(b"q2", b"r2")  # nothing marked: defaults
+
+    recovered, _ = recover_checkpoint(path)
+
+    assert recovered.response_status == [429, 200]
+    assert recovered.response_content_type == ["text/plain", "application/json"]
+    assert recovered.response_headers == [{"x-amzn-errortype": "Throttled"}, {}]

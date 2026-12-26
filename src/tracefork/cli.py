@@ -432,10 +432,10 @@ def _load_run_or_exit(db: TapeStore, run_id: str, store_path: str) -> Tape:
     try:
         return db.load_tape(run_id)
     except KeyError as exc:
-        _err(
-            f"run {run_id!r} not found in {store_path!r}; run "
-            f"'tracefork query --store {store_path} --cmd \"tree\"' to list runs"
-        )
+        known = [row["run_id"] for row in db.list_runs()]
+        more = f" and {len(known) - 5} more" if len(known) > 5 else ""
+        holds = f"it holds {', '.join(map(repr, known[:5]))}{more}" if known else "it holds no runs"
+        _err(f"run {run_id!r} not found in {store_path!r}; {holds}")
         raise typer.Exit(1) from exc
     except (sqlite3.DatabaseError, ValueError) as exc:
         _exit_on_storage_error(exc, f"tape for run {run_id!r} in {store_path!r}")
