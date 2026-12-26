@@ -414,6 +414,26 @@ def test_add_refuses_a_content_redacted_tape(tmp_path):
     assert not (tmp_path / "dataset.json").exists()
 
 
+def test_add_shares_a_tape_only_when_its_metadata_matches(tmp_path):
+    make_dataset(tmp_path)
+    case = evals.load_dataset(tmp_path).cases[0]
+    evals.add_case(tmp_path, {**case_dict(), "id": "same"}, case.tape)
+    before = (tmp_path / "dataset.json").read_bytes()
+    different = Tape.from_bytes(case.tape.to_bytes())
+    different.response_status = [500] * len(different.exchanges)
+    assert different.digest() == case.tape.digest()
+    with pytest.raises(evals.EvalDatasetError, match="different response status"):
+        evals.add_case(tmp_path, {**case_dict(), "id": "other"}, different)
+    assert (tmp_path / "dataset.json").read_bytes() == before
+
+
+def test_an_empty_tape_file_is_called_corrupt(tmp_path):
+    make_dataset(tmp_path)
+    next((tmp_path / "tapes").iterdir()).write_bytes(b"")
+    with pytest.raises(evals.EvalDatasetError, match="corrupt tape"):
+        evals.load_dataset(tmp_path)
+
+
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file modes")
 def test_unopenable_tape_is_not_called_corrupt(tmp_path):
     make_dataset(tmp_path)

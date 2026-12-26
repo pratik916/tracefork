@@ -319,6 +319,9 @@ def _load_case(root: Path, raw: Any) -> EvalCase:
     try:
         tape = Tape.load(str(path))
     except (OSError, sqlite3.OperationalError) as exc:
+        # SQLITE_ERROR is a readable file without our tables, e.g. an empty one.
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
+            raise EvalDatasetError(f"case {case_id!r}: corrupt tape ({exc})") from exc
         # SQLite needs to create its -wal/-shm files next to the tape.
         raise EvalDatasetError(
             f"case {case_id!r}: cannot open tape {raw['tape']!r} ({exc}); "
@@ -403,6 +406,10 @@ def _minimise_tape(tape: Tape) -> Tape:
     return kept
 
 
+def _tape_metadata(tape: Tape) -> tuple[object, ...]:
+    return (tape.request_urls, tape.response_status, tape.response_content_type, tape.provenance)
+
+
 def add_case(directory: str | os.PathLike[str], case: dict[str, Any], tape: Tape) -> Path:
     """Append ``case`` (without its ``tape``/``tape_digest`` keys) to a dataset,
     creating it if absent. Only a minimised copy of ``tape`` is saved, and
@@ -425,7 +432,15 @@ def add_case(directory: str | os.PathLike[str], case: dict[str, Any], tape: Tape
     tapes.mkdir(parents=True, exist_ok=True)
     if not tapes.resolve().is_relative_to(root):
         raise EvalDatasetError(f"{tapes} leaves the dataset directory")
-    if not any(c.tape_path == relative for c in existing):
+    # The digest covers bodies only, so a shared file must also agree on the rest.
+    shared = next((c.tape for c in existing if c.tape_path == relative), None)
+    if shared is not None:
+        if _tape_metadata(shared) != _tape_metadata(tape):
+            raise EvalDatasetError(
+                f"case {entry['id']!r}: {relative} already holds a tape with the same bodies but a "
+                "different response status, content type, request URL or matcher"
+            )
+    else:
         temp = _temp_path(tapes)
         tape.save(str(temp))
         os.replace(temp, root / relative)
