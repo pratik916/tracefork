@@ -75,10 +75,12 @@ The product lives in `src/tracefork/`:
   `from uuid import uuid4` under those packages, and restores safely out of order. `get_env(name,
   default=None)` logs a NUL-joined `"{flag}\0{name}\0{value}"` string so an unset variable
   round-trips distinctly from `""` and `ReplayNondet.get_env` can assert the replayed call
-  names the SAME variable the tape recorded. `read_file(path)` pre-checks
-  `os.path.getsize` against a `max_read_file_bytes` cap (`DEFAULT_MAX_READ_FILE_BYTES`, 256
-  KiB) *before* touching the file — over-cap raises `ReadFileTooLargeError` with no
-  partial/truncated draw ever landing on the tape — then logs a JSON envelope
+  names the SAME variable the tape recorded. `read_file(path)` opens without
+  blocking and checks the descriptor: a FIFO, device or socket raises
+  `ReadFileNotRegularError`; over `max_read_file_bytes` (`DEFAULT_MAX_READ_FILE_BYTES`, 256
+  KiB) raises `ReadFileTooLargeError`, with the read itself bounded to one byte past the cap;
+  neither appends a draw. A non-UTF-8 env name or value is stored as `"2\0"` + JSON; UTF-8
+  env draws are unchanged. It then logs a JSON envelope
   (`path`/`size`/`sha256`/`content_b64`) so `ReplayNondet.read_file` can assert the same path
   and return the exact bytes with zero filesystem access on replay. Both `get_env` and
   `read_file` route the bytes about to be STORED (never what's handed back to the live
@@ -207,7 +209,12 @@ The product lives in `src/tracefork/`:
   `append_exchange` stores every request URL through `bare_url` (no userinfo, query or
   fragment); capture seams pass it through `redact.stored_url` first, which also runs the
   redactor's `request_filters` (`Redactor.apply_url`) for secrets in the path. Tapes
-  recorded earlier are not rewritten.
+  recorded earlier are not rewritten. Every decoder and `Tape.load` check each blob against its sha256 key
+  (`CorruptTapeError`, a `ValueError`; other decode failures of stored bytes raise it too,
+  `sqlite3` errors stay raw). The check catches damage, not someone who recomputes hashes,
+  and does not cover draws, order or metadata. `save` replaces the tables inside one
+  transaction and `load` reads one snapshot, so a failed save keeps the old tape. zstd
+  contexts are per thread (a shared one crashes the interpreter).
 - `tapequery.py` — `state_at(tape, n)`/`slice(tape, start, end)`: read-only views over
   `Tape.exchanges` only (not `tool_exchanges`/`async_batches`/`draws` — an honest, documented
   scope boundary, mirroring `checkpoint.py`'s precedent), decoding each exchange's
@@ -270,7 +277,11 @@ The product lives in `src/tracefork/`:
   in flight, never the already-recorded prefix. `recover_checkpoint(path)` returns
   `(tape, was_finalized)`: a mid-crash recovery is an honest linear prefix with
   `was_finalized=False`; a clean `finalize(tape)` writes the complete tape (draws
-  included) via `Tape.save` and flips `was_finalized=True`. Scoped to exchanges
+  included) in `Tape.save`'s layout and flips `was_finalized=True`, in one transaction.
+  A path holds one run: an unfinished recording with exchanges is refused
+  (`CheckpointInUseError`), a finalized or empty one is reset (its finished tape tables stay
+  until the new run finalizes), and a writer superseded on the same path raises on its next
+  write (a `writer` token in `checkpoint_meta`). Scoped to exchanges
   only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
   `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
   before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
@@ -434,7 +445,7 @@ The product lives in `src/tracefork/`:
   the live-table deletes left behind and returns `(size_before, size_after)`. `StorageBackend` is
   deliberately NOT extended with `prune` (kept `TapeStore`-only for now); the
   `tracefork prune` CLI command always exits 0 (a maintenance op, not a gate) except
-  for the `--dry-run`/`--vacuum` conflict, which exits 1.
+  for the `--dry-run`/`--vacuum` conflict and a missing or unreadable store, which exit 1.
   `save_blame_report`/`save_shapley_report` persist `blame.py`'s
   `FlipRateResult`/`ShapleyResult`s into a `causal_edges` table (upsert-by-
   replace on `edge_id=f"{run_id}:{step_index}:{method}"`, so a re-blame
@@ -533,7 +544,8 @@ The product lives in `src/tracefork/`:
   on), and flags the latest point as a `RegressionFlag` when its z-score against that step's
   own prior history (population mean/stdev, stdlib `statistics`) clears the threshold —
   skipped for too-little history or zero-variance history. `tracefork corpus-blame` is the
-  CLI surface (a diagnostic, always exits 0); `corpus_report_to_dict()`
+  CLI surface (a diagnostic: exits 0 whatever it finds, 1 for a missing or unreadable store);
+  `corpus_report_to_dict()`
   is the JSON view shared by `--output` and `server.py`'s `GET /api/corpus` (the `/runs` panel).
 - `cross_tape_blame.py` — deliberately NOT a joint cross-tape coalition-execution engine
   (that needs `fork.py`'s `CoalitionForkTransport` to relax its single-linear-causal-ordering
@@ -1075,6 +1087,12 @@ The product lives in `src/tracefork/`:
   clean-tree test and negative control are both in `tests/required_test_ids.txt`.
   Two known calls the scan does not see: `adapters/base.py`'s aliased `_uuid_module.uuid4()`
   step-id fallback, and `basis.py`'s `subprocess.run` (best-effort git SHA lookup).
+- `cli.py`'s storage errors: `_exit_on_storage_error` turns a damaged, truncated, foreign,
+  missing or unreadable tape or store into one line and exit 1, and leaves programming
+  errors their traceback. Commands open a store only through `_open_store_or_exit`, which
+  never creates one unless `create=True` (`bundle-import`; `serve` skips the check for a
+  missing path) and probes an existing file read-only first. `_StorageErrorGroup` covers
+  damage met later, only for errors raised inside `tape.py`/`store.py`.
 - `cli.py` — Typer entry point for all top-level commands: `replay`/`verify`/`fork`/
   `coalition-fork`/`diff`/`converge`/`conflicts`/`settlement-diff`/`report`/`receipt`/
   `release-receipt`/`serve`/`blame`/`tournament`/`validate`/`bench`/`export`/`ingest`/

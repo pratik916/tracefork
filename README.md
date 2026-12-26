@@ -246,7 +246,9 @@ contract between them.
   matches. A replay transport has no inner transport, so an unrecorded request is a hard
   error, never a silent network call.
 - **`tape.py`** — content-addressed (sha256) blobs + an ordered event log, persistable to
-  SQLite, with a hash-chain `digest()` fingerprint.
+  SQLite, with a hash-chain `digest()` fingerprint. Loading checks every blob against its
+  sha256, which catches damage and casual edits to request and response bodies, not an edit
+  that also recomputes the hashes.
 - **`nondet.py`** — `NondetSource` is the only way the agent gets time/ids/random;
   `RecordingNondet` logs draws, `ReplayNondet` serves them back, `DriftingNondet` is the
   negative control that must keep failing.
