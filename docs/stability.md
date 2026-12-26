@@ -38,7 +38,10 @@ including within a patch release:
 
 `synthetic.py`, `fixtures.py`, `wire.py`, `faults.py`, `archetypes.py`,
 `competing_faults.py`, `concurrent_validate.py`, `ci_calibration.py`, `selfaudit.py`,
-`eventstream.py`, `repl.py`.
+`eventstream.py`, `repl.py`, `joint_validate.py`.
+
+`joint_blame.py` is a prototype ([`cross-tape-blame-spec.md`](cross-tape-blame-spec.md)) and
+is internal too.
 
 None of these are reachable from `tracefork.__all__`. If your code imports from one of them
 directly, you are depending on test scaffolding, not the library — see

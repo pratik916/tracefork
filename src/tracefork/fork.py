@@ -69,6 +69,14 @@ prefix and prior interventions verbatim, only pay for genuinely new/changed
 continuation. `ForkTransport`/`CoalitionForkTransport`/`fork()`/
 `fork_coalition()` are completely unchanged; `rebase` is a new, parallel
 static method.
+
+All three hand the re-executed agent its nondeterminism the way
+`ReplayVerifier` does (`_with_draws`): the parent's recorded draws up to the
+divergence point, fresh ones after it, kept on `delta_tape.draws`. A rebase
+first reuses the old branch's fresh draws, so ids in a prompt do not defeat
+tail reuse. `branch_digest` folds in `delta_tape.digest()`, which covers
+draws: two forks differing only in fresh draws are different branches, and a
+branch without delta draws keeps the digest it always had.
 """
 
 from __future__ import annotations
@@ -96,9 +104,15 @@ from .constants import (
 )
 from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher
-from .nondet import DivergenceError
+from .nondet import (
+    SDK_IDS_PROVENANCE_KEY,
+    BranchNondet,
+    DivergenceError,
+    run_with_nondet,
+    takes_nondet,
+)
 from .observability import instrument
-from .redact import mark_derived, stored_response
+from .redact import capture_redactor, mark_derived, stored_response
 from .sandbox import SandboxOptions, run_sandboxed
 from .tape import Tape, sha256_hex
 
@@ -277,6 +291,47 @@ def _run_agent(
     if isinstance(inner, _LiveTail) and inner.refused:
         raise MissingCredentialError(_MISSING_CREDENTIAL)
     return None
+
+
+#: `delta_tape.provenance` key: how many of the parent's draws the prefix used.
+_PREFIX_DRAWS_KEY = "fork_prefix_draws"
+
+
+def _with_draws(
+    agent_fn: Callable[..., Any],
+    transport: ForkTransport | CoalitionForkTransport | RebaseTransport,
+    parent: Tape,
+    step: int,
+    reuse: list[tuple[str, str]] | None = None,
+) -> Callable[[anthropic.Anthropic], Any]:
+    """`agent_fn` bound to this fork's draws (see `nondet.BranchNondet`), which
+    end up on `transport.delta`. `parent.draws[:fork_prefix_draws]` plus
+    `delta.draws` are the whole run's draws; a step-0 delta holds the whole run,
+    so it carries its prefix draws itself and counts `0`. An unmarked tape with
+    an agent that takes no required `nondet` gets `agent_fn` back unchanged."""
+    capture = capture_redactor(transport.matcher)
+    delta = transport.delta
+    nondet = BranchNondet(
+        parent.draws,
+        parent.provenance,
+        diverged=lambda: transport._i > step,
+        redact_fn=capture.apply_request if capture is not None else None,
+        reuse=reuse,
+        reuse_has_prefix=step == 0,
+    )
+    marked = nondet.sdk_ids_excluded
+    if not (marked or takes_nondet(agent_fn, marked=marked)):
+        return agent_fn
+
+    def run(client: anthropic.Anthropic) -> None:
+        run_with_nondet(agent_fn, client, nondet=nondet, patch_uuid=marked, scoped=True)
+        served = nondet.prefix_draws
+        delta.draws = [*(parent.draws[:served] if step == 0 else ()), *nondet.draws]
+        delta.provenance[_PREFIX_DRAWS_KEY] = str(0 if step == 0 else served)
+        if marked:
+            delta.provenance[SDK_IDS_PROVENANCE_KEY] = "true"
+
+    return run
 
 
 @dataclass
@@ -745,7 +800,7 @@ class ForkEngine:
     def fork(
         parent_tape: Tape,
         spec: BranchSpec,
-        agent_fn: Callable[[anthropic.Anthropic], Any] | str,  # the SAME agent
+        agent_fn: Callable[..., Any] | str,  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
@@ -815,8 +870,14 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
+        # The sandboxed child gets no draws yet: see `sandbox.py`.
+        agent = (
+            agent_fn
+            if isinstance(agent_fn, str)
+            else _with_draws(agent_fn, fork_transport, parent_tape, step)
+        )
         sandbox_tier = _run_agent(
-            agent_fn, client, inner, boundary_guard, confinement, sandbox, fork_transport
+            agent, client, inner, boundary_guard, confinement, sandbox, fork_transport
         )
 
         intervened_steps = (step,)
@@ -842,7 +903,7 @@ class ForkEngine:
     def fork_coalition(
         parent_tape: Tape,
         spec: CoalitionSpec,
-        agent_fn: Callable[[anthropic.Anthropic], Any] | str,  # the SAME agent
+        agent_fn: Callable[..., Any] | str,  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
@@ -896,8 +957,14 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
+        # The sandboxed child gets no draws yet: see `sandbox.py`.
+        agent = (
+            agent_fn
+            if isinstance(agent_fn, str)
+            else _with_draws(agent_fn, fork_transport, parent_tape, spec.first_step)
+        )
         sandbox_tier = _run_agent(
-            agent_fn, client, inner, boundary_guard, confinement, sandbox, fork_transport
+            agent, client, inner, boundary_guard, confinement, sandbox, fork_transport
         )
 
         first_request, _ = parent_tape.exchange(spec.first_step)
@@ -923,7 +990,7 @@ class ForkEngine:
     def rebase(
         old_branch: Branch,
         new_parent_tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[..., Any],  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
@@ -979,7 +1046,10 @@ class ForkEngine:
         )
 
         client = _fork_client(rebase_transport, api_key, live=post_fork_transport is None)
-        _run_agent(agent_fn, client, inner, boundary_guard, None)
+        agent = _with_draws(
+            agent_fn, rebase_transport, new_parent_tape, step, old_branch.delta_tape.draws
+        )
+        _run_agent(agent, client, inner, boundary_guard, None)
 
         # The fork point's own (request, forced-response) pair — same shape
         # as fork()/fork_coalition()'s divergence_exchange_digest input — is

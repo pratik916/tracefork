@@ -181,8 +181,9 @@ uv run tracefork eval run evals/ --agent pkg:agent --live --budget 2 --baseline 
 `propose` reads the results `blame` already stored ($0) and writes a **draft**; `run` skips
 drafts. The dataset gets a minimised copy of the tape: request and response bodies, response
 status and content type, request URLs without query, fragment or userinfo, the matcher name
-and the boundary label. Nondeterminism draws (environment values, file contents) and
-tool-exchange frames are left out. Bodies are **not** redacted (prefix matching needs them,
+and the boundary label. A case with `start_step` above 0 also keeps the clock, id and random
+draws its prefix needs; a tape with any environment or file draw keeps none, so an agent that
+puts those in its prefix needs `start_step` 0. Tool-exchange frames are left out. Bodies are **not** redacted (prefix matching needs them,
 and a canonicalizing matcher's request body also holds URL query values and matched headers),
 so a human has to check them, and `dataset.json`, for secrets before committing.
 Content-redacted tapes are refused.
@@ -313,8 +314,10 @@ opt-in `BoundaryGuard` turns the catchable violations into a loud error at recor
 **Your agent's own draws.** Take the recorder's source as `rec.nondet` and declare it on the
 agent, `def agent(client, nondet): ...`; `replay` and `verify` then pass the recorded draws
 back as `nondet=`, and serve direct `uuid.uuid4()` calls from the tape too. Keep only the agent
-inside the `with` block. `fork`, `blame`, `tournament` and `eval` do not supply a source yet, so
-an agent that requires `nondet` cannot be forked. To read a tape's draws yourself, use
+inside the `with` block. `fork`, `coalition-fork`, `blame`, `tournament` and `eval` supply it
+too: recorded draws up to the divergence point, fresh ones after it, which a fork keeps on its
+`delta_tape` (so two forks with different fresh draws have different digests). Asking for more
+or different draws than were recorded before that point is a divergence. To read a tape's draws yourself, use
 `tracefork.nondet.replay_nondet(tape.draws, tape.provenance)`. Tapes recorded before the SDK's
 idempotency-key uuids were left out mix them with yours; re-record to read those directly.
 
@@ -500,6 +503,7 @@ src/tracefork/        transport, tape, nondet, recorder, replay, matcher, redact
                       release_receipt, ci_calibration, tournament, interop, observability,
                       proxy, bedrock_transport, eventstream, boundary_guard, plugins,
                       session_* (ops, replay, cost, chaos), cross_tape_blame, locate, query,
+                      joint_blame (two-tape prototype), joint_validate,
                       cli, adapters/, providers/ (and more -- see the directory)
 src/tracefork_spike/  the original bit-exact record/replay spike
 web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, and a
@@ -507,7 +511,8 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
                       web/runs.html and web/session_report.html are the runs index / session report
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
-docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
+docs/                 stability, plugin API, packaging decisions, session design spike and
+                      cross-tape blame spec, release receipts
 tests/                3050 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```

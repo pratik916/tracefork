@@ -10,6 +10,8 @@ a divergence happened when it wasn't.
 agent with a `nondet` parameter is called as `agent_fn(client, nondet=...)` with
 the tape's `ReplayNondet` (on an unmarked tape only if the parameter is
 required). `bit_exact` speaks of requests only: draws left over do not fail it.
+Forks and evals make the same call (`nondet.run_with_nondet`) with a
+`nondet.BranchNondet`, which leaves the recording at the divergence point.
 
 **The replayed fingerprint** is `Tape.digest()` over the requests the agent made
 (in the matcher's stored form) and the responses it was served, so it can differ
@@ -35,7 +37,6 @@ from __future__ import annotations
 
 import enum
 import importlib
-import inspect
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,7 +50,7 @@ from .certificate import ReplayCertificate
 from .divergence import DivergenceDiagnostic, diagnose, diagnostic_to_dict
 from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher, get_matcher, registered_matchers
-from .nondet import DivergenceError, ReplayNondet, UuidPatch, find_divergence, replay_nondet
+from .nondet import DivergenceError, find_divergence, replay_nondet, run_with_nondet
 from .observability import instrument
 from .redact import capture_redactor, safe_defaults, shows_redaction
 from .tape import Tape
@@ -206,18 +207,6 @@ class _LastRequestTransport(httpx2.BaseTransport):
         return cast("httpx2.Response", response)
 
 
-def _takes_nondet(agent_fn: Callable[..., Any], *, marked: bool) -> bool:
-    """Whether to call `agent_fn(client, nondet=...)`. An optional `nondet` is
-    only filled for a tape whose draws are known to be the agent's own."""
-    try:
-        param = inspect.signature(agent_fn).parameters.get("nondet")
-    except (TypeError, ValueError):
-        return False
-    if param is None or param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
-        return False
-    return marked or param.default is param.empty
-
-
 class ReplayVerifier:
     """Replay a tape and report whether the agent reproduced it bit-exactly."""
 
@@ -292,20 +281,10 @@ class ReplayVerifier:
 
     def _run_agent(self, client: anthropic.Anthropic) -> None:
         """Call the agent with this tape's draws available (see the module docstring)."""
-        nondet: ReplayNondet = replay_nondet(self._tape.draws, self._tape.provenance)
-        marked = nondet.sdk_ids_excluded
+        nondet = replay_nondet(self._tape.draws, self._tape.provenance)
         # An unmarked or draw-less tape leaves `uuid4` real.
-        patch = UuidPatch(nondet) if marked and self._tape.draws else None
-        if patch is not None:
-            patch.install()
-        try:
-            if _takes_nondet(self._agent_fn, marked=marked):
-                self._agent_fn(client, nondet=nondet)
-            else:
-                self._agent_fn(client)
-        finally:
-            if patch is not None:
-                patch.restore()
+        patch_uuid = nondet.sdk_ids_excluded and bool(self._tape.draws)
+        run_with_nondet(self._agent_fn, client, nondet=nondet, patch_uuid=patch_uuid)
 
     def _check_provenance(self) -> None:
         """Opt-in: if `self._tape.provenance` is non-empty and recorded a

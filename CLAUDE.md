@@ -98,6 +98,12 @@ The product lives in `src/tracefork/`:
   `find_divergence()` unwraps a
   `DivergenceError` from the `APIConnectionError` the SDK wraps transport exceptions in —
   **keep this; without it a real divergence looks like a network blip.**
+  `takes_nondet`/`run_with_nondet` are the one way an agent is handed its draws (replay, fork,
+  eval). `BranchNondet` is the re-run source that leaves the recording: recorded draws until
+  `diverged()` (over-draw or a different kind/env name/path raises `DivergenceError`,
+  under-draw is undetectable), then fresh recorded ones; a rebase first reuses the old
+  branch's. Forks run in server worker threads, so their `UuidPatch` is `scoped=True` (a
+  `ContextVar`; raw `threading.Thread`s see the real `uuid4`); replay stays unscoped.
 - `boundary_guard.py` — `BoundaryGuard`, an **opt-in** (default off) record-mode guard:
   hard-errors on `threading.Thread.start`/`subprocess.Popen` (crossing the single-process
   boundary) and direct `random.random`/`time.monotonic`/`time.sleep` (bypassing
@@ -315,6 +321,11 @@ The product lives in `src/tracefork/`:
 - `fork.py` — `ForkTransport` runs three phases: prefix-replay ($0, request asserted to
   match the parent), mutation-injection (same request, swapped response), tail-record (the
   counterfactual continuation). `Branch` carries `prefix_replayed`/`tail_recorded` counts.
+  `fork`/`fork_coalition`/`rebase` wrap the agent in `_with_draws` (`nondet.BranchNondet`):
+  fresh draws land on `delta_tape.draws`, `delta_tape.provenance["fork_prefix_draws"]` counts
+  the parent draws the prefix used (parent prefix + delta rebuilds the run), and a step-0
+  delta holds all its draws itself. `branch_digest` covers them through `delta_tape.digest()`;
+  an unmarked tape with no required-`nondet` agent behaves as before.
   `ForkEngine.fork()` re-runs the **same** agent that produced the tape. With no
   `post_fork_transport` and no `api_key` (default `None`), the SDK resolves
   `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` and the base URL, so the tail is billed; an
@@ -597,6 +608,18 @@ The product lives in `src/tracefork/`:
   tape's already-persisted `causal_edges` rows in that cross-tape order — zero new execution,
   a read-only view over data the graph store already has. `tracefork session cross-blame
   <session_id>` is the CLI surface.
+- `joint_blame.py` — a two-tape PROTOTYPE of joint cross-tape coalition blame (one parent,
+  one child, one spawn edge; `docs/cross-tape-blame-spec.md`). `load_joint_session` refuses
+  any other shape; agents are `parent(client, spawn)`/`spawn(task)->str`/`child(client,
+  task)->str`. A step is a `RunRef`; each run stays request-checked and replayed for $0 until
+  its own forced response differs or the value crossing the spawn edge changed, and only then
+  calls the tail. `joint_shapley_rank` requires a bit-exact no-intervention joint replay,
+  then runs the unchanged `BlameEngine.shapley_rank` (walk, but-for check, budget) over the
+  flattened steps through its `coalition_fork` hook (`rank`/`shapley_rank`, `None` = the
+  `ForkEngine` path). Offline only; `CoalitionForkTransport` is untouched.
+  `joint_validate.py` is its planted-cause fixture (conjunctions spanning both tapes,
+  single-tape causes, true negatives); `tests/test_joint_blame.py` also proves it fails when
+  the engine is broken.
 - `session_ops.py` — small, directly-testable helpers backing `cli.py`'s `session` sub-app,
   zero engine-module changes: `parse_spawn_spec`/`record_session` batch-parse `--spawn
   PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one
@@ -838,7 +861,9 @@ The product lives in `src/tracefork/`:
   names) and their runner. `add_case` saves only a minimised tape (`_minimise_tape`:
   exchanges, status/content type, URLs without query/fragment/userinfo, matcher name,
   boundary) as `tapes/<digest>.tape`, never `*.tape.sqlite` (gitignored), and refuses
-  content-redacted tapes. Comparison tests successes out of `k`, so undefined trials count
+  content-redacted tapes. A case with `start_step > 0` also keeps draws (and the SDK-id
+  marker) unless any is `env`/`read_file`; `run_dataset` hands them to the agent through
+  `run_with_nondet`. Comparison tests successes out of `k`, so undefined trials count
   against their version. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
   copy of the tape prefix `[:start_step]`; oracles are a closed set (`string_match`,
   `field_diff`); budget math goes through `blame.exchange_costs`; comparison is per-case

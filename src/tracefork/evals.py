@@ -12,9 +12,13 @@ the caller.
 fresh response is graded. A trial that raises, diverges inside the recorded
 prefix, makes no fresh call or grades as ambiguous is *undefined*.
 
+**Nondeterminism.** The agent gets the case tape's draws up to ``start_step``
+and fresh ones after it (``nondet.BranchNondet``), as ``ReplayVerifier`` does.
+
 **Saved tapes** are minimised: only what a run reads is written (see
-``_minimise_tape``). Prompts and responses are kept verbatim, because prefix
-matching needs them, so a human has to check them for secrets.
+``_minimise_tape``; env and file draws are never written). Prompts and responses
+are kept verbatim, because prefix matching needs them, so a human has to check
+them for secrets.
 
 **Statistics.** A case passes only if all ``k`` trials succeed (an undefined
 trial is not a success, here and in the comparison), and the dataset
@@ -65,7 +69,12 @@ from .errors import TraceforkError
 from .field_oracle import FieldDiffOracle
 from .fork import describe_api_error, find_api_error
 from .matcher import get_matcher, registered_matchers
-from .nondet import find_divergence
+from .nondet import (
+    SDK_IDS_PROVENANCE_KEY,
+    BranchNondet,
+    find_divergence,
+    run_with_nondet,
+)
 from .redact import mark_derived
 from .tape import Tape, bare_url
 from .transport import TraceforkTransport
@@ -387,16 +396,28 @@ def _temp_path(directory: Path) -> Path:
     return Path(name)
 
 
-def _minimise_tape(tape: Tape) -> Tape:
+def _minimise_tape(tape: Tape, start_step: int) -> Tape:
     """The part of ``tape`` that loading, running and pricing a case read:
     exchanges, response status and content type, bare request URLs (the model
     id of some providers is in the path), the matcher name, and the boundary and
-    content-redaction markers. Nondeterminism draws, tool exchanges and all
-    other metadata are left out."""
+    content-redaction markers. Tool exchanges and all other metadata are left
+    out. Nondeterminism draws are kept, with the SDK-id marker that reads them,
+    only for a case that replays a prefix (``start_step > 0``) and only if none
+    holds an env value or file content, which must not reach a committed
+    dataset."""
     kept = _prefix_tape(tape, len(tape.exchanges))
     kept.agent_name = ""
     kept.request_urls = [bare_url(url) for url in kept.request_urls]
     mark_derived(kept, tape)
+    if (
+        start_step > 0
+        and tape.draws
+        and not any(kind in ("env", "read_file") for kind, _ in tape.draws)
+    ):
+        kept.draws = list(tape.draws)
+        marker = tape.provenance.get(SDK_IDS_PROVENANCE_KEY)
+        if marker is not None:
+            kept.provenance[SDK_IDS_PROVENANCE_KEY] = marker
     return kept
 
 
@@ -415,7 +436,7 @@ def add_case(directory: str | os.PathLike[str], case: dict[str, Any], tape: Tape
     if any(c.id == case["id"] for c in existing):
         raise EvalDatasetError(f"case id {case['id']!r} already exists in {target}")
 
-    tape = _minimise_tape(tape)
+    tape = _minimise_tape(tape, case["start_step"])
     digest = tape.digest()
     relative = f"tapes/{digest}.tape"
     entry = {**case, "tape": relative, "tape_digest": digest}
@@ -556,6 +577,11 @@ def _prefix_tape(tape: Tape, length: int) -> Tape:
     return prefix
 
 
+def _past_prefix(fresh: Tape, start_step: int) -> Callable[[], bool]:
+    """Whether a trial has left the recorded prefix (see `nondet.BranchNondet`)."""
+    return lambda: start_step == 0 or len(fresh.exchanges) > start_step
+
+
 def run_dataset(
     dataset: EvalDataset,
     agent_fn: Callable[..., Any],
@@ -574,7 +600,9 @@ def run_dataset(
     """Run every confirmed case ``k`` times.
 
     ``agent_fn`` is called as ``agent_fn(client)``, or ``agent_fn(client,
-    input)`` for a case with a non-null ``input``. ``priced`` turns on the
+    input)`` for a case with a non-null ``input``, plus ``nondet=`` on the same
+    rule as replay: the case tape's recorded draws up to ``start_step``, fresh
+    ones after it. ``priced`` turns on the
     budget checks and raises ``BudgetExceededError``.
     """
     cases = dataset.confirmed()
@@ -617,10 +645,20 @@ def run_dataset(
                     http_client=httpx2.Client(transport=transport),
                     max_retries=0,
                 )
-                if case.input is None:
-                    agent_fn(client)
-                else:
-                    agent_fn(client, json.loads(json.dumps(case.input)))
+                extra = () if case.input is None else (json.loads(json.dumps(case.input)),)
+                nondet = BranchNondet(
+                    case.tape.draws,
+                    case.tape.provenance,
+                    diverged=_past_prefix(fresh, case.start_step),
+                )
+                run_with_nondet(
+                    agent_fn,
+                    client,
+                    *extra,
+                    nondet=nondet,
+                    patch_uuid=nondet.sdk_ids_excluded,
+                    scoped=True,
+                )
                 if len(fresh.exchanges) <= case.start_step:
                     error = "the agent made no call past the recorded prefix"
                 else:

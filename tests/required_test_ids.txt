@@ -121,3 +121,13 @@ tests.test_sandbox_bypass::test_os_layer_blocks_every_bypass
 tests.test_sandbox::test_sandboxed_fork_matches_unsandboxed_branch
 tests.test_sandbox::test_credential_reaches_the_model_and_never_the_child
 tests.test_sandbox::test_cli_fork_sandbox_never_imports_the_agent_in_the_parent
+
+# Forks supply the agent's own draws: a fresh env secret never lands on a delta,
+# and concurrent forks in worker threads never take each other's uuids.
+tests.test_fork_draws::test_redacting_matcher_keeps_a_tail_env_secret_off_the_delta
+tests.test_fork_draws::test_concurrent_forks_each_get_their_own_draws
+
+# Joint two-tape blame: planted causes are credited exactly, and the validation
+# fails when the engine is broken.
+tests.test_joint_blame::test_every_planted_cause_is_credited_and_nothing_else
+tests.test_joint_blame::test_validation_fails_when_the_engine_is_broken
