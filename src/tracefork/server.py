@@ -1,8 +1,12 @@
 """FastAPI server for tracefork live mode.
 
-Serves the report HTML at / and JSON endpoints at /api/run/{run_id},
-/api/branch/{branch_id}, and /api/session/{session_id}. Single-threaded
-(uvicorn --workers 1).
+Serves the report HTML at / and the runs dashboard at /runs, plus JSON
+endpoints (/api/runs, /api/run/{run_id}, /api/branch/{branch_id},
+/api/branch/{run_id}/related, /api/session/{session_id}), click-to-fork
+POSTs (/api/run/{run_id}/fork and .../fork/estimate), an allowlist-confined
+SSE checkpoint tail (/api/checkpoint/tail), and OTel back-link redirects
+(/otel/{trace_id}[/{span_id}]). Single-worker (the `serve` CLI command runs
+uvicorn with workers=1).
 """
 
 from __future__ import annotations
@@ -269,6 +273,8 @@ async def get_run(run_id: str) -> JSONResponse:
     # this costs no extra `load_branch` round trips. Existing `/api/run`
     # consumers that ignore the new key are unaffected.
     data["branches"] = store.list_branches(run_id)
+    # Additive: deeper fork-of-fork rows, so the fork tree draws every level.
+    data["nested_branches"] = store.nested_branches(run_id)
     # Additive: the run's persisted causal edges (blame + Shapley results
     # `tracefork blame` already saved via `save_blame_report`/
     # `save_shapley_report`) — drives the fork-tree panel's causal heatmap
@@ -422,8 +428,8 @@ async def tail_checkpoint_endpoint(
 
 @app.get("/api/session/{session_id}")
 async def get_session(session_id: str) -> JSONResponse:
-    """A session's root run_id/created_at plus every tape reachable via its
-    spawn edges (`TapeStore.session_tapes`'s BFS) — out of scope for
+    """A session's root run_id/created_at plus the run_ids of every tape
+    reachable via its spawn edges (`TapeStore.session_tapes`'s BFS) — out of scope for
     report.html's UI itself (see store.py's module docstring), an
     additive JSON surface for a future/external consumer of the
     orchestration graph."""

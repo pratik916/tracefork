@@ -329,3 +329,82 @@ def test_save_tape_explicit_created_at_still_honored(tmp_path):
         assert "oldtape" in report.tapes_archived
     finally:
         store.close()
+
+
+# ── nested_branches (multi-level fork tree payload) ──────────────────────────
+
+
+def _promoted_chain(store: TapeStore) -> tuple[str, str, str]:
+    """root -> child -> grandchild -> great-grandchild, each parent promoted."""
+    store.save_tape(_small_tape(b"root"), run_id="root")
+    ids = []
+    parent = "root"
+    for step, tag in enumerate((b"child", b"grandchild", b"great")):
+        branch_id = store.save_branch(
+            parent_run_id=parent, divergence_step=step, delta_tape=_small_tape(tag)
+        )
+        store.save_tape(_small_tape(tag), run_id=branch_id)
+        ids.append(branch_id)
+        parent = branch_id
+    return ids[0], ids[1], ids[2]
+
+
+def test_nested_branches_empty_without_forks_or_promotion(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        store.save_tape(_small_tape(b"root"), run_id="root")
+        assert store.nested_branches("root") == []
+        store.save_branch(parent_run_id="root", divergence_step=0, delta_tape=_small_tape(b"b1"))
+        assert store.nested_branches("root") == []
+    finally:
+        store.close()
+
+
+def test_nested_branches_returns_deeper_rows_with_their_parent(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        child, grandchild, great = _promoted_chain(store)
+        rows = store.nested_branches("root")
+        assert {r["branch_id"]: r["parent_run_id"] for r in rows} == {
+            grandchild: child,
+            great: grandchild,
+        }
+        assert [r["divergence_step"] for r in rows] == [1, 2]
+    finally:
+        store.close()
+
+
+def test_nested_branches_terminates_on_a_cycle(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        store.save_tape(_small_tape(b"root"), run_id="root")
+        b = store.save_branch(parent_run_id="root", divergence_step=0, delta_tape=_small_tape(b"b"))
+        store.save_tape(_small_tape(b"b"), run_id=b)
+        store.save_branch(
+            parent_run_id=b, divergence_step=0, delta_tape=_small_tape(b"loop"), branch_id="root"
+        )
+        rows = store.nested_branches("root")
+        assert [(r["branch_id"], r["parent_run_id"]) for r in rows] == [("root", b)]
+    finally:
+        store.close()
+
+
+def test_direct_plus_nested_ids_match_related_descendants(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from tracefork.server import app as fastapi_app
+    from tracefork.server import init_store
+
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    _promoted_chain(store)
+    store.save_branch(parent_run_id="root", divergence_step=0, delta_tape=_small_tape(b"solo"))
+    store.close()
+
+    init_store(str(db))
+    client = TestClient(fastapi_app)
+    run = client.get("/api/run/root").json()
+    ids = [b["branch_id"] for b in run["branches"] + run["nested_branches"]]
+    related = client.get("/api/branch/root/related").json()
+    assert sorted(ids) == sorted(related["descendants"])
+    assert len(ids) == 4

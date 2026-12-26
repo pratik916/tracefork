@@ -770,3 +770,26 @@ def test_cli_report_defaults_to_the_plain_path_for_a_small_tape(tmp_path):
     content = out.read_text()
     assert "window.__TRACEFORK_DATA__ = " in content
     assert "window.__TRACEFORK_DATA_GZIP_B64__ = " not in content
+
+
+# ── nested fork-of-fork payload ────────────────────────────────────────────
+
+
+def test_nested_branches_defaults_to_empty_and_round_trips_escaped(tmp_path):
+    tape = _make_tape()
+    assert _tape_to_data(tape)["nested_branches"] == []
+
+    nested = [
+        {
+            "branch_id": "b2",
+            "parent_run_id": "b1",
+            "divergence_step": 0,
+            "mutation_desc": "</script><img src=x onerror=alert(1)>",
+        }
+    ]
+    out = tmp_path / "report.html"
+    generate_report(tape, out, nested_branches=nested)
+    content = out.read_text()
+    start = content.find("window.__TRACEFORK_DATA__ = ")
+    assert "</script" not in content[start : content.find(";\n", start)]
+    assert _extract_data(content)["nested_branches"] == nested

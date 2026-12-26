@@ -20,7 +20,8 @@ ground truth. This module adds three additive, OPT-IN pieces on top of the
 2. ``calibrate_oracle`` — runs any ``Oracle`` (typically an ``LLMJudgeOracle``)
    over a labeled gold set and measures its false-positive rate, false-negative
    rate, and Cohen's kappa against ground truth, flagging ``kappa_alert`` when
-   kappa < 0.6 (poor-agreement threshold, Landis & Koch 1977).
+   kappa < 0.6 (below Landis & Koch's 1977 "substantial" band, i.e. at best
+   moderate agreement).
 3. ``rogan_gladen_correct`` / ``debias_flip_rate`` — the Rogan-Gladen (1978)
    prevalence-correction estimator, applied to a step's observed flip-rate
    using the judge's calibrated FPR/FNR, plus a delta-method propagation of
@@ -204,7 +205,7 @@ register_oracle("llm_judge", LLMJudgeOracle)
 
 # ── gold-set calibration ─────────────────────────────────────────────────────
 
-#: Cohen's kappa below this is "poor agreement, at best" (Landis & Koch 1977);
+#: Cohen's kappa below this is at best "moderate" agreement (Landis & Koch 1977);
 #: `calibrate_oracle` flags it via `CalibrationResult.kappa_alert`.
 KAPPA_ALERT_THRESHOLD = 0.6
 
@@ -362,8 +363,10 @@ def debias_flip_rate(
     ``Var(true) ≈ Σ (∂true/∂x)² Var(x)`` over the three (assumed independent)
     inputs — each with its own binomial variance (``q`` over ``result``'s
     valid trials, ``fpr``/``fnr`` over the gold set's negative/positive
-    counts). Any additional judge-calibration variance only widens the
-    interval relative to sampling noise alone.
+    counts). The resulting interval is a normal-approximation (Wald-style)
+    ``corrected ± z·se``, clipped to ``[0, 1]`` — not a Wilson interval. Any
+    additional judge-calibration variance only widens the interval relative
+    to sampling noise alone.
     """
     fpr, fnr = calibration.fpr, calibration.fnr
     observed = result.flip_rate

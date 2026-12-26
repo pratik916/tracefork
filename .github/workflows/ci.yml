@@ -29,6 +29,8 @@ jobs:
         run: uv run ruff format --check .
       - name: Type check
         run: uv run mypy src/tracefork
+      - name: Architecture self-audit
+        run: uv run python -m tracefork.selfaudit
       - name: Node syntax-gate availability check
         # tests/test_web_ui.py's `node --check` syntax gate over web/*.html's
         # extracted <script> blocks (tracefork-sis.30) skips itself when

@@ -12,9 +12,10 @@ naive "re-price the whole session" baseline? It walks the spawn-edge DAG
 via ``_spawn_descendants`` (a BFS over ``store.spawn_children``, the same
 BFS-dedup shape as ``session_tapes``, just rooted at an arbitrary run
 instead of the session root) to find ``target_run_id``'s full transitive
-spawn subtree. Since ``spawn_edges`` has no per-step association between a
-parent tape and the child it spawned (a distinct, later ``spawn_step_index``
-bead), this is deliberately CONSERVATIVE: any fork of ``target_run_id`` is
+spawn subtree. Since this planner does not consult the optional, nullable
+``spawn_edges.spawn_step_index`` column (absent on edges recorded without
+it), it has no per-step association between a parent tape and the child it
+spawned, so this is deliberately CONSERVATIVE: any fork of ``target_run_id`` is
 assumed to potentially invalidate its ENTIRE spawn subtree, not just
 descendants spawned at-or-after the specific forked step. Everything else
 in the session — ancestors and siblings reached via a different DAG path —

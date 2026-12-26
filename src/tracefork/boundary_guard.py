@@ -106,6 +106,9 @@ at this boundary, never derived from the agent's own tool-call arguments —
 the classic confused-deputy hole. This targets a fixed local allowlist
 boundary (loopback-proxy-style), not a full OS sandbox: Landlock/Seatbelt-
 grade backends are an explicitly out-of-scope future escalation tier.
+Limits of the lite layer: only `socket.socket.connect` is patched (not
+`connect_ex` or non-str addresses), and an `open()` given an integer file
+descriptor or other non-path object is not checked.
 `confinement=None` (the default) leaves both `builtins.open` and
 `socket.socket.connect` completely unpatched — byte-identical to the
 guard's pre-`ConfinementSpec` behavior.
@@ -154,7 +157,8 @@ class ConfinementViolationError(BoundaryViolationError):
 
     Since tracefork-bge.72, both raise sites (`_guarded_open`,
     `_guarded_socket_connect`, below) additionally set optional structured
-    keyword-only attributes -- `violation_kind` (`"write"`/`"connect"`),
+    attributes (passed as keyword-only constructor arguments) -- `violation_kind`
+    (`"write"`/`"connect"`),
     `attempted` (the denied path/host), and whichever of
     `declared_writable_roots`/`declared_allowed_hosts` applies -- so a caller
     (see `confinement_diagnostics.py`) can build a typed diagnostic from the

@@ -953,3 +953,27 @@ def test_tracefork_spike_is_not_a_wheel_package():
     coverage_source = data["tool"]["coverage"]["run"]["source"]
     assert "src/tracefork_spike" not in coverage_source
     assert not any("tracefork_spike" in s for s in coverage_source)
+
+
+def test_report_embeds_nested_branches_for_run_id_but_not_tape(tmp_path):
+    db = tmp_path / "store.db"
+    tape = _record_clean_tape()
+    store = TapeStore(str(db))
+    store.save_tape(tape, run_id="run1")
+    child = store.save_branch(parent_run_id="run1", divergence_step=0, delta_tape=tape)
+    store.save_tape(tape, run_id=child)
+    nested = store.save_branch(parent_run_id=child, divergence_step=0, delta_tape=tape)
+    store.close()
+    tape_path = tmp_path / "run.tape.sqlite"
+    tape.save(str(tape_path))
+
+    def _nested(args):
+        out = tmp_path / "report.html"
+        result = runner.invoke(app, ["report", *args, "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        content = out.read_text()
+        start = content.find("window.__TRACEFORK_DATA__ = ") + len("window.__TRACEFORK_DATA__ = ")
+        return json.loads(content[start : content.find(";\n", start)])["nested_branches"]
+
+    assert [b["branch_id"] for b in _nested(["run1", "--store", str(db)])] == [nested]
+    assert _nested(["--tape", str(tape_path)]) == []

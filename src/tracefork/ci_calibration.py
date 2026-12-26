@@ -5,8 +5,9 @@ nominally labeled 95% actually *achieves* ~95% coverage. This module closes
 that gap using the canonical calibration methodology of Brown, Cai &
 DasGupta, "Interval Estimation for a Binomial Proportion" (Statistical
 Science, 2001): fix a KNOWN ground-truth success probability ``true_p``,
-draw many independent Bernoulli(``n_trials``) replicates, compute the
-candidate CI for each replicate, and measure the empirical fraction of
+draw many independent replicates (each ``n_trials`` Bernoulli(``true_p``)
+draws, summarized as a success count), compute the candidate CI for each
+replicate, and measure the empirical fraction of
 replicates whose interval actually contains ``true_p`` ("empirical
 coverage"). Their central finding — that Wald intervals have erratic,
 often badly undercovering behavior while Wilson/Jeffreys track nominal
@@ -74,8 +75,9 @@ DEFAULT_N_REPEATS = 2000
 DEFAULT_CONFIDENCE = 0.95
 
 #: Tolerance multiplier applied to the Monte Carlo error of the coverage
-#: estimate itself: a coverage value more than this many MC-error units away
-#: from nominal is flagged as a regression rather than noise. 4 sigma keeps
+#: estimate itself: a coverage value more than this many MC-error units
+#: BELOW nominal is flagged as a regression rather than noise (over-coverage
+#: is never flagged; see `CoverageResult.within_tolerance`). 4 sigma keeps
 #: the false-alarm rate at a fixed seed effectively zero while still catching
 #: a genuinely miscalibrated backend (which misses nominal by many, many
 #: multiples of the Monte Carlo error, not a handful of sigma).

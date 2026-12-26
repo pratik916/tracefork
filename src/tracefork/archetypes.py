@@ -370,7 +370,7 @@ def run_or_redundancy(
 ) -> ArchetypeResult:
     """Two INDEPENDENTLY-sufficient OR-causes at `pos_a` < `pos_b`, over an
     `n_turns`-exchange tape -- the OR-mirror of `competing_faults.py`'s
-    ROOT/ECHO AND case, but with no shared marker text between the two
+    ROOT/ECHO case, but with no shared marker text between the two
     causes (see `_or_fails`).
 
     With `active=OR_BOTH` (the default): `pos_a` (the earlier, first-seen

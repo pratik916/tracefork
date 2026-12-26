@@ -2,11 +2,23 @@
 
 *Synthesis of six adversarially-vetted research dimensions on Python packaging for optional, extra-gated framework integrations. Every load-bearing claim below is tied to a primary source; where the underlying evidence was **DISPUTED** or **NUANCED**, that is called out inline rather than smoothed over.*
 
+> **Status as of 1.0.0.** Items 1-5 of the sequenced plan in section 3 are implemented in
+> `pyproject.toml` and the adapters: per-integration extras kept; speculative caps relaxed to
+> floors (caps remain only on `openai-agents`, `autogen`, `crewai`, `adk`); the curated
+> `all = ["tracefork[providers,bedrock,mcp,observability]"]` extra; chained `raise ... from exc`
+> in every adapter's `require_<name>()` guard (per-module hints, not the shared `require_extra`
+> helper sketched below); quoted bracket installs in the README; and the `tracefork.adapters`
+> entry-point group. Still **not** done: item 6 (`dev` is still an extra -- `uv sync --extra dev`)
+> and item 7 (no runtime version/feature checks). Since this was written, the `pydantic-ai`
+> extra (floor only, no cap) and the `mutation` extra were added, so the extras are now `dev,
+> providers, bedrock, mcp, frameworks, openai-agents, crewai, autogen, adk, pydantic-ai,
+> observability, mutation, all`.
+
 ---
 
 ## 1. TL;DR verdict
 
-- **Keep per-integration PEP 621 extras — they are mandatory, not stylistic.** PEP 735 dependency-groups are *structurally unreachable* via `pip install tracefork[adk]` (they are excluded from published wheel/sdist metadata and have no install interface), so extras are the only bracket-installable mechanism for user-facing integrations ([PEP 735, Final](https://peps.python.org/pep-0735/); [Dependency Groups spec](https://packaging.python.org/en/latest/specifications/dependency-groups/)). Do **not** split the ~9 thin, first-party, observer-only adapters into separate `tracefork-*` distributions — tracefork has none of the conditions (scale, decoupled cadence, distributed ownership) that drove the famous splits ([Airflow AIP-8](https://cwiki.apache.org/confluence/display/AIRFLOW/AIP-8+Split+Providers+into+Separate+Packages+for+Airflow+2.0); [LangChain v0.1](https://www.langchain.com/blog/langchain-v0-1-0)).
+- **Keep per-integration PEP 621 extras — they are mandatory, not stylistic.** PEP 735 dependency-groups are *structurally unreachable* via `pip install tracefork[adk]` (they are excluded from published wheel/sdist metadata and have no install interface), so extras are the only bracket-installable mechanism for user-facing integrations ([PEP 735, Final](https://peps.python.org/pep-0735/); [Dependency Groups spec](https://packaging.python.org/en/latest/specifications/dependency-groups/)). Do **not** split the ~7 thin, first-party, observer-only framework adapters into separate `tracefork-*` distributions — tracefork has none of the conditions (scale, decoupled cadence, distributed ownership) that drove the famous splits ([Airflow AIP-8](https://cwiki.apache.org/confluence/display/AIRFLOW/AIP-8+Split+Providers+into+Separate+Packages+for+Airflow+2.0); [LangChain v0.1](https://www.langchain.com/blog/langchain-v0-1-0)).
 - **Add a *curated* `all` extra via a self-reference — but deliberately exclude the mutually-heavy framework stacks.** A single god-`all` over five independently-capped, fast-moving agent frameworks is a fragility and bloat anti-pattern ([PEP 771 bloat guidance](https://peps.python.org/pep-0771/)). Ship `all = ["tracefork[providers,bedrock,mcp,observability]"]` and leave the framework stacks to their own extras. Self-referential extras are well-supported and, under hatchling, flattened into concrete metadata at build time ([Hynek Schlawack](https://hynek.me/articles/python-recursive-optional-dependencies/); [core-metadata thread](https://discuss.python.org/t/core-metadata-for-self-referential-extras/77793)).
 - **Drop the *speculative* `<2`/`<3` caps; keep caps only on genuinely churny/pre-stable deps, each with an inline rationale + revisit note.** In Python's flat graph a library upper-cap cannot be overridden downstream and is permanent once on PyPI ([Schreiner](https://iscinumpy.dev/post/bound-version-constraints/); [PyPA install_requires](https://packaging.python.org/en/latest/discussions/install-requires-vs-requirements/)). Replace the `langchain-core<2` cap with a floor + targeted `!=`; keep single-major caps on `openai-agents` (0.x), `autogen`, `crewai`, and `google-adk` **only** because their adapters inject into private/undocumented internals — Schreiner's blessed exception.
 - **Upgrade the runtime guard to `raise ImportError(HINT) from exc`.** Keep the lazy `X_available()`/`require_X()` pair and the exact-extra-name hint; the one high-confidence, do-it-now change is preserving the chained cause so an *installed-but-broken* dependency's real error survives ([Real Python](https://realpython.com/python-raise-exception/); [Python exception chaining](https://docs.python.org/3/library/exceptions.html)).
@@ -36,13 +48,13 @@
 
 **Best practice: keep integrations as extras until an adapter independently needs decoupled release cadence, gains an external co-maintainer, or develops a conflicting hard dependency — never split on integration *count*.** The decisive precondition behind every famous split was **scale + independent cadence + dependency isolation**, not count. Airflow's AIP-8 split providers for release-cadence and distributed-expertise reasons and *explicitly named the cost*: **"in the long-term structure there are many more packages to maintain"** ([AIP-8](https://cwiki.apache.org/confluence/display/AIRFLOW/AIP-8+Split+Providers+into+Separate+Packages+for+Airflow+2.0)). LangChain split at **700+ integrations** to fix install headaches, enable per-package breaking-change versioning, and de-bloat an unstable core with CVE exposure ([LangChain v0.1](https://www.langchain.com/blog/langchain-v0-1-0); [v0.2](https://blog.langchain.com/langchain-v02-leap-to-stability/)).
 
-**NUANCED — the load-bearing reason is scale/cadence, not "no external partners."** Airflow's own docs confirm many providers are **community-maintained**, so external ownership is a *common but not necessary* trigger ([apache-airflow-providers](https://airflow.apache.org/docs/apache-airflow-providers/)). tracefork lacks the scale (~9 vs 58–700) and any cadence-decoupling need regardless. At its profile — solo maintainer, guarded imports already containing blast radius to opt-in users — a split's benefits are near-zero and AIP-8's named cost (N repos, N pipelines, an N×N core-vs-adapter compatibility matrix) lands in full.
+**NUANCED — the load-bearing reason is scale/cadence, not "no external partners."** Airflow's own docs confirm many providers are **community-maintained**, so external ownership is a *common but not necessary* trigger ([apache-airflow-providers](https://airflow.apache.org/docs/apache-airflow-providers/)). tracefork lacks the scale (~7 vs 58–700) and any cadence-decoupling need regardless. At its profile — solo maintainer, guarded imports already containing blast radius to opt-in users — a split's benefits are near-zero and AIP-8's named cost (N repos, N pipelines, an N×N core-vs-adapter compatibility matrix) lands in full.
 
 *Future-proofing:* register an `importlib.metadata` entry-point group (e.g. `tracefork.adapters`) resolved by `adapters/base.py`, so a *later* extraction of any single adapter is non-breaking.
 
 ### 2.4 Naming / normalization
 
-**Best practice: lowercase-hyphen extra names — which tracefork already uses — are PEP 685/PEP 503 conformant; no rename is required.** PEP 685 mandates that extras be compared and *written* normalized (`re.sub(r"[-_.]+", "-", name).lower()`) and that generators error if two extras collide ([PEP 685](https://peps.python.org/pep-0685/); [Name normalization](https://packaging.python.org/en/latest/specifications/name-normalization/)). Hatchling normalizes extra names by default ([Hatch metadata docs](https://hatch.pypa.io/latest/config/metadata/)). tracefork's ten names (`dev, providers, bedrock, mcp, frameworks, openai-agents, crewai, autogen, adk, observability`) are all-lowercase, already-normalized, and collision-free — the MUST-error branch cannot fire.
+**Best practice: lowercase-hyphen extra names — which tracefork already uses — are PEP 685/PEP 503 conformant; no rename is required.** PEP 685 mandates that extras be compared and *written* normalized (`re.sub(r"[-_.]+", "-", name).lower()`) and that generators error if two extras collide ([PEP 685](https://peps.python.org/pep-0685/); [Name normalization](https://packaging.python.org/en/latest/specifications/name-normalization/)). Hatchling normalizes extra names by default ([Hatch metadata docs](https://hatch.pypa.io/latest/config/metadata/)). tracefork's ten names at the time of writing (`dev, providers, bedrock, mcp, frameworks, openai-agents, crewai, autogen, adk, observability`; `pydantic-ai`, `mutation` and `all` were added later and follow the same rules) are all-lowercase, already-normalized, and collision-free — the MUST-error branch cannot fire.
 
 **Three framing corrections (none change the KEEP verdict):**
 - The transparent underscore↔hyphen equivalence is a **post-685-tooling property only**. The [huggingface_hub #3029](https://github.com/huggingface/huggingface_hub/issues/3029) bug shows pip ≤ 22.0.2 *silently skipped* a mismatched `hf_transfer` extra; pip 25.0.1+ tolerates it. This "doubly matters" for a self-referential `all`: both the extra name and the bracket must normalize consistently.
@@ -83,7 +95,7 @@
 
 **Decisions, sequenced.**
 
-### For the next 0.2.1 release (do now — pyproject + docs + one runtime idiom)
+### For the 0.2.1 release (as planned at the time; implemented, see the status note above — pyproject + docs + one runtime idiom)
 
 **1. Keep per-integration extras.** No structural change; they are the only bracket-installable mechanism.
 

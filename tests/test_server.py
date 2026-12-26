@@ -458,3 +458,19 @@ async def test_fork_runs_off_the_event_loop_so_concurrent_requests_are_not_block
         "flight — the event loop was blocked, so the fork ran synchronously "
         "on it instead of off-loop"
     )
+
+
+def test_get_run_populates_nested_branches(tmp_path):
+    db_path, run_id, branch_id = _seed_run_with_blame_shapley_and_branch(tmp_path)
+    store = TapeStore(str(db_path))
+    store.save_tape(_small_tape(b"branch"), run_id=branch_id)
+    nested_id = store.save_branch(
+        parent_run_id=branch_id, divergence_step=0, delta_tape=_small_tape(b"nested")
+    )
+    store.close()
+
+    init_store(str(db_path))
+    body = TestClient(fastapi_app).get(f"/api/run/{run_id}").json()
+    assert [(b["branch_id"], b["parent_run_id"]) for b in body["nested_branches"]] == [
+        (nested_id, branch_id)
+    ]

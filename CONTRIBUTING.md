@@ -14,12 +14,17 @@ uv sync --extra dev
 This installs the runtime deps (`anthropic`, `zstandard`, `typer`, `fastapi`, `uvicorn`)
 plus the dev toolchain (`pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `mypy`).
 
+The packaging tests (`tests/test_pyproject_packaging.py`) need **uv 0.9.6 or newer**, the
+first release with `uv build --clear`. With an older or missing uv they skip under plain
+`pytest`, but `scripts/e2e.sh` and CI treat those skips as failures. `uv self update`
+upgrades a standalone install.
+
 ## Running everything locally
 
 All of the following are offline and **$0** — no `ANTHROPIC_API_KEY`, no network:
 
 ```bash
-uv run pytest -q                        # full offline suite (1641 tests, $0, no key)
+uv run pytest -q                        # full offline suite (1669 tests, $0, no key)
 uv run tracefork validate               # self-validation: blame vs injected, known faults
 uv run tracefork validate --check       # regression-gate vs experiments/validation_report_committed.json
 uv run ruff check .                     # lint
@@ -35,7 +40,8 @@ so a green run here means CI will be green too:
 bash scripts/e2e.sh
 ```
 
-That's `uv sync`, lint, format check, type check, the full test suite with coverage,
+That's `uv sync`, lint, format check, type check, the architecture self-audit
+(`python -m tracefork.selfaudit`), the full test suite with coverage,
 `scripts/check_executed_evidence.py` (CI's sentinel against faked-passing evidence),
 `tracefork validate --check`, the replay-fixture-corpus gate, `tracefork bench`, a
 package build + `twine check`, and a wheel-install smoke test — one PASS/FAIL verdict.
@@ -47,7 +53,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy src/tracefork
 ```
 
 CI (`.github/workflows/ci.yml`) runs most of the same checks as `scripts/e2e.sh` — lint,
-format check, type check, tests + coverage with `--junit-xml`,
+format check, type check, the architecture self-audit, tests + coverage with `--junit-xml`,
 `scripts/check_executed_evidence.py`, the `validate --check` regression gate, a package
 build, `twine check`, and the wheel-install smoke test — across Python 3.12/3.13/3.14,
 on every pull request. It does **not** separately run the replay-fixture-corpus gate

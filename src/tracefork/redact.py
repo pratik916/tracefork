@@ -7,8 +7,11 @@ user PII. Redaction here is:
 * **opt-in** — nothing in this module runs unless a `Redactor` is built and
   passed to `Recorder`/`AsyncRecorder` (default: `redactor=None`, unchanged
   behavior);
-* **metadata-always** — once a `Redactor` is in use, header/secret-env-value
-  scrubbing always runs (there is no knob to keep a live secret on a tape);
+* **metadata-always** — a `Redactor` built via `safe_defaults()` always runs
+  header/secret-env-value scrubbing (there is no knob to keep a live secret on
+  a tape; a bare `Redactor()` has no filters or extra headers until you add
+  them, and header redaction only has an effect when the wrapped matcher's
+  canonical form captures headers);
 * **content-opt-in** — message CONTENT redaction is a separate, explicit
   layer: `safe_defaults()` alone never touches content or sets the forensic
   flag; only reaching for `with_content_redaction()` turns it on. Once opted

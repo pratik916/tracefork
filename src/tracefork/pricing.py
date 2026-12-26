@@ -152,10 +152,10 @@ def get_cache_rates(model: str | None, provider: str | None = None) -> tuple[flo
 def parse_cache_tokens(resp: bytes) -> tuple[int, int]:
     """Best-effort ``(cache_read_input_tokens, cache_creation_input_tokens)``
     parsed directly from a raw Anthropic-wire-format response body's
-    ``usage`` object. Returns ``(0, 0)`` on any parse failure, or when either
-    field is absent -- a tape recorded before prompt caching was in play, a
-    non-Anthropic response body, or a streaming/opaque marker (the same
-    tolerance ``blame._avg_tokens``'s own fallback already has for
+    ``usage`` object. Returns ``(0, 0)`` on any parse failure, and counts an
+    absent field as ``0`` (each field independently) -- a tape recorded before
+    prompt caching was in play, a non-Anthropic response body, or a
+    streaming/opaque marker (the same tolerance ``blame._avg_tokens``'s own fallback already has for
     ``input_tokens``/``output_tokens``).
 
     Lives here rather than on ``providers.base.NormalizedResponse`` /

@@ -27,11 +27,16 @@ first place" complement.
 
 Read-only: only `ast.parse`s each file's source *text*. Never imports or
 executes any file under the scanned package — offline/$0-safe.
+
+`python -m tracefork.selfaudit` (exit 1 on a violation or an empty scan) is run
+by `scripts/e2e.sh` and `.github/workflows/ci.yml`.
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +47,7 @@ __all__ = [
     "ArchitectureViolation",
     "scan_file_for_violations",
     "audit_package",
+    "main",
 ]
 
 
@@ -142,3 +148,41 @@ def audit_package(package_root: Path) -> list[ArchitectureViolation]:
     for path in package_root.rglob("*.py"):
         violations.extend(scan_file_for_violations(path, package_root))
     return sorted(violations, key=lambda v: (v.file, v.lineno))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point. Returns a process exit code (0 or 1).
+
+    Scanning zero files is a failure, so a wrong path can never pass the gate.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m tracefork.selfaudit",
+        description="Fail on any unsanctioned nondeterminism/boundary call.",
+    )
+    parser.add_argument(
+        "package_root",
+        type=Path,
+        nargs="?",
+        default=Path(__file__).resolve().parent,
+        help="directory to scan (default: the installed tracefork package)",
+    )
+    root: Path = parser.parse_args(argv).package_root
+
+    file_count = sum(1 for _ in root.rglob("*.py"))
+    if not file_count:
+        print(f"selfaudit: no Python files found under {root}", file=sys.stderr)
+        return 1
+
+    violations = audit_package(root)
+    if violations:
+        print("selfaudit: FAILED", file=sys.stderr)
+        for violation in violations:
+            print(f"  - {violation.file}:{violation.lineno}: {violation.call}", file=sys.stderr)
+        return 1
+
+    print(f"selfaudit: OK ({file_count} files scanned, no unsanctioned calls)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

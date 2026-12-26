@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1641 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(1669 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1641 tests)
+uv run pytest -q                     # full offline suite (1669 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -37,15 +37,16 @@ uv run tracefork bench                # long-tape competing-fault discrimination
 uv run python examples/demo_report.py   # write examples/demo_report.html (the README screenshot)
 uv run python -m tracefork_spike     # the original Spike 0 bit-exact replay receipt
 uv run tracefork --help              # replay, verify, fork, coalition-fork, converge, conflicts, diff,
-                                      # report, receipt, settlement-diff, serve, blame, tournament,
+                                      # report, receipt, release-receipt, settlement-diff, serve, blame, tournament,
                                       # validate, bench, proxy, export, ingest, prune, coverage,
                                       # corpus-blame, locate, query, bundle-export, bundle-import;
                                       # sub-apps: `branch` (descendants/ancestors/siblings) and
                                       # `session` (create/spawn/show/cost/divergence/cross-blame/chaos/
                                       # record/replay/fork/blame/serve/board)
 uv run tracefork replay --check experiments/replay_fixtures   # replay-as-regression gate
-bash scripts/e2e.sh                  # single-receipt gate: sync, lint, type-check, tests+coverage,
-                                      # validate --check, replay --check, bench, build+twine, one PASS banner
+bash scripts/e2e.sh                  # single-receipt gate: sync, ruff check+format, mypy, README link check, tests+coverage,
+                                      # test-count claims vs junit.xml, executed-evidence check, validate --check,
+                                      # replay --check, bench, build+twine, wheel smoke, one PASS banner
 ```
 
 ## Architecture (the parts that span files)
@@ -135,8 +136,9 @@ The product lives in `src/tracefork/`:
   seeded, physically-possible reordering of a recorded schedule (chaos-mode replay) for
   race/ordering-bug analysis; **do NOT** add awaits/ordering to the sequential or sync path.
   A keyword-only `on_exchange` hook (opt-in, default `None`) fires once, immediately
-  after `tape.append_exchange`, in the record branch only — the crash-safe-checkpoint
-  seam (see `checkpoint.py`); never fired on replay or the async ordered-release/chaos path.
+  after `tape.append_exchange`, in the record branch (and the sync-only `new_episodes` mode's
+  beyond-the-tape recording branch) — the crash-safe-checkpoint
+  seam (see `checkpoint.py`); never fired on strict replay or the async ordered-release/chaos path.
 - `tape.py` — `Tape` is content-addressed (sha256 blobs) + an ordered event log,
   persistable to SQLite, with a hash-chain `digest()` fingerprint. `to_bytes`/`from_bytes`
   emit a **versioned envelope** (`TAPE_MAGIC` + uint16 version, then a zstd + content-
@@ -158,7 +160,12 @@ The product lives in `src/tracefork/`:
   `request_url` fallback and its downstream consumers (`blame.py`'s `_detect_model`,
   `interop.py`); like `async_batches`/`provenance` it is metadata only, **never** fed into
   `digest()`, so every tape's digest is unchanged and a pre-v6 tape upcasts to
-  `[""] * len(exchanges)`. It's a JSON
+  `[""] * len(exchanges)`. **v7** (current, `constants.TAPE_FORMAT_VERSION`) adds
+  `response_status`/`response_content_type` (parallel-indexed to `exchanges`: the real HTTP
+  status and content-type captured at each exchange's capture seam, so a recorded non-2xx
+  response replays with the SAME status instead of a hard-coded 200/`application/json`); same
+  metadata-only discipline, **never** fed into `digest()`, and pre-v7 tapes upcast to
+  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. It's a JSON
   header + zstd blobs, **not pickle** — no
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
@@ -224,12 +231,16 @@ The product lives in `src/tracefork/`:
   Server-Sent Events, pushing only sha256 digests of each new exchange's request/response
   bytes (never the raw bytes) plus a terminal `done` frame once `checkpoint_status` reports
   `was_finalized`. Deliberately **not** mounted onto `server.py`'s app in this module — its
-  own tests mount `router` on a throwaway `FastAPI()` instance instead; `live.py`'s
+  own tests mount `router` on a throwaway `FastAPI()` instance instead (and, unlike `live.py`'s
+  endpoint, it does NOT apply the checkpoint-directory allowlist); `live.py`'s
   `tail_checkpoint` (below) is the function actually wired into `server.py`'s live endpoint.
   No `run_id`-registry, no `web/report.html` wiring — each a separate, out-of-scope
   follow-up per the module's own scope note.
 - `live.py` — `tail_checkpoint(path, since_seq=, poll_interval=, max_polls=)` is the async
-  generator `server.py`'s `GET /api/checkpoint/tail` actually streams: polls a
+  generator `server.py`'s `GET /api/checkpoint/tail` actually streams (the endpoint 403s any
+  `path` outside an operator-allowlisted directory — `checkpoint.py`'s
+  `TRACEFORK_CHECKPOINT_DIRS` env / `tracefork serve --allow-checkpoint-dir`, via
+  `resolve_confined_checkpoint_path`; default deny): polls a
   `checkpoint.py`-backed recording and yields one SSE `event: exchange` frame per
   newly-committed exchange (reusing `report._tape_to_data`'s per-exchange preview shape via
   a throwaway single-exchange `Tape` — zero new summarization logic) plus a terminal
@@ -355,10 +366,12 @@ The product lives in `src/tracefork/`:
   and deleted from the live `tapes` table — the order the live `branches` ->
   `tapes` foreign key requires — all inside one `BEGIN IMMEDIATE`/
   `_write_lock` transaction. `dry_run=True` computes the candidate set with
-  zero writes. Archived rows are never deleted by anything; reclaiming that
-  space is a distinct, out-of-scope, higher-risk step. `StorageBackend` is
+  zero writes. Archived rows are never deleted by anything; `vacuum()` (surfaced as
+  `tracefork prune --vacuum`, mutually exclusive with `--dry-run`) only compacts the free pages
+  the live-table deletes left behind and returns `(size_before, size_after)`. `StorageBackend` is
   deliberately NOT extended with `prune` (kept `TapeStore`-only for now); the
-  `tracefork prune` CLI command always exits 0 (a maintenance op, not a gate).
+  `tracefork prune` CLI command always exits 0 (a maintenance op, not a gate) except
+  for the `--dry-run`/`--vacuum` conflict, which exits 1.
   `save_blame_report`/`save_shapley_report` persist `blame.py`'s
   `FlipRateResult`/`ShapleyResult`s into a `causal_edges` table (upsert-by-
   replace on `edge_id=f"{run_id}:{step_index}:{method}"`, so a re-blame
@@ -587,8 +600,9 @@ The product lives in `src/tracefork/`:
   error of the coverage estimate itself, which sets both the tolerance band
   a cell is judged against and the minimum trustworthy replicate count
   (`DEFAULT_N_REPEATS = 2000`). Pure math, deterministic given a seed,
-  offline/$0 — no fork/agent/API calls. Standalone diagnostic today (not
-  wired into any CLI command or gate).
+  offline/$0 — no fork/agent/API calls. Its only in-tree consumer is
+  `release_receipt.py`/`tracefork release-receipt`, which runs `run_calibration()` as
+  evidence and fails (exit 1) on a coverage regression; no other CLI command or gate uses it.
 - `judge.py` — OPT-IN, additive on top of `blame.py`'s `Oracle` protocol (never imported by the
   default $0 path): `LLMJudgeOracle` is a binary-rubric judge with few-shot examples, a
   configurable ("cross-family") judge model with a self-judge guard, position-swap averaging
@@ -687,8 +701,9 @@ The product lives in `src/tracefork/`:
   tournament result is a new artifact, not yet wired into the report UI).
 - `fork_allowlist.py` — the security gate for `server.py`'s click-to-fork endpoints: nothing
   is fork-able through `POST /api/run/{id}/fork[/estimate]` unless the operator explicitly
-  allowlists it (`TRACEFORK_FORK_AGENTS` env var, or `serve --allow-fork-agent
-  name=module:fn`, repeatable) — the same opt-in-only posture `plugins.py`'s entry-point
+  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable; `parse_allowlist_env`
+  also parses a `TRACEFORK_FORK_AGENTS` env var, but `serve` does not currently call it, so
+  only the flag reaches the server) — the same opt-in-only posture `plugins.py`'s entry-point
   registry already establishes; merely running the server must never be enough to let a
   request re-execute arbitrary agent code. `parse_allowlist_env`/`resolve_agent_fn` parse and
   resolve it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
@@ -729,9 +744,12 @@ The product lives in `src/tracefork/`:
   `branch_digest`) as inline SVG — no new JS library, no CDN — following
   `renderTimeline`'s existing vanilla-JS pattern; a live-mode node click
   fetches `/api/branch/{id}`, a static report shows an honest
-  'live-mode-only' affordance instead. The panel renders one level (a run's
-  direct branches) — a full multi-level fork-of-fork DAG render is future
-  scope (see `store.py`'s `branches_forked_from`). Additive since:
+  'live-mode-only' affordance instead. The panel renders every fork-of-fork
+  level as a collapsible indented tree: `branches` (direct) plus
+  `nested_branches` (`store.py`'s `TapeStore.nested_branches`, deeper rows with
+  `parent_run_id`), with cycle guarding, ARIA tree keyboard support, and causal
+  heatmap classes on direct branches only; a nested branch's diff is taken
+  against its own parent run. Additive since:
   `_tape_to_data`/`generate_report` also accept `causal_edges`/`branch_details`/`shapley`/
   `cost_profile`/`causal_closure`/`run_id` (each falsy-default, same empty-state pattern as
   `branches`) — `causal_edges` (persisted blame/Shapley rows) and `branch_details` (each
@@ -746,16 +764,23 @@ The product lives in `src/tracefork/`:
   fork-promotion lineage that may belong to OTHER run_ids — distinguished from this run's own
   blame rows via `run_id`. `cli.py`'s `report` command populates all of these when loaded via
   `run_id` (still empty on the `--tape` path, the same documented scope limit); `server.py`'s
-  `GET /api/run/{id}` populates `causal_edges`/`cost_profile`/`causal_closure` the same way.
+  `GET /api/run/{id}` populates `causal_edges`/`shapley`/`branch_details`/`cost_profile`/
+  `causal_closure` the same way. `generate_report` additionally takes
+  `branch_details_cap_bytes` (default `DEFAULT_BRANCH_DETAILS_CAP_BYTES` = 256 KiB; `report
+  --branch-details-cap-bytes`) and `compression_step_threshold` (default
+  `DEFAULT_COMPRESSION_STEP_THRESHOLD` = 50 steps, at or above which the tape data is gzip-embedded).
   `web/report.html` also ships a Timeline scrubber (play/pause + a tick-per-exchange slider).
   `server.py` additionally exposes: click-to-fork endpoints `POST /api/run/{id}/fork
-  [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true`,
-  never on by default); `GET /api/branch/{id}/related` (`store.py`'s
+  [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
+  `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
+  never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
   back-link redirecting to the report view, localhost-only); `GET /api/checkpoint/tail`
   (`live.py`'s `tail_checkpoint`, a live-tail SSE endpoint over an in-progress
-  `checkpoint.py` recording — read-only, no `web/report.html` wiring yet); and `GET /runs`
+  `checkpoint.py` recording — read-only, no `web/report.html` wiring yet; `path` must resolve
+  inside a directory allowlisted via `serve --allow-checkpoint-dir`, repeatable, else 403 —
+  `checkpoint.py`'s `resolve_confined_checkpoint_path`); and `GET /runs`
   (`web/runs.html`, a plain multi-run dashboard/picker linking to `/?run_id=`).
   `report_session.py`'s session fork-board (`web/session_report.html`) is a separate
   template reusing `report.py`'s helpers, not part of this file.
@@ -864,7 +889,9 @@ The product lives in `src/tracefork/`:
   and the whole offline suite work with none of them installed. Where a
   framework's exact internal attribute names/event shapes aren't a documented
   stable API, injection is defensive (a short candidate list, never one
-  hard-coded name) — see each module's docstring. `shepherd.py` is a sixth,
+  hard-coded name) — see each module's docstring. `pydantic_ai.py` (Pydantic AI: `bind()` injects into the async openai/anthropic client its
+  `Model`/`Provider` holds, via a candidate-path walk; `on_step()` accepts the neutral node
+  shape) is a sixth concrete adapter, and `shepherd.py` is a seventh,
   OpenAI-path-only adapter for the Shepherd agent framework — since there is no
   published `shepherd` package to
   `pip install`/guard against, it ships with no `shepherd_available()`/`require_shepherd()`
@@ -896,7 +923,11 @@ The product lives in `src/tracefork/`:
   ("tracefork's own source never bypasses `NondetSource`/`BoundaryGuard`") into a
   machine-checked one, reusing `coverage.py`'s existing `_call_path` dotted-path resolver
   rather than duplicating it. Same best-effort scope limits as `coverage.py`'s own lint
-  (misses aliasing/indirection). Not yet wired into `scripts/e2e.sh`.
+  (misses aliasing/indirection). `python -m tracefork.selfaudit` (exit 1 on any violation or
+  an empty scan) runs as its own step in `scripts/e2e.sh` and `.github/workflows/ci.yml`; its
+  clean-tree test and negative control are both in `tests/required_test_ids.txt`.
+  Two known calls the scan does not see: `adapters/base.py`'s aliased `_uuid_module.uuid4()`
+  step-id fallback, and `basis.py`'s `subprocess.run` (best-effort git SHA lookup).
 - `cli.py` — Typer entry point for all top-level commands: `replay`/`verify`/`fork`/
   `coalition-fork`/`diff`/`converge`/`conflicts`/`settlement-diff`/`report`/`receipt`/
   `release-receipt`/`serve`/`blame`/`tournament`/`validate`/`bench`/`export`/`ingest`/
@@ -918,7 +949,8 @@ The product lives in `src/tracefork/`:
   (repeatable), wiring `fork_allowlist.py`'s allowlist into `server.py`'s click-to-fork
   endpoints.
 
-`src/tracefork_spike/` holds the original Spike 0 (`fake_llm.py`, `agent.py`, `spike.py`):
+`src/tracefork_spike/` holds the original Spike 0 (`fake_llm.py`, `agent.py`, `spike.py`, plus
+its own self-contained `nondet.py`/`tape.py`/`transport.py`):
 record → save → load → replay → verify + negative control, with its own tests.
 
 Most test files prove ONE module (or one seam) in isolation. Two are deliberately
@@ -936,7 +968,8 @@ call `uvicorn.run()` directly, so those are driven by monkeypatching `uvicorn.ru
 to a no-op (proving the CLI's own wiring without binding a socket) plus a
 `TestClient`/ASGI-transport hit against the underlying FastAPI app for actual
 serving behavior. `scripts/e2e.sh` runs the whole gate — sync, lint, format,
-mypy, tests+coverage, `validate --check`, `replay --check`, `bench`, build+twine
+mypy, README link check, tests+coverage (+junit), doc test-count check, executed-evidence
+check, `validate --check`, `replay --check`, `bench`, build+twine, wheel smoke
 — as one script with a single PASS/FAIL verdict. Both test files are additive
 only: zero-diff over `transport.py`/`tape.py`/`fork.py`/`blame.py`/`matcher.py`.
 `scripts/check_executed_evidence.py` is the executed-evidence CI sentinel
@@ -946,7 +979,8 @@ JUnit report against `tests/required_test_ids.txt` (a curated
 classname::name manifest of this repo's most safety-critical tests — the
 negative control, `Tape.digest()`/round-trip tests, bench's
 `unexpected_failures` regression, the `ReplayCertificate` negative control,
-checkpoint/bundle round-trips, and the Hypothesis property tests) and hard-
+checkpoint/bundle round-trips, the Hypothesis property tests, and the real
+`uv build` packaging tests) and hard-
 fails (exit 1) if any required id is absent or present-but-skipped, so a
 narrowed `-k` selection or a silent skip can no longer pass CI/e2e green on a
 bare 0 exit code alone. Pure stdlib `xml.etree.ElementTree` parsing of a
@@ -984,7 +1018,8 @@ change, or the sentinel correctly starts failing.
   editing any Anthropic integration code rather than relying on memory.
 - `docs/superpowers/`, `.beads/`, `planning/` are gitignored local scaffolding (but
   `docs/demo.png` is committed). Runtime artifacts (`store.db`, `report.html`,
-  `blame_*.json`, `validation_report.json`, `examples/demo_report.html`) are gitignored.
+  `blame_*.json`/`blame_*.md`, `tournament_*.json`, `validation_report.json`,
+  `bench_report.json`, `export.json`, `junit.xml`, `examples/demo_report.html`) are gitignored.
 - **`main` only moves via a merged PR — no direct commits to `main`, no local `git merge`
   into `main` followed by a push.** Every change lands on a branch, gets pushed, and goes
   through a pull request; CI runs on the PR (catching platform/matrix differences a local

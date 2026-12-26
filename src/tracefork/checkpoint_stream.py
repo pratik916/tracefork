@@ -8,10 +8,12 @@ module's own scope note below).
 
 Only digests are pushed over the wire — sha256 hex of the exact request/
 response bytes ``checkpoint.py``'s ``read_new_exchanges`` returns, never the
-raw bytes themselves — matching the redaction-conscious pattern already used
-for provenance metadata (``tape.py``'s ``provenance`` field): a live-tail
-subscriber never receives a duplicate copy of potentially-sensitive exchange
-payloads.
+raw bytes themselves: a live-tail subscriber never receives a duplicate copy
+of potentially-sensitive exchange payloads.
+
+Note: ``path`` is used as given — this router does NOT apply
+``checkpoint.resolve_confined_checkpoint_path``'s directory allowlist, so
+mount it only where an arbitrary caller-supplied path is acceptable.
 
 The returned ``router`` is a plain ``fastapi.APIRouter`` — additive, mount it
 onto an existing app via ``app.include_router(router)`` (this is deliberately

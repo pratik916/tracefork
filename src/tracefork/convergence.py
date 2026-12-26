@@ -16,9 +16,10 @@ step-index alignment and is out of scope: `find_reconvergence` raises
 `ValueError` rather than silently comparing misaligned steps.
 
 `find_reconvergence` walks offset-by-offset from 0 to
-`min(len(delta_tape_a.exchanges), len(delta_tape_b.exchanges))` — mirroring
-`diff.py`'s `tape_diff` same-index-only contract, not `branch_diff`'s
-`MISSING`-sentinel one: there is no well-defined "did it converge" answer
+`min(len(delta_tape_a.exchanges), len(delta_tape_b.exchanges))` — a
+same-index-only walk, deliberately NOT `diff.py`'s `MISSING`-sentinel
+convention (`branch_diff`/`tape_diff` report a side with no exchange as
+`MISSING`): there is no well-defined "did it converge" answer
 against a side that has no exchange there at all, so the comparison silently
 truncates to the shorter tape rather than raising or inventing a sentinel
 match/mismatch.

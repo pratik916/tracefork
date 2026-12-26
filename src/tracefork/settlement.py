@@ -15,9 +15,8 @@ This module decodes those frames into `SettlementOp`s and renders them as
 `to_settlement_json`: an in-toto-Statement-shaped dict (`kind` +
 subject-by-digest + predicate) any external system's own apply/settlement
 layer can read and choose to act on for real. **TraceFork itself never
-applies/settles anything** -- this is export-only (see the gap-analysis
-doc's framing: "No settlement/apply layer... TraceFork's fork produces an
-analytic Branch/delta-tape").
+applies/settles anything** -- this is export-only: a fork produces an
+analytic Branch/delta-tape, and there is no settlement/apply layer.
 
 Decoding is done INLINE here (`json.loads` on the request frame's
 `params.name`/`params.arguments`, `tools.py`'s own `decode_result` on the

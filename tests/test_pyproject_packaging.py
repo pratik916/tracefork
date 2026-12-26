@@ -20,6 +20,9 @@ from pathlib import Path
 
 import pytest
 
+from tests import uv_support
+from tests.uv_support import require_uv_build
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
@@ -27,6 +30,7 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 @pytest.fixture(scope="module")
 def built_dist(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Build both the wheel and the sdist into a scratch --out-dir."""
+    require_uv_build()
     out_dir = tmp_path_factory.mktemp("dist")
     subprocess.run(
         ["uv", "build", "--out-dir", str(out_dir), "--clear"],
@@ -126,6 +130,7 @@ def test_sdist_file_list_is_identical_across_two_consecutive_builds(
     makes this a guarantee, not an accident of whatever happened to be
     gitignore-clean at build time.
     """
+    require_uv_build()
     out_a = tmp_path_factory.mktemp("dist_repro_a")
     out_b = tmp_path_factory.mktemp("dist_repro_b")
     for out_dir in (out_a, out_b):
@@ -142,3 +147,45 @@ def test_sdist_file_list_is_identical_across_two_consecutive_builds(
         names_b = sorted(tf.getnames())
     assert names_a == names_b
     assert len(names_a) > 0
+
+
+# --- the uv skip guard itself (tests/uv_support.py) -------------------------
+
+
+def _fake_uv(monkeypatch: pytest.MonkeyPatch, version_output: str | None) -> None:
+    """Make the guard see no uv (None) or one printing `version_output`."""
+    path = None if version_output is None else "/fake/uv"
+    monkeypatch.setattr(uv_support.shutil, "which", lambda name: path)
+    monkeypatch.setattr(
+        uv_support.subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=version_output),
+    )
+
+
+@pytest.mark.parametrize(
+    "version_output",
+    [None, "uv 0.8.4 (e176e1714 2025-07-30)", "uv 0.9.5 (d5f39331a 2025-10-21)", "garbage"],
+)
+def test_uv_guard_gives_a_reason_when_uv_is_unusable(
+    monkeypatch: pytest.MonkeyPatch, version_output: str | None
+):
+    _fake_uv(monkeypatch, version_output)
+    reason = uv_support.uv_build_skip_reason()
+    assert reason is not None
+    assert "0.9.6" in reason
+
+
+@pytest.mark.parametrize(
+    "version_output",
+    ["uv 0.9.6", "uv 0.9.10", "uv 0.10.0", "uv 0.11.7+3 (9d177269e 2026-04-15)"],
+)
+def test_uv_guard_accepts_new_enough_uv(monkeypatch: pytest.MonkeyPatch, version_output: str):
+    _fake_uv(monkeypatch, version_output)
+    assert uv_support.uv_build_skip_reason() is None
+
+
+def test_require_uv_build_skips_when_uv_is_absent(monkeypatch: pytest.MonkeyPatch):
+    _fake_uv(monkeypatch, None)
+    with pytest.raises(pytest.skip.Exception):
+        require_uv_build()
