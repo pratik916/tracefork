@@ -372,7 +372,7 @@
         <div id="live-tail-bar" class="live-tail-bar" hidden>
           <span id="live-tail-status" role="status"></span>
           <span id="live-tail-count"></span>
-          <button type="button" id="live-tail-toggle" class="nav-btn" onkeydown="if (event.key === ' ') event.stopPropagation()"></button>
+          <button type="button" id="live-tail-toggle" class="nav-btn"></button>
         </div>
         <div id="timeline-scrubber"></div>
         <div id="timeline-content" role="listbox" aria-label="Recorded exchanges"><div class="loading">loading…</div></div>
@@ -453,7 +453,9 @@ const TF = {
     },
   },
   // TF.keys — keyboard manager: register({key: handler}) installs ONE shared
-  // document keydown listener that ignores input/textarea/select focus.
+  // document keydown listener. It stays out of the way of whatever already owns
+  // the key: typing targets, a widget that called preventDefault, an IME,
+  // browser/OS chords, and (for Space) a focused button.
   keys: {
     _map: {},
     _installed: false,
@@ -467,6 +469,12 @@ const TF = {
       document.addEventListener('keydown', (e) => {
         const t = e.target;
         if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+        if (e.defaultPrevented || e.isComposing) return;
+        // Some layouts type [ and ] with Option or AltGr.
+        const altTyped = e.altKey && (e.key === '[' || e.key === ']');
+        if (e.metaKey || (!altTyped && (e.ctrlKey || e.altKey))) return;
+        // Space activates a button; Shift is not filtered because `?` needs it.
+        if (e.key === ' ' && t && t.closest && t.closest('button, summary, [role="button"]')) return;
         const handler = this._map[e.key];
         if (typeof handler === 'function') handler(e);
       });
@@ -539,6 +547,7 @@ function selectRailTab(name, persist) {
 // key is left alone (e.g. Tab moves focus OUT of the tablist entirely, the
 // native/expected behaviour for a single roving stop).
 function _onTablistKeydown(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // browser chords (Alt+Left is Back)
   const tabs = Array.from(document.querySelectorAll('#rail-right .rail-tab'));
   const from = tabs.findIndex(t => t.classList.contains('active'));
   let to = -1;
@@ -904,6 +913,7 @@ function selectExchange(i) {
 // container (attached once at boot) rather than per-row, since rows are
 // re-rendered wholesale on every renderTimeline call.
 function _onTimelineKeydown(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // browser chords (Alt+Left is Back)
   if (!DATA || DATA.exchanges.length === 0) return;
   let to = -1;
   if (e.key === 'ArrowDown') to = Math.min(_selected + 1, DATA.exchanges.length - 1);
@@ -1525,9 +1535,8 @@ function renderCostProfile(data) {
 // Every action below already has a plain function (click handlers, above) --
 // this just gives each one a keyboard binding via the TF.keys manager that
 // shipped with the workbench shell but was never wired up. TF.keys' shared
-// listener already ignores INPUT/TEXTAREA/SELECT/contenteditable focus, so
-// typing in the fork-response textarea or the agent-name field never steps
-// the timeline. The bindings list below IS the shortcut-overlay content (see
+// listener already leaves typing targets, browser chords, a focused button's
+// Space and keys a widget handled alone (see `_install`). The bindings list below IS the shortcut-overlay content (see
 // `?`) -- one source of truth, never two lists to keep in sync.
 const KEY_BINDINGS = [
   { keys: ['j', 'ArrowDown'], desc: 'step forward one exchange', handler: () => stepScrubber(1) },
@@ -1537,10 +1546,8 @@ const KEY_BINDINGS = [
   {
     keys: [' '],
     desc: 'play / pause the scrubber',
-    // preventDefault: Space's native behaviour is "scroll the page" (or,
-    // when the play button itself has focus, ALSO a native click) --
-    // without this a keyboard press here would either scroll or
-    // double-toggle play/pause.
+    // preventDefault: Space would otherwise scroll the page. A focused button
+    // never gets here (see `_install`), so it keeps its native activation.
     handler: (e) => { e.preventDefault(); playPause(); },
   },
   { keys: ['d'], desc: 'jump to the diverging step', handler: () => jumpToDivergence() },
