@@ -99,19 +99,24 @@ The product lives in `src/tracefork/`:
   limits filesystem changes to `writable_roots` (reads always allowed) and egress to
   `allowed_hosts` for the guard's active window. The seam is a `sys.addaudithook` hook,
   not patched names, so `pathlib`, `io.open`, `os.open`, captured references,
-  remove/rename/mkdir/link/truncate/chmod and `sqlite3.connect` are all covered, and
-  launching a process raises. The hook cannot be removed: it is installed once, only on the
-  first confined entry, is inert with no active confinement, and entry fails closed if an
-  earlier hook vetoes it. `socket.socket.connect`, `os.open` (the audit event omits
-  `dir_fd`), `socket.getaddrinfo` (a declared name permits only the addresses the resolver
-  returned for it) and `sys.dont_write_bytecode` are also patched and restored on exit;
+  remove/rename/mkdir/link/truncate/chmod (by path or descriptor), AF_UNIX `bind` and
+  `sqlite3.connect` are all covered, reverse lookups are checked, and launching a process
+  raises. The hook cannot be removed: it is installed once, only on the first confined
+  entry, is inert with no active confinement, and entry fails closed if an earlier hook
+  vetoes it. What the hook cannot see is patched and restored on exit:
+  `socket.socket.connect`, `os.open` (the audit event omits `dir_fd`), `socket.getaddrinfo`
+  (a declared name permits only the addresses the resolver returned for it),
+  `sqlite3.connect` (the event omits `uri`), `_posixsubprocess.fork_exec`
+  (`multiprocessing` 'spawn'/'forkserver' raise no event), subinterpreter create/run
+  functions and `sys.dont_write_bytecode`;
   `confinement=None` (the default) installs and patches none of this.
   `ConfinementViolationError` subclasses `BoundaryViolationError`.
   Capabilities are declared as data (`ConfinementSpec`, a frozen dataclass) and verified
   independently at this boundary rather than derived from the agent's own tool-call
   args (the confused-deputy hole). It is not an OS sandbox (`ctypes`, C extensions,
-  `mkfifo`/`mknod`, SQLite `ATTACH`, earlier-opened descriptors and DNS trust are outside
-  it; see the module docstring) — Landlock/Seatbelt-grade backends are an explicit future
+  `mkfifo`/`mknod`, SQLite `ATTACH`/`VACUUM INTO`, writes through earlier-opened
+  descriptors, earlier-started workers and DNS trust are outside it; see the module
+  docstring) — Landlock/Seatbelt-grade backends are an explicit future
   tier.
   `ForkEngine.fork()`/`fork_coalition()` (`fork.py`) take a matching `confinement=`
   kwarg that forces the guard active for the re-executed agent even when
