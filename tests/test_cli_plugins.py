@@ -143,7 +143,9 @@ def test_only_listed_entry_points_are_imported(dist, tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", ["not_installed", "boom_matcher", "ctor_matcher", "exit_matcher"])
 def test_a_missing_or_broken_plugin_fails_clearly(dist, tmp_path, monkeypatch, name):
     monkeypatch.setenv(ALLOW_PLUGINS_ENV, name)
-    result = runner.invoke(app, ["report", "r1", "--store", _store(tmp_path), "-o", str(tmp_path / "r.html")])
+    result = runner.invoke(
+        app, ["report", "r1", "--store", _store(tmp_path), "-o", str(tmp_path / "r.html")]
+    )
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit)
     lines = [line for line in result.stderr.splitlines() if line.strip()]

@@ -552,12 +552,14 @@ def _wire_exchange(tape: Tape, provider: str, i: int = 0) -> None:
 
 
 def _llm_attrs(trace: dict) -> list[dict]:
-    return [a for s in _spans(trace) if ATTR_OPERATION_NAME in (a := _flatten_attrs(s["attributes"]))]
+    return [
+        a for s in _spans(trace) if ATTR_OPERATION_NAME in (a := _flatten_attrs(s["attributes"]))
+    ]
 
 
 def _ingested(tape: Tape) -> list[tuple[str | None, int | None, str]]:
     out = []
-    for i, (req, resp) in enumerate(tape.exchanges):
+    for req, resp in tape.exchanges:
         provider = detect_provider(req, resp)
         norm = get_adapter(provider or "anthropic").parse_response(resp)
         out.append((norm.model, norm.input_tokens, norm.first_text()))
