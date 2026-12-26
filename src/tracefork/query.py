@@ -58,8 +58,9 @@ _VERBS = ("state", "diff", "causes", "tree")
 
 class QueryError(TraceforkError):
     """Bad query syntax, an out-of-range step, an unknown verb, or an unknown
-    run_id/branch_id -- always a clean, printable message, never a raw
-    `KeyError`/`ValueError`/`IndexError` escaping `dispatch()`."""
+    run_id/branch_id (``state``/``diff`` only -- ``causes``/``tree`` render an
+    empty result for an unknown id) -- always a clean, printable message,
+    never a raw `KeyError`/`ValueError`/`IndexError` escaping `dispatch()`."""
 
 
 def format_state(store: TapeStore, run_id: str, step: int) -> str:
@@ -174,8 +175,9 @@ def format_causes(
 
 
 def format_tree(store: TapeStore, run_id: str) -> str:
-    """``run_id``'s direct branches -- every field ``store.list_branches``
-    returns, rendered one line per branch."""
+    """``run_id``'s direct branches -- ``store.list_branches``'s
+    ``branch_id``/``divergence_step``/``mutation_desc``/``created_at``/
+    ``branch_digest`` fields (not ``confinement_tier``), one line per branch."""
     branches = store.list_branches(run_id)
     lines = [f"tree {run_id}"]
     if not branches:
@@ -193,9 +195,9 @@ def dispatch(store: TapeStore, line: str) -> str:
     """Parse one query-language ``line`` and route it to the matching
     ``format_*`` function above.
 
-    Bad syntax, an unknown verb, an unparseable step index, or an unknown
-    run_id/branch_id all raise `QueryError` with a clean, printable message
-    -- never a raw `KeyError`/`ValueError`/`IndexError`.
+    Bad syntax, an unknown verb, an unparseable step index, or (for
+    ``state``/``diff``) an unknown run_id/branch_id all raise `QueryError` with a clean,
+    printable message -- never a raw `KeyError`/`ValueError`/`IndexError`.
     """
     tokens = line.split()
     if not tokens:

@@ -11,9 +11,10 @@ than re-deriving the 0.7/0.3 thresholds a second time. Formatting is fixed
 functions twice on the same input produces byte-identical output — safe to
 diff, hash, or snapshot-test.
 
-`explain_blame_report`/`explain_shapley_report` are wired additively into
-`cli.py`'s `blame` command, writing a `blame_<run_id>.md` companion to the
-existing `blame_<run_id>.json` report — no existing CLI output changes.
+`explain_blame_report` is wired additively into `cli.py`'s `blame` command,
+writing a `blame_<run_id>.md` companion to the existing `blame_<run_id>.json`
+report — no existing CLI output changes. The other three functions
+(including `explain_shapley_report`) are not called by any CLI command.
 """
 
 from __future__ import annotations

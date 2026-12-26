@@ -2,15 +2,16 @@
 
 Every pluggable seam in tracefork (provider adapters in ``providers/base.py``,
 blame oracles in ``blame.py``, request matchers in ``matcher.py``, tape
-serializers in ``tape.py``) is fundamentally a name -> implementation lookup.
-This module is the one mechanism behind all four: a dict-backed ``Registry``
+serializers in ``tape.py``, framework adapters in ``adapters/base.py``) is
+fundamentally a name -> implementation lookup.
+This module is the one mechanism behind all five: a dict-backed ``Registry``
 plus an opt-in ``importlib.metadata`` entry-point loader, so a third-party
 package can ship (say) a Bedrock provider adapter or a custom Oracle without
 forking tracefork.
 
 **Security — nothing loads automatically.** A package on ``sys.path`` that
 advertises a ``tracefork.providers`` (or ``.oracles`` / ``.serializers`` /
-``.matchers``) entry point does *nothing* until a caller (or operator)
+``.matchers`` / ``.adapters``) entry point does *nothing* until a caller (or operator)
 explicitly allowlists it:
 
 * in code, via ``Registry.load_entry_points(allow={"name", ...})`` or

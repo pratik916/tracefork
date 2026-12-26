@@ -46,7 +46,8 @@ __all__ = [
 
 
 class ScriptedFakeLLM(httpx2.BaseTransport):
-    """Returns scripted Anthropic wire-format responses in sequence.
+    """Returns scripted wire-format responses in sequence (the bytes are served
+    opaquely, so any provider's format works; the helpers below build Anthropic's).
 
     Pass a list of response bytes (from make_text_response / make_tool_use_response).
     Raises ScriptExhausted if more requests arrive than the script has responses.
@@ -233,8 +234,9 @@ def first_non_none_response(responses: list[tuple[Any, Any]], default: Any = Non
 
 
 class ScriptedBedrockSender:
-    """Offline `sender` for `BedrockTransport("record", ...)`: cycles a fixed
-    list of response bytes, analogous to `ScriptedFakeLLM` for the httpx2 seam.
+    """Offline `sender` for `BedrockTransport("record", ...)`: serves a fixed
+    list of response bytes once each, in order, analogous to `ScriptedFakeLLM`
+    for the httpx2 seam (it does not cycle).
     Raises `ScriptExhausted` if more requests arrive than the script has
     responses."""
 

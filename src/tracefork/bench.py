@@ -168,7 +168,7 @@ def run_bench(*, k: int = 3, m_samples: int = 2) -> BenchReport:
             note=(
                 "tracefork-bge.10: recorded through a REAL asyncio.gather (see "
                 "competing_faults.py's build_concurrent_gate_payload_tape), so "
-                "tape.async_batches lets shapley_rank sample BOTH join orders of "
+                "tape.async_batches lets shapley_rank average over BOTH join orders of "
                 "the GATE/PAYLOAD pair -- unlike gate_half_of_conjunction above, "
                 "the earlier-joining half is no longer structurally under-credited."
             ),

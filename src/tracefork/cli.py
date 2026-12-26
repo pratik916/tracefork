@@ -928,8 +928,8 @@ def report(
         None,
         "--agent",
         "-a",
-        help="Import path of the agent fn (pkg.mod:fn) that produced this tape "
-        "(pkg.mod:fn); replays it and embeds a bit-exactness receipt — with a "
+        help="Import path of the agent fn (pkg.mod:fn) that produced this tape; replays it "
+        "and embeds a bit-exactness receipt — with a "
         "structured divergence diagnostic on drift — in the report",
     ),
     blame_report: Path = typer.Option(  # noqa: B008
@@ -1070,8 +1070,8 @@ def receipt(
         None,
         "--agent",
         "-a",
-        help="Import path of the agent fn (pkg.mod:fn) that produced this tape "
-        "(pkg.mod:fn); re-replayed ($0) to embed replay evidence in the receipt",
+        help="Import path of the agent fn (pkg.mod:fn) that produced this tape; "
+        "re-replayed ($0) to embed replay evidence in the receipt",
     ),
     validation_report: Path = typer.Option(  # noqa: B008
         Path("validation_report.json"),
@@ -1282,7 +1282,7 @@ def serve(
         "request (see checkpoint.py's resolve_confined_checkpoint_path).",
     ),
 ) -> None:
-    """Start the tracefork web UI server on port 7777."""
+    """Start the tracefork web UI server on 127.0.0.1 (--port, default 7777)."""
     import uvicorn
 
     from tracefork.server import app as fastapi_app
@@ -1497,7 +1497,7 @@ def _validate_regressions(
     """Pure diff between a fresh `validate` run and a committed report.
 
     `ValidationRunner`/`run_all_fault_classes` are fully deterministic given a
-    fixed `k`/`n_runs` (see `constants.VALIDATE_CHECK_TOLERANCE`'s docstring),
+    fixed `k`/`n_runs` (see the comment above `constants.VALIDATE_CHECK_TOLERANCE`),
     so `tolerance` is a small jitter allowance, not slack for a real
     precision drop. Returns one human-readable line per regression found;
     an empty list means clean. Extracted from `validate --check` so this
@@ -1916,8 +1916,8 @@ def prune(
     original live-table deletion already created.
 
     NOTE: report links for a pruned run_id go stale — server.py's
-    list_runs/get_run/get_branch correctly 404 it via the existing KeyError
-    path, same as any unknown run_id.
+    get_run/get_branch (list_runs simply stops listing it) correctly 404 it
+    via the existing KeyError path, same as any unknown run_id.
 
     Always exits 0 (1 only for the --dry-run/--vacuum conflict): pruning is a
     maintenance operation, not a pass/fail gate.
@@ -1979,7 +1979,7 @@ def proxy(
     matcher: str = typer.Option(
         "identity",
         "--matcher",
-        help="Registered RequestMatcher name (identity|gemini|bedrock|redacting)",
+        help="Registered RequestMatcher name (identity|gemini|bedrock|redacting|anthropic-headers)",
     ),
 ) -> None:
     """Localhost base-URL record/replay proxy for non-Python / non-httpx clients
@@ -2249,8 +2249,9 @@ def tournament(
     Unlike `blame` (which compares a single perturbation against the parent
     outcome, across every step), a tournament compares N candidate responses
     against EACH OTHER at one step you choose, ranked by success rate with a
-    Wilson CI and a Benjamini-Hochberg-corrected significance test of the top
-    candidate against every runner-up. When `--step` targets the tape's last
+    confidence interval (--ci-method, default wilson) and a Benjamini-Hochberg-corrected
+    significance test of the top candidate against every runner-up. When `--step`
+    targets the tape's last
     exchange (the default), the comparison is $0 -- see `tournament.py`'s
     module docstring.
     """
@@ -2719,9 +2720,8 @@ def session_board(
     one parallel lane per SESSION_ID spawn-linked tape (BFS/session order,
     see `store.session_tapes`), plus a shared index-based scrubber.
 
-    Ships the offline CLI static-generator path only — live-mode serving
-    through `server.py` is a documented, deliberate follow-on (see
-    `report_session.py`'s module docstring).
+    Offline CLI static-generator path only — `server.py` has no live-mode
+    route for this report (see `report_session.py`).
     """
     import json as _json
 

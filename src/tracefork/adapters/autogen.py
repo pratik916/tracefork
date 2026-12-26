@@ -9,7 +9,8 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   ``AsyncOpenAI``/``AsyncAzureOpenAI`` instance (its base class's constructor
   parameter is literally named ``_client``), but the *stored* attribute name is
   not documented as a frozen public API — so ``bind`` searches a short list of
-  common candidate attribute names (``_client``, ``client``, ``openai_client``),
+  common candidate attribute names (``_client``, ``client``, ``openai_client``;
+  ``_sync_client``/``sync_client`` for a sync client),
   exactly the defensive style ``LangChainAdapter._inject_openai`` already uses.
 * **``on_step`` / ``make_intervention_handler``** turn AutoGen's
   ``InterventionHandler`` message-level callbacks (``on_send``/``on_publish``/

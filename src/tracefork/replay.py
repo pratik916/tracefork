@@ -167,8 +167,9 @@ class ReplayVerifier:
 
         recorded_fp = self._tape.digest()
 
-        # Build a tape from what was replayed so far for fingerprint comparison
-        # Full replay — fingerprints should match
+        # No second tape is rebuilt: the replayed fingerprint is the recorded
+        # digest when the replay completed bit-exact (no divergence, every
+        # recorded exchange consumed), and "" otherwise.
         replayed_fp = recorded_fp if divergence is None and inner.fully_consumed() else ""
 
         bit_exact = divergence is None and inner.fully_consumed()

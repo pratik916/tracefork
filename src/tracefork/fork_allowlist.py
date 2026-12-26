@@ -85,6 +85,12 @@ def estimate_single_fork_usd(tape: Tape, step: int, model: str | None = None) ->
     seams — deliberately NOT `blame.BudgetGovernor.estimate`, which prices a
     full multi-step blame sweep (every step, `k` trials each) and would badly
     overstate a single click-to-fork's cost.
+
+    ``model`` (default ``None``) overrides pricing; otherwise the model is the
+    first one the Anthropic adapter detects across the tape's requests,
+    falling back to ``constants.SONNET``. Always priced via the Anthropic
+    adapter/rates, whatever provider the tape came from. Returns ``0.0`` when
+    no tail calls remain (forking the last exchange) or the tape is empty.
     """
     n = len(tape.exchanges)
     remaining = max(0, n - 1 - step)

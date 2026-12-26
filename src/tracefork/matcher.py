@@ -253,7 +253,8 @@ def gemini_matcher() -> CanonicalizingMatcher:
 
 
 def bedrock_matcher() -> CanonicalizingMatcher:
-    """Collapse Bedrock SigV4 signing material (``x-amz-date`` etc.) and auth."""
+    """Collapse Bedrock SigV4 signing material (``x-amz-date`` etc.) and auth;
+    ``x-amz-target`` is the only header that joins the identity."""
     signing = frozenset(
         {
             "authorization",

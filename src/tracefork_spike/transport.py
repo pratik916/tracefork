@@ -1,7 +1,8 @@
 """The recording/replay httpx2 transport — the model-I/O capture seam.
 
 Record mode: forward each request to an inner transport, capture the request body
-and the full response body into the tape, and return the response unchanged.
+and the full response body into the tape, and return a response with the same status and body
+(content-type is normalized to application/json).
 
 Replay mode: ignore the network entirely. For each request, pop the next recorded
 exchange, assert the request body is byte-identical to what was recorded (this is the

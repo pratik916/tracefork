@@ -9,6 +9,18 @@ blocked on a real prerequisite refactor, names that refactor precisely, and
 specifies the honest, narrower verb family actually shipped in this slice
 instead.
 
+> **Status note (1.0.0).** This spike describes the state at the time of tracefork-bge.66; the
+> conclusion still holds: `fork.py`'s `CoalitionForkTransport` has not been generalized to a
+> cross-tape parent-set, so there is still no joint cross-tape fork and no joint cross-tape
+> blame engine. The `session` verb family has since grown beyond the five verbs below
+> (`create`, `spawn`, `show`, `board`, `cost`, `divergence`, `cross-blame`, `chaos`). None of
+> them lifts the blocker: `cross-blame` (`cross_tape_blame.py`) is a read-only, session-scoped
+> aggregation view over per-tape `causal_edges` already persisted by earlier single-tape `blame`
+> runs, ordered across tapes using the optional `spawn_edges.spawn_step_index` column;
+> `chaos` (`session_chaos.py`) only derives seeded release schedules and drives no replay; `cost`
+> (`session_cost.py`) is a conservative recompute-set cost estimate. The text below is otherwise
+> left as written.
+
 ## What "cross-tape" would have to mean
 
 A session is a spawn-lineage graph over independent tapes: a root tape plus

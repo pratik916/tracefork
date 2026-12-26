@@ -132,7 +132,13 @@ class FaultInjector:
 
     @staticmethod
     def poisoned_argument(resp_bytes: bytes, provider: str = "anthropic") -> bytes:
-        """Corrupt a tool-call argument (destination/city/location -> INVALID)."""
+        """Corrupt a tool-call argument (destination/city/location -> INVALID).
+
+        If no tool-call input has one of those keys, the first input is tagged
+        with ``_tracefork_fault`` instead (the shared flag means only one
+        input is touched in that case). Falls back to a marked text message
+        when the response has no tool call.
+        """
         norm = _normalize(resp_bytes, provider)
         if not _has_tool(norm):
             return _text_message(f"poisoned argument {FAULT_MARKER}", provider)
@@ -156,7 +162,7 @@ class FaultInjector:
 
     @staticmethod
     def misleading_retrieval(resp_bytes: bytes, provider: str = "anthropic") -> bytes:
-        """Inject false information into the response text."""
+        """Replace the response with a marked text message claiming no flights."""
         return _text_message(f"No flights are available today. {FAULT_MARKER}", provider)
 
     @staticmethod
@@ -168,5 +174,6 @@ class FaultInjector:
 
     @staticmethod
     def dropped_message(resp_bytes: bytes, provider: str = "anthropic") -> bytes:
-        """Simulate a dropped message: an empty-of-content acknowledgement."""
+        """Simulate a dropped message: replace the response with a marked text
+        message saying the prior message was dropped."""
         return _text_message(f"[prior message was dropped] {FAULT_MARKER}", provider)
