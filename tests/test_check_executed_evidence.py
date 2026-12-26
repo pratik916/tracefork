@@ -133,3 +133,18 @@ def test_real_e2e_pytest_run_against_the_seeded_manifest_passes_today(tmp_path: 
     exit_code = main(["--junit-xml", str(junit_path), "--manifest", str(REQUIRED_MANIFEST)])
 
     assert exit_code == 0
+
+
+def test_checker_exits_1_when_the_manifest_lists_no_ids(tmp_path: Path, capsys) -> None:
+    junit = _write_junit(
+        tmp_path,
+        '<testcase classname="tests.test_tape" name="test_digest_is_deterministic" time="0.01" />',
+    )
+    manifest = tmp_path / "manifest.txt"
+    for content in ("", "# nothing required\n\n"):
+        manifest.write_text(content)
+
+        exit_code = main(["--junit-xml", str(junit), "--manifest", str(manifest)])
+
+        assert exit_code == 1, repr(content)
+        assert "lists no test ids" in capsys.readouterr().err

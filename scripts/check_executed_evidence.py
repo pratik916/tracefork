@@ -67,8 +67,8 @@ def parse_required_manifest(path: Path) -> list[str]:
     Each non-blank, non-comment (``#``-prefixed) line is one id in
     ``classname::name`` form, matching pytest's JUnit XML ``classname`` +
     ``name`` attributes exactly. Raises `ExecutedEvidenceError` if `path`
-    does not exist — a missing manifest is a hard failure, not an empty
-    (vacuously-passing) requirement set.
+    does not exist or lists no ids — a missing or empty manifest is a hard
+    failure, not a vacuously-passing requirement set.
     """
     if not path.is_file():
         raise ExecutedEvidenceError(f"required-test-id manifest not found: {path}")
@@ -78,6 +78,8 @@ def parse_required_manifest(path: Path) -> list[str]:
         if not line or line.startswith("#"):
             continue
         ids.append(line)
+    if not ids:
+        raise ExecutedEvidenceError(f"required-test-id manifest lists no test ids: {path}")
     return ids
 
 
