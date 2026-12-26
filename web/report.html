@@ -676,9 +676,9 @@ function shapleyQuadrantHtml(info) {
   else if (necessity) { label = 'N'; cls = 'necessary'; }
   else if (sufficiency) { label = 'S'; cls = 'sufficient'; }
   else { label = '·'; cls = 'inert'; }
-  const nScore = info.necessity_score != null ? Number(info.necessity_score).toFixed(3) : '?';
-  const sScore = info.sufficiency_score != null ? Number(info.sufficiency_score).toFixed(3) : '?';
-  const title = `necessity=${necessity} (${nScore}) · sufficiency=${sufficiency} (${sScore})`;
+  // A score the store never recorded is left out; 0 is a real score.
+  const score = (value) => (value != null ? ` (${Number(value).toFixed(3)})` : '');
+  const title = `necessity=${necessity}${score(info.necessity_score)} · sufficiency=${sufficiency}${score(info.sufficiency_score)}`;
   return `<span class="shapley-badge ${cls}" title="${escapeAttr(title)}">${label}</span>`;
 }
 
