@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import sqlite3
@@ -55,6 +54,12 @@ from .blame import (
     benjamini_hochberg,
     binom_sf_ge,
     proportion_ci,
+)
+from .blame import (
+    fisher_min_p as _fisher_min_p,
+)
+from .blame import (
+    fisher_worse as _fisher_worse,
 )
 from .errors import TraceforkError
 from .field_oracle import FieldDiffOracle
@@ -744,21 +749,6 @@ def check_comparable(
 
 
 # ── Comparison ──────────────────────────────────────────────────────────────
-
-
-def _fisher_worse(base_successes: int, base_n: int, cand_successes: int, cand_n: int) -> float:
-    """One-sided Fisher exact p-value for H1 "the candidate succeeds less often"."""
-    total = base_successes + cand_successes
-    ways = math.comb(base_n + cand_n, total)
-    tail = sum(
-        math.comb(cand_n, x) * math.comb(base_n, total - x)
-        for x in range(max(0, total - base_n), cand_successes + 1)
-    )
-    return tail / ways
-
-
-def _fisher_min_p(base_n: int, cand_n: int) -> float:
-    return 1 / math.comb(base_n + cand_n, base_n)
 
 
 def compare_reports(baseline: EvalReport, candidate: EvalReport, *, fdr_q: float) -> Comparison:

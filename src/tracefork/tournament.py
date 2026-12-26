@@ -25,14 +25,18 @@ earlier, each variant's `tail_transport` (scripted offline, or `None` for the
 real API) determines how its candidate's downstream continuation plays out.
 
 A winner is declared only when the top-scoring variant is significantly
-better than EVERY other variant: each runner-up's own trial counts are tested
-one-sided (`binom_sf_ge`, reused from `blame.py`) against the top variant's
-observed rate as the null, and the resulting p-values are corrected jointly
-via Benjamini-Hochberg (`benjamini_hochberg`, also reused from `blame.py`) at
-`fdr_q` — the "BH across pairwise/vs-baseline comparisons for >2 candidates"
-idea, rather than an uncorrected per-arm check that inflates the false-winner
-rate as N grows. Two variants with the same underlying success probability
-will not, in general, all clear that bar, so no spurious winner is declared.
+better than EVERY other variant. Each runner-up is compared with the top by a
+one-sided Fisher exact test (`blame.fisher_worse`), which counts the sampling
+noise of BOTH sides, and that p-value is doubled (capped at 1) because the top
+was picked after looking: either of two equal variants could have come out
+ahead. Every doubled p-value must be at most `fdr_q`; no further correction
+for the number of variants is needed, since the winner has to beat all of them
+at once (for equal sample sizes this is the winner-versus-runner-up rank
+verification of Hung and Fithian, 2019). Unequal trial counts rest on the
+exact enumeration and simulation in `tests/test_tournament.py`, not on that
+result. Ungraded trials are imputed against the winner: the top counts them as
+failures, each runner-up as successes. So for identical variants a winner is
+declared with probability at most `fdr_q`.
 
 (SOTA ideas noted, not implemented here: Sequential-Halving / LUCB fixed-
 budget or fixed-confidence racers that stop early instead of spending a fixed
@@ -56,7 +60,7 @@ from .blame import (
     Oracle,
     _outcome_text,
     benjamini_hochberg,
-    binom_sf_ge,
+    fisher_worse,
     proportion_ci,
 )
 from .fork import BranchSpec, ForkEngine
@@ -108,8 +112,8 @@ class VariantResult:
     valid_trials: int = 0
     undefined: int = 0
     divergences: int = 0
-    # Set only for non-top results: the BH-adjusted q-value of "this variant
-    # is at least as good as the top variant" (small => significantly worse).
+    # Set only for non-top results: the BH-adjusted, doubled Fisher p-value of
+    # "this variant is at least as good as the top" (small => significantly worse).
     q_value: float = 1.0
     # Set only on the top (index 0) result: True iff EVERY other variant
     # cleared the FDR bar above.
@@ -340,17 +344,13 @@ class TournamentEngine:
 
     @staticmethod
     def _mark_significant_winner(results: list[VariantResult], fdr_q: float) -> None:
-        """Test the top result against every runner-up, BH-corrected.
+        """Test the top result against every runner-up.
 
-        Each runner-up's p-value is the one-sided binomial probability
-        (`binom_sf_ge`, reused from `blame.py`) that its OWN observed success
-        count is as low as it is, or lower, if its true rate equalled the
-        top's observed rate — small means "this variant's own data is
-        inconsistent with matching the top", i.e. significant evidence it is
-        worse. A runner-up with zero valid trials never occupies a
-        correction slot (mirrors `blame.py`'s untrustworthy-step exclusion)
-        and can never be counted as significantly worse, so its presence
-        blocks a winner from being declared.
+        Each runner-up's p-value is a doubled one-sided Fisher exact test
+        against the top, with its ungraded trials counted as successes while
+        the top's count as failures (see the module docstring). A runner-up
+        with zero valid trials takes no correction slot, keeps `q_value=1.0`
+        and blocks a winner.
         """
         if not results:
             return
@@ -363,17 +363,19 @@ class TournamentEngine:
             return
 
         trustworthy_idx = [i for i, r in enumerate(others) if r.valid_trials > 0]
-        pvalues = [
-            1.0 - binom_sf_ge(others[i].successes + 1, others[i].valid_trials, top.score)
-            for i in trustworthy_idx
-        ]
-        selected, qvals = benjamini_hochberg(pvalues, fdr_q)
+        pvalues = []
+        for i in trustworthy_idx:
+            other = others[i]
+            worse = fisher_worse(
+                top.successes, top.trials, other.successes + other.undefined, other.trials
+            )
+            pvalues.append(min(1.0, 2.0 * worse))
+        _selected, qvals = benjamini_hochberg(pvalues, fdr_q)
         for local_i, global_i in enumerate(trustworthy_idx):
             others[global_i].q_value = qvals[local_i]
-        all_significantly_worse = (
-            len(trustworthy_idx) == len(others) and set(range(len(trustworthy_idx))) == selected
-        )
-        top.significant_winner = all_significantly_worse
+        # Decided on the raw p-values: mathematically the same as BH selecting
+        # every runner-up, without its `p * m / rank` float error at p == q.
+        top.significant_winner = len(trustworthy_idx) == len(others) and max(pvalues) <= fdr_q
 
     @staticmethod
     def _run_variant_trial(

@@ -70,6 +70,8 @@ __all__ = [
     "z_from_confidence",
     "t_from_confidence",
     "binom_sf_ge",
+    "fisher_worse",
+    "fisher_min_p",
     "benjamini_hochberg",
     "CIMethod",
     "wilson_ci",
@@ -217,6 +219,22 @@ def binom_sf_ge(k: int, n: int, p: float) -> float:
     for j in range(k, n + 1):
         total += math.comb(n, j) * (p**j) * ((1.0 - p) ** (n - j))
     return min(1.0, max(0.0, total))
+
+
+def fisher_worse(base_successes: int, base_n: int, cand_successes: int, cand_n: int) -> float:
+    """One-sided Fisher exact p-value for H1 "the candidate succeeds less often"."""
+    total = base_successes + cand_successes
+    ways = math.comb(base_n + cand_n, total)
+    tail = sum(
+        math.comb(cand_n, x) * math.comb(base_n, total - x)
+        for x in range(max(0, total - base_n), cand_successes + 1)
+    )
+    return tail / ways
+
+
+def fisher_min_p(base_n: int, cand_n: int) -> float:
+    """The smallest p ``fisher_worse`` can return at these sample sizes."""
+    return 1 / math.comb(base_n + cand_n, base_n)
 
 
 def benjamini_hochberg(pvalues: list[float], q: float) -> tuple[set[int], list[float]]:

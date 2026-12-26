@@ -2435,7 +2435,7 @@ def tournament(
     import json
     import os
 
-    from tracefork.blame import BudgetExceededError, CIMethod, StringMatchOracle
+    from tracefork.blame import BudgetExceededError, CIMethod, StringMatchOracle, fisher_min_p
     from tracefork.store import TapeStore
     from tracefork.tournament import TournamentEngine, Variant
     from tracefork.wire import make_text_response
@@ -2472,6 +2472,10 @@ def tournament(
     est = TournamentEngine.estimate(tape, step_index=step_index, n_variants=len(variants), k=k)
 
     typer.echo(f"\n  Tournament estimate: {est.n_forks} forks, ~${est.est_usd:.2f}")
+    if len(variants) > 1 and 2 * fisher_min_p(k, k) > fdr_q:
+        needed = next((i for i in range(k + 1, 200) if 2 * fisher_min_p(i, i) <= fdr_q), None)
+        hint = f"; use --k {needed} or more" if needed else ""
+        typer.echo(f"  Note: at k={k} no winner is possible at q={fdr_q}{hint}.")
     if est.est_usd > budget:
         typer.echo(f"  Estimated cost ${est.est_usd:.2f} exceeds budget ${budget:.2f}.")
         _err("  Use --budget to increase or --k to reduce trials.")
