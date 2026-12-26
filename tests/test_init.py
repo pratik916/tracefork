@@ -122,6 +122,7 @@ _EXPECTED_TRACEFORK_ERROR_SUBCLASSES = [
     ("tracefork.store", "TapeConflictError"),
     ("tracefork.store", "ForkPointDriftError"),
     ("tracefork.fork_allowlist", "AgentNotAllowlistedError"),
+    ("tracefork.fork", "MissingCredentialError"),
 ]
 
 

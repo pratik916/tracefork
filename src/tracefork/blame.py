@@ -58,7 +58,13 @@ from . import pricing
 from .boundary_guard import ConfinementSpec
 from .constants import SONNET
 from .errors import TraceforkError
-from .fork import BranchSpec, CoalitionSpec, ForkEngine, StepIntervention
+from .fork import (
+    BranchSpec,
+    CoalitionSpec,
+    ForkEngine,
+    MissingCredentialError,
+    StepIntervention,
+)
 from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .observability import instrument
@@ -914,7 +920,7 @@ class BlameEngine:
         perturb_factory: Callable[[int], tuple[bytes, object]],
         k: int = 10,
         budget_usd: float = 5.0,
-        api_key: str = "sk-ant-blame",
+        api_key: str | None = None,
         ci_method: CIMethod = CIMethod.WILSON,
         confidence: float = 0.95,
         ci_z: float | None = None,
@@ -1083,7 +1089,7 @@ class BlameEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],
         oracle: Oracle,
         parent_outcome: bool | None,
-        api_key: str,
+        api_key: str | None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
@@ -1118,6 +1124,8 @@ class BlameEngine:
                 confinement=confinement,
                 matcher=matcher,
             )
+        except MissingCredentialError:
+            raise  # not a trial outcome: every live trial would fail the same way
         except Exception as exc:
             # A diverged (agent not deterministic up to the step) or otherwise
             # errored fork is UNDEFINED — never counted as a non-flip. Divergence
@@ -1142,7 +1150,7 @@ class BlameEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],
         oracle: Oracle,
         parent_outcome: bool | None,
-        api_key: str,
+        api_key: str | None,
         k: int,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
@@ -1199,6 +1207,8 @@ class BlameEngine:
                         confinement=confinement,
                         matcher=matcher,
                     )
+                except MissingCredentialError:
+                    raise
                 except Exception as exc:
                     tally.undefined += 1
                     if find_divergence(exc) is not None:
@@ -1232,7 +1242,7 @@ class BlameEngine:
         k: int = 5,
         m_samples: int = 3,
         budget_usd: float = 5.0,
-        api_key: str = "sk-ant-shapley",
+        api_key: str | None = None,
         confidence: float = 0.95,
         necessity_threshold: float = 0.5,
         sufficiency_threshold: float = 0.5,
@@ -1420,7 +1430,7 @@ class BlameEngine:
             perturb_factory=perturb_factory,
             k=k,
             budget_usd=math.inf,
-            api_key=f"{api_key}-sufficiency",
+            api_key=api_key,
             boundary_guard=boundary_guard,
             confinement=confinement,
             matcher=matcher,

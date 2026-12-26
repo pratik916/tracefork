@@ -100,7 +100,7 @@ uv run tracefork --help
 |---|---|
 | `replay <tape> --agent pkg:fn` | Replay a tape and print the bit-exact verification receipt. |
 | `verify <tape> --agent pkg:fn` | Verify replay; exit non-zero on drift (CI gate). Also `--corpus` (fixture-corpus gate) and `--store` (structural fsck). |
-| `fork <run_id> --step N --response f --agent pkg:fn` | Fork a run at step N with a mutated response; record the counterfactual branch. |
+| `fork <run_id> --step N --response f --agent pkg:fn` | Fork a run at step N with a mutated response; record the counterfactual branch (live and billed before the last step; `--budget`). |
 | `blame <run_id> --agent pkg:fn [--k 10] [--budget 5.0]` | Rank every step by causal flip-rate with 95% CIs (re-runs the agent; budget-capped). |
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
 | `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |

@@ -29,7 +29,8 @@ class TraceforkError(Exception):
     ``CheckpointPathNotAllowedError``, ``EventStreamError``,
     ``DivergenceError``, ``ReadFileTooLargeError``, ``ProvenanceMismatchError``,
     ``QueryError``, ``TapeConflictError``, ``ForkPointDriftError``,
-    ``AgentNotAllowlistedError``, ``OtlpExportError``, ``EvalDatasetError``).
+    ``AgentNotAllowlistedError``, ``OtlpExportError``, ``EvalDatasetError``,
+    ``MissingCredentialError``).
     Catch this to handle any tracefork-raised error generically; catch a specific
     subclass to handle just that one.
     """

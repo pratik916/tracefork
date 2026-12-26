@@ -59,7 +59,7 @@ from .blame import (
     binom_sf_ge,
     proportion_ci,
 )
-from .fork import BranchSpec, ForkEngine
+from .fork import BranchSpec, ForkEngine, MissingCredentialError
 from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .observability import instrument
@@ -230,7 +230,7 @@ class TournamentEngine:
         oracle: Oracle,
         k: int = 10,
         budget_usd: float = 5.0,
-        api_key: str = "sk-ant-tournament",
+        api_key: str | None = None,
         ci_method: CIMethod = CIMethod.WILSON,
         confidence: float = 0.95,
         ci_z: float | None = None,
@@ -382,7 +382,7 @@ class TournamentEngine:
         variant: Variant,
         agent_fn: Callable[[anthropic.Anthropic], Any],
         oracle: Oracle,
-        api_key: str,
+        api_key: str | None,
         boundary_guard: bool,
         matcher: RequestMatcher | None,
     ) -> tuple[bool | None, bool]:
@@ -408,6 +408,8 @@ class TournamentEngine:
                 boundary_guard=boundary_guard,
                 matcher=matcher,
             )
+        except MissingCredentialError:
+            raise
         except Exception as exc:
             return None, find_divergence(exc) is not None
 
