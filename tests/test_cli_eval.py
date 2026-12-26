@@ -152,6 +152,22 @@ def one_bad_transport(case_id, trial):
     return ScriptedFakeLLM([FAILURE if case_id == "c0" else SUCCESS])
 
 
+def test_a_rejected_live_call_never_puts_the_key_in_the_report(dataset, tmp_path, monkeypatch):
+    key = "sk-ant-secret-user-key"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+
+    def refuse(request):
+        echoed = {"error": {"type": "authentication_error", "message": f"bad key {key}"}}
+        return httpx2.Response(401, json=echoed)
+
+    monkeypatch.setattr(httpx2, "HTTPTransport", lambda: httpx2.MockTransport(refuse))
+    out = tmp_path / "live.json"
+    result = run_cli(dataset, "--live", "--output", str(out))
+    assert result.exit_code == 3, result.output
+    assert "AuthenticationError (HTTP 401)" in out.read_text()
+    assert key not in out.read_text() + result.output
+
+
 def test_live_accepts_an_auth_token(dataset, monkeypatch, fake_live):
     monkeypatch.delenv("ANTHROPIC_API_KEY")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "token-1")

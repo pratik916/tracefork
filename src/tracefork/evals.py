@@ -63,6 +63,7 @@ from .blame import (
 )
 from .errors import TraceforkError
 from .field_oracle import FieldDiffOracle
+from .fork import describe_api_error, find_api_error
 from .matcher import get_matcher, registered_matchers
 from .nondet import find_divergence
 from .redact import mark_derived
@@ -635,6 +636,9 @@ def run_dataset(
                         "rebuild the same prefix requests; for a prompt change use "
                         "start_step 0, e.g. 'eval propose --step 0')"
                     )
+                elif (api_error := find_api_error(exc)) is not None:
+                    # Saved in the report: an upstream may echo the credential back.
+                    error = describe_api_error(api_error)
                 else:
                     error = f"{type(exc).__name__}: {exc}"
             finally:
