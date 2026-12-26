@@ -1601,14 +1601,15 @@ def bench(
     at once -- a true root cause, a downstream echo that must not be blamed as
     root, and a two-part necessary-not-sufficient conjunction -- and measures
     whether the engine's necessity/sufficiency classification matches ground
-    truth for each, including the one case that does not resolve cleanly (a
-    documented limitation, not hidden). Offline, $0. See
+    truth for each. The sequential scenarios run with the opt-in but-for
+    conjunction check (`detect_conjunctions=True`); the default temporal walk
+    alone misses one case. Offline, $0. See
     `tracefork.competing_faults` and `tracefork.bench` module docstrings, and
     README -> Validation scope, for exactly what each case means and why.
     """
     import json as _json
 
-    from tracefork.bench import run_bench
+    from tracefork.bench import KNOWN_LIMITATION_CASES, run_bench
 
     typer.echo(f"\n  tracefork bench — k={k}, m_samples={m_samples}")
     typer.echo(f"  {'─' * 60}")
@@ -1616,7 +1617,10 @@ def bench(
     report = run_bench(k=k, m_samples=m_samples)
 
     for c in report.cases:
-        status = "OK" if c.resolved else "LIMITATION"
+        if c.resolved:
+            status = "OK"
+        else:
+            status = "LIMITATION" if c.name in KNOWN_LIMITATION_CASES else "MISS"
         nec = f"necessity(exp={c.expected_necessity!s:<5} act={c.actual_necessity!s:<5})"
         suff = f"sufficiency(exp={c.expected_sufficiency!s:<5} act={c.actual_sufficiency!s:<5})"
         typer.echo(f"  [{status:<10}] {c.name:<32} {nec} {suff}")
@@ -1665,7 +1669,7 @@ def bench(
 
     unexpected = report.unexpected_failures()
     if unexpected:
-        typer.echo("  REGRESSION: unresolved cases beyond the known limitation:")
+        typer.echo("  REGRESSION: unresolved cases that are not a known limitation:")
         for c in unexpected:
             typer.echo(f"    {c.name}")
         raise typer.Exit(1)

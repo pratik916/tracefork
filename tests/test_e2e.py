@@ -32,7 +32,7 @@ from tests.fakes import (
     make_text_response,
 )
 from tracefork.bedrock_transport import BedrockTransport
-from tracefork.bench import KNOWN_LIMITATION_CASES, run_bench
+from tracefork.bench import run_bench
 from tracefork.blame import BlameEngine, StringMatchOracle, get_oracle, registered_oracles
 from tracefork.boundary_guard import BoundaryViolationError
 from tracefork.constants import OTEL_INGESTED_BOUNDARY, PROXY_BOUNDARY, SONNET
@@ -580,21 +580,16 @@ async def test_base_url_proxy_record_replay_round_trip_is_bit_exact():
     assert replay_app.state.proxy.fully_consumed()
 
 
-# ── 4h. bench: competing-fault discrimination, documented limitation ───────
+# ── 4h. bench: competing-fault discrimination ──────────────────────────────
 
 
-def test_bench_competing_fault_discrimination_matches_documented_scope():
-    """10/11 planted, causally-distinct faults on one longer tape resolve
-    exactly as planted; the one that doesn't (`gate_half_of_conjunction`,
-    a strictly SEQUENTIAL tape's conjunction) is a NAMED, explained
-    limitation — surfaced, never hidden as an `unexpected_failure`. The two
-    genuinely-concurrent GATE/PAYLOAD cases (`tracefork-bge.10`) both resolve."""
+def test_bench_competing_fault_discrimination_resolves_every_planted_case():
+    """11/11 planted, causally-distinct faults on one longer tape resolve as
+    planted: the sequential conjunction through the opt-in but-for check, the
+    two genuinely-concurrent GATE/PAYLOAD cases through `async_batches`."""
     report = run_bench(k=2, m_samples=1)
-    unresolved = [c.name for c in report.cases if not c.resolved]
-    assert unresolved == ["gate_half_of_conjunction"]
+    assert [c.name for c in report.cases if not c.resolved] == []
     assert report.unexpected_failures() == []
-    limitation = next(c for c in report.cases if c.name in KNOWN_LIMITATION_CASES)
-    assert "LIMITATION" in limitation.note
 
 
 # ══════════════════════════════════════════════════════════════════════════

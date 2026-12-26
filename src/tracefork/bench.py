@@ -1,14 +1,15 @@
 """Offline benchmark harness: runs `blame.py`'s coalition/temporal-Shapley
 engine (`BlameEngine.shapley_rank`) over the long-tape competing-fault fixture
 (`competing_faults.py`) and reports, per planted causal archetype, whether the
-engine's (necessity, sufficiency) classification matches ground truth --
-including the ONE case that does NOT resolve cleanly (see
-`competing_faults.py`'s module docstring), reported honestly rather than
-excluded. Two more cases (`concurrent_gate_completes_conjunction` /
+engine's (necessity, sufficiency) classification matches ground truth. The
+three sequential scenarios run with `detect_conjunctions=True`, the opt-in
+but-for check that resolves `gate_half_of_conjunction`; the default temporal
+walk still misses that case (see `competing_faults.py`'s module docstring),
+and the echo, decoy and over-determined negatives run under the same mode.
+Two more cases (`concurrent_gate_completes_conjunction` /
 `concurrent_payload_completes_conjunction`, `tracefork-bge.10`) run the SAME
-GATE/PAYLOAD conjunction over a genuinely-concurrent tape and both resolve --
-the documented limitation is a property of a strictly SEQUENTIAL tape, not of
-the coalition/Shapley engine itself.
+GATE/PAYLOAD conjunction over a genuinely-concurrent tape and both resolve
+through `async_batches` alone, without the but-for check.
 
 This is contextualized against the published Who&When (ICML 2025) log-based
 step-attribution anchor (~14.2% top-1) as scale-of-the-gap CONTEXT ONLY. It is
@@ -51,7 +52,7 @@ __all__ = [
 # tracefork has not been run on Who&When's actual data (see module docstring).
 WHO_AND_WHEN_LOG_BASED_TOP1_ANCHOR = 0.142
 
-KNOWN_LIMITATION_CASES = frozenset({"gate_half_of_conjunction"})
+KNOWN_LIMITATION_CASES: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -78,8 +79,8 @@ class BenchReport:
     who_and_when_anchor: float = WHO_AND_WHEN_LOG_BASED_TOP1_ANCHOR
 
     def unexpected_failures(self) -> list[CaseResult]:
-        """Cases that did NOT resolve and are NOT the one documented,
-        known limitation -- a genuine regression if this is ever non-empty."""
+        """Cases that did NOT resolve and are not a documented known limitation
+        (there are none today) -- a genuine regression if this is non-empty."""
         return [c for c in self.cases if not c.resolved and c.name not in KNOWN_LIMITATION_CASES]
 
 
@@ -112,11 +113,13 @@ def run_bench(*, k: int = 3, m_samples: int = 2) -> BenchReport:
     """Run the competing-fault scenarios and score every case against its
     planted ground truth, including the genuinely-concurrent GATE/PAYLOAD
     fixture (`tracefork-bge.10`) that closes the sequential scenario's one
-    documented limitation. See `competing_faults.py`'s module docstring for
-    exactly why each case is expected to resolve the way it does."""
-    root_echo = run_shapley(SCENARIO_ROOT_ECHO, k=k, m_samples=m_samples)
-    gate_payload = run_shapley(SCENARIO_GATE_PAYLOAD, k=k, m_samples=m_samples)
-    all_active = run_shapley(SCENARIO_ALL, k=k, m_samples=m_samples)
+    default-walk limitation a second way. See `competing_faults.py`'s module
+    docstring for exactly why each case is expected to resolve the way it
+    does."""
+    root_echo, gate_payload, all_active = (
+        run_shapley(scenario, k=k, m_samples=m_samples, detect_conjunctions=True)
+        for scenario in (SCENARIO_ROOT_ECHO, SCENARIO_GATE_PAYLOAD, SCENARIO_ALL)
+    )
     concurrent_gate_payload = run_shapley_concurrent(
         SCENARIO_GATE_PAYLOAD, k=k, m_samples=m_samples
     )
@@ -133,12 +136,10 @@ def run_bench(*, k: int = 3, m_samples: int = 2) -> BenchReport:
             True,
             False,
             note=(
-                "KNOWN LIMITATION: single-ordering temporal Shapley credits only the "
-                "later-joining half of a symmetric AND-conjunction (see shapley_rank's "
-                "docstring); step3 is genuinely necessary (removing it, with step4's "
-                "fault still present, restores success) but the engine's own marginal "
-                "at step3's coalition position is measured BEFORE step4 completes the "
-                "AND, so necessity reads False here. See README -> Validation scope."
+                "Resolved by the opt-in but-for check (detect_conjunctions=True): with "
+                "the failing prefix held, putting only step3 back to its recording "
+                "restores success. Its temporal shapley_value is still 0.0, and the "
+                "default walk still reads necessity False here."
             ),
         ),
         _case("payload_completes_conjunction", gate_payload, 4, StepRole.PAYLOAD, True, False),
@@ -169,8 +170,8 @@ def run_bench(*, k: int = 3, m_samples: int = 2) -> BenchReport:
                 "tracefork-bge.10: recorded through a REAL asyncio.gather (see "
                 "competing_faults.py's build_concurrent_gate_payload_tape), so "
                 "tape.async_batches lets shapley_rank average over BOTH join orders of "
-                "the GATE/PAYLOAD pair -- unlike gate_half_of_conjunction above, "
-                "the earlier-joining half is no longer structurally under-credited."
+                "the GATE/PAYLOAD pair, so the earlier-joining half is credited without "
+                "the but-for check."
             ),
         ),
         _case(

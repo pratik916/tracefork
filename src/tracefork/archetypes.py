@@ -49,15 +49,17 @@ flip-rate, reused from `rank()`, for sufficiency):
       sufficient on its own, not merely because the other happens to be
       present in the tape.
 
-  `run_n_way_conjunction(arity)` -- generalizes the 2-part GATE/PAYLOAD AND to
-      a parameterized k-part AND (`arity` markers, all required for
+  `run_n_way_conjunction(arity)` -- generalizes the 2-part GATE/PAYLOAD AND
+      to a parameterized k-part AND (`arity` markers, all required for
       `fails`). Only the LAST-joining part (the highest step index) ever
       reads `necessity=True`; every earlier part reads `necessity=False`
       (its own marginal is measured before the AND is complete -- the same
       documented, temporal-order limitation `competing_faults.py`'s
       SCENARIO_GATE_PAYLOAD exercises for arity=2, here proven to scale
       across arity=2..5) and EVERY part reads `sufficiency=False` (no single
-      part alone ever completes a >=2-part AND).
+      part alone ever completes a >=2-part AND). With
+      `detect_conjunctions=True` (the opt-in but-for check) every part reads
+      `necessity=True`.
 
   `run_long_relay(n_relay)` -- a ROOT marker at position 0, propagated through
       a parameterized-length chain of `n_relay` inert NEUTRAL relay steps
@@ -273,6 +275,7 @@ def _run_archetype_shapley(
     *,
     k: int,
     m_samples: int,
+    detect_conjunctions: bool = False,
 ) -> ShapleyReport:
     """Shared plumbing every `run_*` archetype below delegates to: build the
     perturb factory (validating role placement FIRST, before recording
@@ -291,6 +294,7 @@ def _run_archetype_shapley(
         k=k,
         m_samples=m_samples,
         budget_usd=1_000_000.0,
+        detect_conjunctions=detect_conjunctions,
     )
 
 
@@ -420,8 +424,11 @@ def _make_conjunction_fails(arity: int) -> Callable[[bytes], bool]:
     return fails
 
 
-def _expected_n_way_conjunction(arity: int) -> list[ExpectedCase]:
-    return [ExpectedCase(i, _part_role(i), i == arity - 1, False) for i in range(arity)]
+def _expected_n_way_conjunction(arity: int, detect_conjunctions: bool) -> list[ExpectedCase]:
+    return [
+        ExpectedCase(i, _part_role(i), detect_conjunctions or i == arity - 1, False)
+        for i in range(arity)
+    ]
 
 
 def run_n_way_conjunction(
@@ -429,13 +436,14 @@ def run_n_way_conjunction(
     *,
     k: int = 3,
     m_samples: int = 2,
+    detect_conjunctions: bool = False,
 ) -> ArchetypeResult:
     """Generalizes `competing_faults.py`'s 2-part GATE/PAYLOAD AND to a
     parameterized `arity`-part AND: parts occupy step indices `0..arity-1`
     (consecutively, tape length `arity + 1` so the last part is never the
     FINAL slot), and `fails` requires EVERY part's marker to be present.
 
-    Only the LAST-joining part (index `arity - 1`) ever reads
+    By default only the LAST-joining part (index `arity - 1`) ever reads
     `necessity=True` -- this is the SAME documented, temporal-order-
     restricted-Shapley limitation `competing_faults.py`'s
     SCENARIO_GATE_PAYLOAD exercises for `arity=2` (see `blame.py`'s
@@ -446,6 +454,9 @@ def run_n_way_conjunction(
     ever completes a `>= 2`-part AND (`rank()`'s independent single-step
     trial for any one part, with every other part clean, never trips
     `fails`).
+
+    `detect_conjunctions=True` turns on `shapley_rank`'s but-for check, and
+    then every part is expected to read `necessity=True`.
     """
     if arity < 2:
         raise ValueError(f"arity must be >= 2, got {arity}")
@@ -461,8 +472,11 @@ def run_n_way_conjunction(
         _make_conjunction_fails(arity),
         k=k,
         m_samples=m_samples,
+        detect_conjunctions=detect_conjunctions,
     )
-    return ArchetypeResult(report=report, expected=_expected_n_way_conjunction(arity))
+    return ArchetypeResult(
+        report=report, expected=_expected_n_way_conjunction(arity, detect_conjunctions)
+    )
 
 
 # ── archetype 3: long relay (root propagated through a parameterized chain) ─
