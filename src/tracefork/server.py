@@ -273,6 +273,8 @@ async def get_run(run_id: str) -> JSONResponse:
     # this costs no extra `load_branch` round trips. Existing `/api/run`
     # consumers that ignore the new key are unaffected.
     data["branches"] = store.list_branches(run_id)
+    # Additive: deeper fork-of-fork rows, so the fork tree draws every level.
+    data["nested_branches"] = store.nested_branches(run_id)
     # Additive: the run's persisted causal edges (blame + Shapley results
     # `tracefork blame` already saved via `save_blame_report`/
     # `save_shapley_report`) — drives the fork-tree panel's causal heatmap

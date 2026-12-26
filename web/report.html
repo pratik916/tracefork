@@ -242,11 +242,16 @@
 
   /* Right rail — Forks tab (Fork Tree) */
   .forktree-empty { padding: 40px; color: var(--muted); text-align: center; }
+  .forktree-scroll { overflow-x: auto; }
   .forktree-svg { display: block; margin: 12px auto; }
+  .forktree-row { cursor: pointer; }
+  .forktree-row:focus-visible { outline-offset: 2px; }
+  .forktree-hit { fill: transparent; }
+  .forktree-toggle-glyph { fill: var(--muted); font-size: 14px; text-anchor: middle; }
   .forktree-node { fill: var(--blue); cursor: pointer; }
   .forktree-node:hover { fill: var(--orange); }
   .forktree-node.forktree-root { fill: var(--green); cursor: default; }
-  .forktree-edge { stroke: var(--border); stroke-width: 2; }
+  .forktree-edge { stroke: var(--border); stroke-width: 2; fill: none; }
   .forktree-label { fill: var(--text); font-size: var(--text-xs); font-family: var(--font-mono); }
   .forktree-root-label { fill: var(--green); }
   .forktree-desc { fill: var(--muted); font-size: 10px; font-family: var(--font-mono); }
@@ -259,6 +264,7 @@
   .forktree-node-responsible { fill: var(--red); }
   .forktree-node-necessary { stroke: var(--yellow); stroke-width: 3; }
   .forktree-node-sufficient { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2,2; }
+  .forktree-row:focus-visible .forktree-node { stroke: var(--text); stroke-width: 3; }
 
   /* Right rail — Cost tab (Cost Profile) */
   .cost-empty { padding: 40px; color: var(--muted); text-align: center; }
@@ -548,6 +554,11 @@ function _onTablistKeydown(e) {
   if (tablist) tablist.addEventListener('keydown', _onTablistKeydown);
   const timeline = document.getElementById('timeline-content');
   if (timeline) timeline.addEventListener('keydown', _onTimelineKeydown);
+  const forktree = document.getElementById('forktree-content');
+  if (forktree) {
+    forktree.addEventListener('click', _onForkTreeClick);
+    forktree.addEventListener('keydown', _onForkTreeKeydown);
+  }
 })();
 
 // App-bar Runs link: `/runs` is a live-server route (see server.py's
@@ -826,6 +837,7 @@ function renderTrustFlags(info) {
 let _selected = -1;
 function selectExchange(i) {
   if (!DATA || i < 0 || i >= DATA.exchanges.length) return;
+  _detailRequest++;
   // Scoped to #timeline-content: an unscoped `[data-i="N"]` selector also
   // matches the scrubber tick with the same data-i (rendered into
   // #timeline-scrubber, which sits BEFORE #timeline-content in the DOM), so
@@ -1117,17 +1129,54 @@ function escape(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;
 function escapeAttr(s) { return escape(s).replace(/"/g, '&quot;'); }
 
 // ── Panel 4 — Fork Tree ────────────────────────────────────────────────────
-// Git-graph-style row layout: one row per branch, ranked by divergence_step,
-// each edging straight up to the root run. `branches` is the flat summary
-// `TapeStore.list_branches` returns (branch_id/divergence_step/mutation_desc/
-// created_at/branch_digest) -- a true DAG (parent_id + extra caused_by edges,
-// multi-level fork-of-fork chains) is future scope; this data shape is one
-// run's direct branches, so a single-level star is the honest rendering of
-// what's actually available today.
+// An indented tree: one row per branch at every fork-of-fork depth, siblings
+// ordered by divergence_step. `data.branches` holds this run's direct branches;
+// `data.nested_branches` holds every deeper one with its `parent_run_id`
+// (`TapeStore.nested_branches`). Rows that have children can be collapsed.
+const _forkCollapsed = new Set(); // branch ids; survives re-renders, not reloads
+let _forkRows = [];               // rows of the last render, by data-fork-row
+let _forkFocusId = null;          // branch id holding the roving tab stop
+let _detailRequest = 0;           // bumped per selection; a late fetch must not overwrite a newer one
+
+// Pure layout (no DOM): the visible rows in preorder. An id already seen
+// (only possible when a chain loops back) becomes a leaf marked `cycle`.
+function flattenForkTree(data, collapsed) {
+  const childrenOf = new Map(); // a Map, so an id like "__proto__" is safe
+  (data.nested_branches || []).forEach(b => {
+    if (!childrenOf.has(b.parent_run_id)) childrenOf.set(b.parent_run_id, []);
+    childrenOf.get(b.parent_run_id).push(b);
+  });
+  const seen = new Set();
+  if (data.run_id !== null && data.run_id !== undefined) seen.add(data.run_id);
+  const rows = [];
+  const stack = [];
+  const pushSiblings = (list, depth, parentRow) => {
+    const sorted = [...list].sort((a, b) => (a.divergence_step ?? 0) - (b.divergence_step ?? 0));
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      stack.push({ branch: sorted[i], depth, parentRow, posinset: i + 1, setsize: sorted.length });
+    }
+  };
+  pushSiblings(data.branches || [], 1, -1);
+  while (stack.length) {
+    const item = stack.pop();
+    const id = item.branch.branch_id;
+    const cycle = seen.has(id);
+    seen.add(id);
+    const children = cycle ? [] : (childrenOf.get(id) || []);
+    const hasChildren = children.length > 0;
+    const expanded = hasChildren && !collapsed.has(id);
+    const rowIndex = rows.length;
+    rows.push({ ...item, hasChildren, expanded, cycle });
+    if (expanded) pushSiblings(children, item.depth + 1, rowIndex);
+  }
+  return rows;
+}
+
 function renderForkTree(data) {
   const el = document.getElementById('forktree-content');
   const branches = data.branches || [];
   if (branches.length === 0) {
+    _forkRows = [];
     el.innerHTML = '<div class="forktree-empty">no forked branches</div>';
     return;
   }
@@ -1135,9 +1184,8 @@ function renderForkTree(data) {
   // `store.causal_edges_for_run` shape (blame + shapley rows, see
   // `_edge_row_to_dict`) -- split by method and indexed by step_index so a
   // branch's divergence_step can be cross-referenced with no second query.
-  // Empty/absent causal_edges (the default) means every lookup below misses,
-  // so a report with no persisted blame/shapley data renders byte-identical
-  // to before this feature existed.
+  // These edges belong to THIS run, so they apply to direct branches only:
+  // a nested branch's divergence_step indexes its own parent's tape.
   const causalEdges = data.causal_edges || [];
   const blameByStep = {};
   const shapleyByStep = {};
@@ -1145,45 +1193,135 @@ function renderForkTree(data) {
     if (e.method === 'blame') blameByStep[e.step_index] = e;
     else if (e.method === 'shapley') shapleyByStep[e.step_index] = e;
   });
-  const sorted = [...branches].sort((a, b) => (a.divergence_step ?? 0) - (b.divergence_step ?? 0));
+  _forkRows = flattenForkTree(data, _forkCollapsed);
+  let focusRow = _forkRows.findIndex(r => r.branch.branch_id === _forkFocusId);
+  if (focusRow < 0) focusRow = 0;
   const rowH = 48;
-  const width = 240;
+  const indent = 18;
   const rootX = 26, rootY = 22;
-  const height = rootY + rowH * sorted.length + 24;
-  let svg = `<svg width="${width}" height="${height}" class="forktree-svg">`;
-  svg += `<circle cx="${rootX}" cy="${rootY}" r="6" class="forktree-node forktree-root"></circle>`;
-  svg += `<text x="${rootX + 14}" y="${rootY + 4}" class="forktree-label forktree-root-label">run</text>`;
-  sorted.forEach((b, i) => {
+  const height = rootY + rowH * _forkRows.length + 24;
+  let width = 240;
+  let edges = '';
+  let items = '';
+  _forkRows.forEach((row, i) => {
+    const b = row.branch;
+    const x = rootX + indent * row.depth;
     const y = rootY + rowH * (i + 1);
+    const parentX = rootX + indent * (row.depth - 1);
+    const parentY = rootY + rowH * (row.parentRow + 1);
     const digestShort = (b.branch_digest || '').slice(0, 8);
     const step = b.divergence_step !== undefined && b.divergence_step !== null ? b.divergence_step : '?';
-    const blameEdge = blameByStep[b.divergence_step];
-    const shapleyEdge = shapleyByStep[b.divergence_step];
+    const blameEdge = row.depth === 1 ? blameByStep[b.divergence_step] : undefined;
+    const shapleyEdge = row.depth === 1 ? shapleyByStep[b.divergence_step] : undefined;
     let nodeClass = 'forktree-node';
     const tooltipParts = [];
+    const stateParts = [];
     if (blameEdge && blameEdge.responsible) {
       nodeClass += ' forktree-node-responsible';
       tooltipParts.push(`q=${blameEdge.q_value != null ? Number(blameEdge.q_value).toFixed(3) : '?'} responsible`);
+      stateParts.push('responsible');
     }
     if (shapleyEdge && shapleyEdge.necessity) {
       nodeClass += ' forktree-node-necessary';
       tooltipParts.push(`necessary (shapley=${shapleyEdge.shapley_value != null ? Number(shapleyEdge.shapley_value).toFixed(3) : '?'})`);
+      stateParts.push('necessary');
     }
     if (shapleyEdge && shapleyEdge.sufficiency) {
       nodeClass += ' forktree-node-sufficient';
       tooltipParts.push('sufficient');
+      stateParts.push('sufficient');
     }
-    const tooltip = tooltipParts.length ? `<title>${escape(tooltipParts.join(' · '))}</title>` : '';
-    svg += `<line x1="${rootX}" y1="${rootY}" x2="${rootX}" y2="${y}" class="forktree-edge"></line>`;
-    svg += `<circle cx="${rootX}" cy="${y}" r="5" class="${nodeClass}" data-branch-id="${escapeAttr(b.branch_id)}">${tooltip}</circle>`;
-    svg += `<text x="${rootX + 14}" y="${y - 6}" class="forktree-label">step ${escape(String(step))}${digestShort ? ' · ' + escape(digestShort) : ''}</text>`;
-    svg += `<text x="${rootX + 14}" y="${y + 10}" class="forktree-desc">${escape(b.mutation_desc || '')}</text>`;
+    if (row.cycle) {
+      tooltipParts.push('cycle: already shown above');
+      stateParts.push('cycle');
+    }
+    const desc = String(b.mutation_desc || '');
+    const chars = Array.from(desc); // by code point, so surrogate pairs survive
+    const shortDesc = chars.length > 32 ? chars.slice(0, 32).join('') + '…' : desc;
+    const label = `step ${step}${digestShort ? ' · ' + digestShort : ''}${row.cycle ? ' ↺ cycle' : ''}`;
+    const labelX = x + (row.hasChildren ? 36 : 14);
+    width = Math.max(width, labelX + Math.max(Array.from(label).length * 7, Array.from(shortDesc).length * 6) + 12);
+    const title = [desc, ...tooltipParts].filter(Boolean).join(' · ');
+    const ariaLabel = [`branch ${b.branch_id}`, `step ${step}`, desc, ...stateParts].filter(Boolean).join(', ');
+    const expandedAttr = row.hasChildren ? ` aria-expanded="${row.expanded}"` : '';
+    edges += `<path d="M ${parentX} ${parentY} V ${y} H ${x}" class="forktree-edge" aria-hidden="true"></path>`;
+    items += `<g role="treeitem" class="forktree-row" data-fork-row="${i}" data-branch-id="${escapeAttr(b.branch_id)}" tabindex="${i === focusRow ? 0 : -1}" aria-level="${row.depth}" aria-posinset="${row.posinset}" aria-setsize="${row.setsize}" aria-label="${escapeAttr(ariaLabel)}"${expandedAttr}>`;
+    if (title) items += `<title>${escape(title)}</title>`;
+    items += `<circle cx="${x}" cy="${y}" r="5" class="${nodeClass}"></circle>`;
+    if (row.hasChildren) {
+      items += `<g class="forktree-toggle" aria-hidden="true"><rect x="${x + 8}" y="${y - 12}" width="24" height="24" class="forktree-hit"></rect><text x="${x + 20}" y="${y + 4}" class="forktree-toggle-glyph">${row.expanded ? '▾' : '▸'}</text></g>`;
+    }
+    items += `<text x="${labelX}" y="${y - 6}" class="forktree-label">${escape(label)}</text>`;
+    items += `<text x="${labelX}" y="${y + 10}" class="forktree-desc">${escape(shortDesc)}</text>`;
+    items += '</g>';
   });
-  svg += '</svg>';
-  el.innerHTML = svg;
-  el.querySelectorAll('[data-branch-id]').forEach(node => {
-    node.addEventListener('click', () => onForkNodeClick(node.getAttribute('data-branch-id')));
+  el.innerHTML = `<div class="forktree-scroll"><svg width="${width}" height="${height}" class="forktree-svg" role="tree" aria-label="Fork tree">`
+    + `<g aria-hidden="true"><circle cx="${rootX}" cy="${rootY}" r="6" class="forktree-node forktree-root"></circle>`
+    + `<text x="${rootX + 14}" y="${rootY + 4}" class="forktree-label forktree-root-label">run</text></g>`
+    + edges + items + '</svg></div>';
+}
+
+// Move the single tab stop to row `i` and focus it.
+function _focusForkRow(i) {
+  if (!_forkRows[i]) return;
+  _forkFocusId = _forkRows[i].branch.branch_id;
+  document.getElementById('forktree-content').querySelectorAll('[data-fork-row]').forEach(node => {
+    const active = Number(node.getAttribute('data-fork-row')) === i;
+    node.setAttribute('tabindex', active ? '0' : '-1');
+    if (active) node.focus();
   });
+}
+
+// Collapse/expand row `i`; focus lands on that row (which is also the
+// collapsed ancestor of anything that just disappeared).
+function _toggleForkRow(i) {
+  const row = _forkRows[i];
+  if (!row || !row.hasChildren) return;
+  const id = row.branch.branch_id;
+  if (row.expanded) _forkCollapsed.add(id);
+  else _forkCollapsed.delete(id);
+  renderForkTree(DATA);
+  _focusForkRow(_forkRows.findIndex(r => r.branch.branch_id === id));
+}
+
+// Delegated on the static #forktree-content container (see initShell). Rows
+// are found by numeric index, so no stored string ever reaches a selector.
+function _onForkTreeClick(e) {
+  const rowEl = e.target.closest('[data-fork-row]');
+  if (!rowEl) return;
+  const i = Number(rowEl.getAttribute('data-fork-row'));
+  if (!_forkRows[i]) return;
+  if (e.target.closest('.forktree-toggle')) {
+    _toggleForkRow(i);
+    return;
+  }
+  _focusForkRow(i);
+  onForkNodeClick(_forkRows[i].branch.branch_id);
+}
+
+// ARIA APG tree keys. stopPropagation keeps the document-level TF.keys
+// bindings (scrubber stepping, play/pause) from also firing.
+function _onForkTreeKeydown(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const rowEl = e.target.closest('[data-fork-row]');
+  if (!rowEl) return;
+  const i = Number(rowEl.getAttribute('data-fork-row'));
+  const row = _forkRows[i];
+  if (!row) return;
+  if (e.key === 'ArrowDown') _focusForkRow(Math.min(i + 1, _forkRows.length - 1));
+  else if (e.key === 'ArrowUp') _focusForkRow(Math.max(i - 1, 0));
+  else if (e.key === 'Home') _focusForkRow(0);
+  else if (e.key === 'End') _focusForkRow(_forkRows.length - 1);
+  else if (e.key === 'ArrowRight') {
+    if (row.expanded) _focusForkRow(i + 1);
+    else _toggleForkRow(i);
+  } else if (e.key === 'ArrowLeft') {
+    if (row.expanded) _toggleForkRow(i);
+    else _focusForkRow(row.parentRow);
+  } else if (e.key === 'Enter' || e.key === ' ') onForkNodeClick(row.branch.branch_id);
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
 }
 
 // ── Forks panel: step-aligned counterfactual diff ─────────────────────────
@@ -1219,7 +1357,10 @@ function _diffCellHtml(ex) {
 }
 
 function renderBranchDiffTableHtml(branchId, branch) {
-  const parentExchanges = (DATA && DATA.exchanges) || [];
+  // A nested branch carries its own parent's exchanges (see onForkNodeClick);
+  // its divergence_step indexes that tape, not this run's.
+  const parentExchanges = branch.parentExchanges || (DATA && DATA.exchanges) || [];
+  const parentName = branch.parentExchanges ? branch.parent_run_id : 'this run';
   const divergenceStep = branch.divergence_step || 0;
   const branchExchanges = branch.exchanges || [];
   const rows = branchDiffRows(parentExchanges, divergenceStep, branchExchanges);
@@ -1237,7 +1378,7 @@ function renderBranchDiffTableHtml(branchId, branch) {
     )
     .join('');
   return `<table class="diff-table fork-diff-table">
-      <thead><tr><th>step</th><th>parent (this run)</th><th>branch ${escape(branchId)}</th><th></th></tr></thead>
+      <thead><tr><th>step</th><th>parent (${escape(parentName)})</th><th>branch ${escape(branchId)}</th><th></th></tr></thead>
       <tbody>${rowsHtml}</tbody>
     </table>`;
 }
@@ -1254,17 +1395,20 @@ function renderBranchDetailHtml(branchId, branch) {
       <p class="trust-flags">digest ${escape(branch.branch_digest || '')}</p>
     </div>
     <div class="detail-section">
-      <h3>Step-aligned diff vs. this run</h3>
+      <h3>Step-aligned diff vs. ${branch.parentExchanges ? 'parent run' : 'this run'}</h3>
       ${renderBranchDiffTableHtml(branchId, branch)}
     </div>`;
 }
 
 function onForkNodeClick(branchId) {
+  const request = ++_detailRequest;
   const detailEl = document.getElementById('detail-content');
   // Static reports generated with the run_id/store path bake in every
   // branch's full delta-tape detail -- render it directly, no
   // fetch, before falling back to a live server or the static placeholder.
-  const embedded = DATA.branch_details && DATA.branch_details[branchId];
+  const embedded = DATA.branch_details
+    && Object.prototype.hasOwnProperty.call(DATA.branch_details, branchId)
+    && DATA.branch_details[branchId];
   if (embedded) {
     if (embedded.error === 'fork_point_drift') {
       detailEl.innerHTML = `<div class="error">branch ${escape(branchId)}: fork point drift — ${escape(embedded.detail || '')}</div>`;
@@ -1277,19 +1421,34 @@ function onForkNodeClick(branchId) {
     // Static mode with no embedded branch_details (e.g. a --tape-loaded
     // report with no store): an honest 'live-mode-only' affordance rather
     // than a silently-empty click.
-    detailEl.innerHTML = `<div class="detail-empty">branch ${escape(branchId)} — live-mode-only: open via 'tracefork serve' to inspect its delta tape</div>`;
+    const nested = (DATA.nested_branches || []).find(b => b.branch_id === branchId);
+    const hint = nested ? ` or run 'tracefork report ${escape(nested.parent_run_id)}'` : '';
+    detailEl.innerHTML = `<div class="detail-empty">branch ${escape(branchId)} — live-mode-only: open via 'tracefork serve' to inspect its delta tape${hint}</div>`;
     return;
   }
   const url = window.__TRACEFORK_SERVER_URL__;
-  fetch(`${url}/api/branch/${branchId}`)
+  fetch(`${url}/api/branch/${encodeURIComponent(branchId)}`)
     .then(resp => {
       if (!resp.ok) throw new Error(`server ${resp.status}: branch not found`);
       return resp.json();
     })
     .then(branch => {
+      if (branch.parent_run_id === DATA.run_id) return branch;
+      // Nested branch: diff against its own parent tape. A failed fetch is
+      // an error -- never fall back to this run's exchanges.
+      return fetch(`${url}/api/run/${encodeURIComponent(branch.parent_run_id)}`)
+        .then(resp => {
+          if (!resp.ok) throw new Error(`server ${resp.status}: parent run not found`);
+          return resp.json();
+        })
+        .then(parent => ({ ...branch, parentExchanges: parent.exchanges || [] }));
+    })
+    .then(branch => {
+      if (request !== _detailRequest) return;
       detailEl.innerHTML = renderBranchDetailHtml(branchId, branch);
     })
     .catch(e => {
+      if (request !== _detailRequest) return;
       detailEl.innerHTML = `<div class="error">${escape(e.message)}</div>`;
     });
 }
