@@ -64,7 +64,10 @@ class LocalGuard:
                     continue
                 origin = value.decode("latin-1")
                 parts = urlsplit(origin)
-                if parts.scheme not in ("http", "https") or parts.netloc.lower() != hosts[0].lower():
+                if (
+                    parts.scheme not in ("http", "https")
+                    or parts.netloc.lower() != hosts[0].lower()
+                ):
                     return f"cross-origin request refused (Origin {origin!r})"
         return ""
 

@@ -403,9 +403,7 @@ class Tape:
                 last = con.execute(
                     "SELECT a, b FROM events WHERE kind = 'exchange' ORDER BY seq DESC LIMIT 1"
                 ).fetchone()
-                expected = (
-                    tuple(map(sha256_hex, self.exchanges[start - 1])) if start else None
-                )
+                expected = tuple(map(sha256_hex, self.exchanges[start - 1])) if start else None
                 if held != start or last != expected:
                     raise TapeChangedError(changed)
                 if len(self.exchanges) == start:

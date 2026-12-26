@@ -7,7 +7,8 @@ forwards each request to the real upstream (over TLS, real network) and tees
 request+response bytes into a ``Tape``; replay mode serves recorded bytes back
 with **no upstream at all** — an unrecorded request (another method, another
 path or a real request-body change) is a hard error, mirroring
-``transport.py``'s replay contract at this layer. This is a **base-URL proxy, not a transparent TLS MITM**: it does not
+``transport.py``'s replay contract at this layer. This is a **base-URL proxy,
+not a transparent TLS MITM**: it does not
 generate a CA or intercept a client's ``CONNECT`` tunnel, so a client must be
 able to set its own base URL (every major provider SDK, curl, and any HTTP
 client can) — see the module's honest-scope note below for exactly what this

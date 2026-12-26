@@ -2532,10 +2532,10 @@ def proxy(
     Record mode forwards each request to --upstream over the real network and
     tees request+response bytes into --tape (created fresh if it doesn't exist
     yet), each exchange as it completes, so a killed proxy loses only what was
-    in flight; SIGINT and SIGTERM save before exiting. Replay mode serves recorded bytes from --tape with NO upstream — an
-    unrecorded request (another method or path, or a real request-body change)
-    is a hard error (HTTP 502). The query string is not checked under the
-    identity matcher.
+    in flight; SIGINT and SIGTERM save before exiting. Replay mode serves
+    recorded bytes from --tape with NO upstream — an unrecorded request
+    (another method or path, or a real request-body change) is a hard error
+    (HTTP 502). The query string is not checked under the identity matcher.
 
     This mode has NO in-process NondetSource (a non-Python client can't read
     one), so it sits OUTSIDE tracefork's full determinism boundary: bit-exact

@@ -99,9 +99,7 @@ def _bodies(path) -> list[bytes]:
 
 
 @_needs_signals
-@pytest.mark.parametrize(
-    "sig,returncode", [(signal.SIGTERM, -signal.SIGTERM), (signal.SIGINT, 0)]
-)
+@pytest.mark.parametrize("sig,returncode", [(signal.SIGTERM, -signal.SIGTERM), (signal.SIGINT, 0)])
 def test_a_signal_saves_the_recording(start_proxy, tmp_path, sig, returncode):
     path = tmp_path / "t.tape.sqlite"
     child, url = start_proxy(path)
@@ -175,7 +173,7 @@ def test_a_tape_changed_by_someone_else_is_left_alone(tmp_path, monkeypatch):
 
     assert result.exit_code == 1, result.output
     assert _bodies(path) == [b"theirs"]
-    (sibling,) = [p for p in tmp_path.glob("t.tape.sqlite.*.tape.sqlite")]
+    (sibling,) = tmp_path.glob("t.tape.sqlite.*.tape.sqlite")
     assert _bodies(sibling) == [b"mine"]
     assert sibling.name in result.output.replace("\n", "")
 

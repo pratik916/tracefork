@@ -603,9 +603,7 @@ def test_request_method_and_url_survive_a_crash(tmp_path):
     path = str(tmp_path / "ckpt.db")
     writer = CheckpointWriter(path)
     tape = Tape()
-    tape.append_exchange(
-        b"req", b"resp", request_method="GET", request_url="http://host/v1/models"
-    )
+    tape.append_exchange(b"req", b"resp", request_method="GET", request_url="http://host/v1/models")
     writer.mark_tape(tape)
     writer.append_exchange(b"req", b"resp")
 
