@@ -1514,10 +1514,17 @@ def _validate_regressions(
     fault-injection suite itself.
     """
     regressions = []
-    for fc, new_prec in report_data["top1_precision_by_class"].items():
-        old_prec = old.get("top1_precision_by_class", {}).get(fc, 0.0)
-        if new_prec < old_prec - tolerance:
-            regressions.append(f"{fc}: {old_prec:.2f} → {new_prec:.2f}")
+    old_by_class = old.get("top1_precision_by_class", {})
+    new_by_class = report_data["top1_precision_by_class"]
+    # Union, committed order first: a class that disappears, or one with no
+    # baseline to compare against, must not pass unnoticed.
+    for fc in {**old_by_class, **new_by_class}:
+        if fc not in new_by_class:
+            regressions.append(f"{fc}: missing from this run (committed {old_by_class[fc]:.2f})")
+        elif fc not in old_by_class:
+            regressions.append(f"{fc}: no committed baseline")
+        elif new_by_class[fc] < old_by_class[fc] - tolerance:
+            regressions.append(f"{fc}: {old_by_class[fc]:.2f} → {new_by_class[fc]:.2f}")
     old_ctrl = old.get("negative_control_max_flip", 0.0)
     new_ctrl = report_data["negative_control_max_flip"]
     if new_ctrl > old_ctrl + tolerance:
@@ -1565,7 +1572,6 @@ def validate(
     typer.echo(
         f"  negative control max flip: {max_ctrl:.2f} (threshold {VALIDATE_CONTROL_THRESHOLD:.2f})"
     )
-
 
     output.write_text(_json.dumps(report_data, indent=2), encoding="utf-8")
     typer.echo(f"\n  Report saved to {output}\n")

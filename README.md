@@ -272,8 +272,9 @@ bit-exact, hash-verified replay substrate (`replay --check`, `verify`, the spike
 causal/blame claims are validated on controlled, labeled fixtures — **not** real-world traces.
 
 - **`tracefork validate` — is the engine genuinely causal?** Yes, on a short control: injecting
-  an outcome-flipping fault at *any* step makes the engine rank that step #1 (verified by also
-  injecting at a non-root step), so 1.00 top-1 is not a fixed-slot artifact. The negative
+  an outcome-flipping fault makes the engine rank that step #1. `validate` itself plants each
+  fault at two positions (steps 0 and 1) and counts a hit only if the planted step ranks first
+  with a positive flip rate at both, so 1.00 top-1 is not a fixed-slot artifact. The negative
   control is enforced with a hard threshold. It does **not** claim discrimination among
   competing causes.
 - **`tracefork bench` — does it discriminate competing causes?** Mostly: a longer tape plants a

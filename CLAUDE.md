@@ -625,8 +625,11 @@ The product lives in `src/tracefork/`:
   `"field_diff"` at import time, the same opt-in pattern `judge.py` establishes above.
   `cli.py`'s `blame --field <path>` is the CLI surface.
 - `faults.py` / `validate.py` — 5 fault classes (valid JSON, marker **inside** a content
-  field) + the self-validation runner; a synthetic agent echoes each response forward so an
-  injected fault propagates to a fault-aware tail. `run_all_fault_classes()` scores top-1.
+  field) + the self-validation runner; a three-turn synthetic agent carries each response
+  forward so an injected fault propagates to a fault-aware tail. `run_all_fault_classes()` scores
+  top-1: a run is a hit only if, at every planted position (steps 0 and 1), the fault is ranked
+  first with a positive flip rate. `validate --check` also fails on a fault class missing from
+  the run or from the committed baseline.
   **Scope (don't overstate):** the fixture is a positive-vs-inert control on a short tape —
   it proves the engine is genuinely causal (not a fixed-slot artifact), not that it
   discriminates among competing causes on long tapes. See README → Validation scope.
@@ -822,7 +825,7 @@ The product lives in `src/tracefork/`:
 - `replay.py` — `ReplayVerifier` (per-tape) and `run_fixture_corpus_check()`, which extends
   the `validate --check` idea to plain replay: gates a committed tape corpus
   (`experiments/replay_fixtures/` + its `manifest.json`) by asserting both bit-exact replay
-  and a `digest()` match per fixture — `tracefork replay --check <dir>`. `fixtures.py` holds
+  and a `digest()` match per fixture — `tracefork replay --check <dir>` (an empty corpus fails). `fixtures.py` holds
   the tiny deterministic agents the corpus is built from (kept out of `validate.py` so the
   corpus doesn't couple to fault-testing concerns); `scripts/gen_replay_fixtures.py`
   (re)generates the corpus offline. `ReplayVerifier.verify()` also runs an opt-in provenance
@@ -852,7 +855,8 @@ The product lives in `src/tracefork/`:
   "verified" claim. `build_shield_json(receipt)` derives a Shields.io
   endpoint-badge dict: green (`brightgreen`) only when replay is bit-exact
   AND validate's `overall_top1_precision` clears the same 0.7 bar
-  `cli.py`'s `validate` command already prints against, red on a detected
+  `cli.py`'s `validate` command already prints against AND its negative control is present
+  and below `constants.VALIDATE_CONTROL_THRESHOLD`, red on a detected
   replay divergence, yellow otherwise — a `content_redacted` tape (see
   `redact.py` / tracefork-bge.20) never badges green regardless of the
   other evidence. The badge message embeds the receipt's own fingerprint
