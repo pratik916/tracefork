@@ -29,6 +29,8 @@ from tracefork.fork_allowlist import (
     parse_allowlist_env,
     resolve_agent_fn,
 )
+from tracefork.recorder import Recorder
+from tracefork.redact import safe_defaults, with_content_redaction
 from tracefork.server import app as fastapi_app
 from tracefork.server import init_fork_allowlist, init_store
 from tracefork.store import TapeStore
@@ -204,3 +206,75 @@ def test_estimate_single_fork_usd_scales_with_remaining_tail_only():
 
     full_sweep_est = BudgetGovernor.estimate(tape, k=1).est_usd
     assert est_first != full_sweep_est
+
+
+# ── redactor-recorded tapes are refused before anything runs ────────────────
+
+ENV_SECRET = "sk-ant-test-env-secret-0001"
+DRIFTED_PATH = "tests.test_fork_endpoint:drifted_agent"
+
+
+def drifted_agent(client: anthropic.Anthropic) -> None:
+    client.messages.create(
+        model="claude-haiku-4-5", max_tokens=5, messages=[{"role": "user", "content": "CHANGED"}]
+    )
+
+
+def _record_redacted(redactor) -> Tape:
+    fake = ScriptedFakeLLM([make_text_response("4")])
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake", http_client=httpx2.Client(transport=fake), max_retries=0
+    )
+    with Recorder(client, redactor=redactor) as rec:
+        run_agent(rec.client)
+    return rec.tape
+
+
+def _post_fork(tmp_path, tape: Tape, agent_path: str = AGENT_PATH):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    store.save_tape(tape, run_id="run1")
+    store.close()
+    init_store(str(db))
+    init_fork_allowlist({"a": agent_path})
+    resp = TestClient(fastapi_app).post(
+        "/api/run/run1/fork",
+        json={
+            "agent_name": "a",
+            "step": 0,
+            "mutated_response_b64": base64.b64encode(make_text_response("5")).decode(),
+            "confirm": True,
+        },
+    )
+    store = TapeStore(str(db))
+    branches = store.list_branches("run1")
+    store.close()
+    return resp, branches
+
+
+@pytest.mark.parametrize(
+    ("make_redactor", "message"),
+    [(safe_defaults, "--matcher"), (with_content_redaction, "content-redacted")],
+)
+def test_fork_409_for_a_redactor_recorded_tape(tmp_path, monkeypatch, make_redactor, message):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ENV_SECRET)
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    resp, branches = _post_fork(tmp_path, _record_redacted(make_redactor()))
+    assert resp.status_code == 409, resp.text
+    assert message in resp.json()["detail"]
+    assert branches == []
+
+
+def test_fork_409_for_an_unresolvable_matcher(tmp_path):
+    tape = _record_tape()
+    tape.provenance = {"matcher_name": "somebody-elses"}
+    resp, branches = _post_fork(tmp_path, tape)
+    assert resp.status_code == 409, resp.text
+    assert branches == []
+
+
+def test_fork_409_when_the_agent_diverges(tmp_path):
+    resp, branches = _post_fork(tmp_path, _record_tape(), DRIFTED_PATH)
+    assert resp.status_code == 409, resp.text
+    assert "diverged" in resp.json()["detail"]
+    assert branches == []

@@ -186,6 +186,10 @@ The product lives in `src/tracefork/`:
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
   IMMEDIATE`. `store.py` reuses it and serializes its write fan-out with a lock.
+  `append_exchange` stores every request URL through `bare_url` (no userinfo, query or
+  fragment); capture seams pass it through `redact.stored_url` first, which also runs the
+  redactor's `request_filters` (`Redactor.apply_url`) for secrets in the path. Tapes
+  recorded earlier are not rewritten.
 - `tapequery.py` — `state_at(tape, n)`/`slice(tape, start, end)`: read-only views over
   `Tape.exchanges` only (not `tool_exchanges`/`async_batches`/`draws` — an honest, documented
   scope boundary, mirroring `checkpoint.py`'s precedent), decoding each exchange's
@@ -238,7 +242,10 @@ The product lives in `src/tracefork/`:
   `(tape, was_finalized)`: a mid-crash recovery is an honest linear prefix with
   `was_finalized=False`; a clean `finalize(tape)` writes the complete tape (draws
   included) via `Tape.save` and flips `was_finalized=True`. Scoped to exchanges
-  only, not draws — a narrower-than-ideal but honest, documented boundary. Wired
+  only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
+  `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
+  before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
+  them), so recovery keeps the redaction marker. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -278,6 +285,17 @@ The product lives in `src/tracefork/`:
   (passing it forces the guard active). Branch/store-level metadata only, same discipline as
   `branch_digest` — never fed into `Tape.digest()`; persisted by `store.py`'s
   `save_branch(confinement_tier=)`/returned by `load_branch`/`list_branches`.
+  The tail-record paths of all three fork transports store responses through a
+  `RedactingMatcher`'s response filters (the agent still reads the raw body), and delta
+  tapes inherit the parent's `content_redacted`.
+  `redact.stored_response` is that step at every LLM capture seam (transports, Bedrock,
+  record proxy, forks); `Redactor.apply_response` filters Bedrock event streams frame by
+  frame, including the base64 `bytes` field, and stores `REDACTED` for a stream that does not
+  fully decode (`eventstream.py` handles every AWS header type and rejects duplicates).
+  `stored_response` also calls `mark_capture`, which sets `provenance["redacted"]` (never in
+  `digest()`) and `content_redacted`; `tools.py` marks its own captures, and `mark_derived`
+  carries the markers onto fork deltas and eval cases. A new capture or derivation seam must
+  call one of them. Limit: a secret split across streaming delta events is not caught.
 - `convergence.py` — `find_reconvergence(delta_tape_a, divergence_step_a, delta_tape_b,
   divergence_step_b)` checks whether two SAME-`divergence_step` sibling branches (e.g. two of
   `blame.rank`'s k trials, or two `tournament` variants) end up byte-identical again, reusing
@@ -803,7 +821,8 @@ The product lives in `src/tracefork/`:
   `server.py` additionally exposes: click-to-fork endpoints `POST /api/run/{id}/fork
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
-  never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
+  409 for a content-redacted or redactor-recorded tape, an unresolvable matcher or a diverging
+  agent; never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
   back-link redirecting to the report view, localhost-only); `GET /api/checkpoint/tail`
@@ -848,7 +867,14 @@ The product lives in `src/tracefork/`:
   check: if the tape's `provenance` (see `tape.py`) is non-empty and recorded a
   `matcher_name`, a mismatch against the matcher actually used at replay raises a distinct
   `ProvenanceMismatchError` instead of a generic byte-diff divergence; empty provenance
-  skips the check entirely.
+  skips the check entirely. `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
+  and session rollup pick the matcher: supplied (names must agree), else registered, else
+  an ASSUMED `safe_defaults().matcher()` for a `"redacted"` tape (redactor rules are never
+  stored; hashes still have to match exactly). `verify_for_artifact` raises
+  `AssumedRedactorError` rather than let `report`/`receipt`/`session board` write a
+  divergence found under an assumed redactor. `is_forensic_only(tape, matcher)` is the one
+  rule for content-redacted tapes: `verify()` sets `VerificationResult.forensic_only`, and
+  `verification_result_to_dict` then publishes `bit_exact: false, forensic_only: true`.
 - `certificate.py` — `ReplayCertificate`, a frozen dataclass whose `strength`
   (`UNVERIFIED`/`HASH_MATCHED`/`BIT_EXACT_FULL_REPLAY`) is constructor-enforced against its
   own `matched`/`total`/fingerprint fields (`ProofEnvelopeError` on overclaim) — a typed
@@ -978,7 +1004,16 @@ The product lives in `src/tracefork/`:
   fields before exiting 1. `blame` gains `--field <path>` (routes to
   `field_oracle.FieldDiffOracle` instead of `StringMatchOracle`), prints
   `BudgetGovernor.confinement_risk`'s disclosure line, and additionally writes a
-  `narrative.explain_blame_report` markdown companion. `replay`/`fork`/`coalition-fork` all
+  `narrative.explain_blame_report` markdown companion. Every command that replays or forks
+  a tape takes `--matcher` (a registered name, or `pkg.mod:attr` naming a `Redactor`,
+  `RequestMatcher` or zero-argument factory). `fork`/`coalition-fork`/`blame`/`tournament`
+  refuse content-redacted tapes. `fork`/`coalition-fork` persist new exchanges, so they also
+  refuse an assumed redactor (`--matcher` must name it), and, like click-to-fork, any tape
+  `redact.shows_redaction` flags unless the matcher carries a redactor (tapes too old to have a
+  marker or `matcher_name` are flagged by the `REDACTED` placeholder); `blame`/`tournament` persist only
+  scores, and under an assumed redactor run a $0 replay check before any spend.
+  `replay`/`verify`, `replay --check`, `session replay`/`divergence` report a
+  content-redacted tape that matched as forensic only and exit 1. `replay`/`fork`/`coalition-fork` all
   print a non-fatal `basis.format_basis_drift_warning` when a tape's recorded build
   (`basis.py`) differs from the current one. `report` additionally embeds `causal_edges`/
   `branch_details`/`shapley`/`cost_profile`/`causal_closure` (see the `report.py` entry

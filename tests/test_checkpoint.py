@@ -4,8 +4,11 @@ Scope (see checkpoint.py's module docstring): exchanges only, not draws/nondet
 — a narrower-than-ideal but honest boundary rather than a silent gap.
 """
 
+import asyncio
 import os
+import sqlite3
 
+import anthropic
 import httpx2
 import pytest
 
@@ -20,9 +23,15 @@ from tracefork.checkpoint import (
     recover_checkpoint,
     resolve_confined_checkpoint_path,
 )
+from tracefork.redact import safe_defaults, with_content_redaction
 from tracefork.tape import Tape
 
 TEXT_RESP = make_text_response("hi")
+CALL = {
+    "model": "claude-haiku-4-5",
+    "max_tokens": 5,
+    "messages": [{"role": "user", "content": "hello"}],
+}
 
 
 def test_append_without_finalize_recovers_prefix_not_finalized(tmp_path):
@@ -303,3 +312,75 @@ def test_checkpoint_status_missing_file_raises(tmp_path):
     path = str(tmp_path / "does-not-exist.db")
     with pytest.raises(FileNotFoundError):
         checkpoint_status(path)
+
+
+# ── content_redacted survives crash recovery ────────────────────────────────
+
+
+@pytest.fixture
+def _content_capture_off(monkeypatch):
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+
+
+def _crash_after_one_exchange(path, redactor):
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.Client(transport=ScriptedFakeLLM([TEXT_RESP])),
+    )
+    recorder = Recorder(client, redactor=redactor, checkpoint_path=path)
+    with pytest.raises(KeyboardInterrupt), recorder as rec:
+        rec.client.messages.create(**CALL)
+        raise KeyboardInterrupt
+
+
+@pytest.mark.usefixtures("_content_capture_off")
+def test_recovered_checkpoint_keeps_content_redacted(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    _crash_after_one_exchange(path, with_content_redaction())
+    tape, finalized = recover_checkpoint(path)
+    assert finalized is False
+    assert tape.content_redacted is True
+
+
+async def _async_crash(path):
+    client = anthropic.AsyncAnthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.AsyncClient(transport=AsyncScriptedFakeLLM([TEXT_RESP])),
+    )
+    async with AsyncRecorder(
+        client, redactor=with_content_redaction(), checkpoint_path=path
+    ) as rec:
+        await rec.client.messages.create(**CALL)
+        raise KeyboardInterrupt
+
+
+def test_async_recovered_checkpoint_keeps_content_redacted(tmp_path, monkeypatch):
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    path = str(tmp_path / "ckpt.db")
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(_async_crash(path))
+    assert recover_checkpoint(path)[0].content_redacted is True
+
+
+@pytest.mark.parametrize("redactor_factory", [safe_defaults, lambda: None])
+def test_recovered_checkpoint_without_content_redaction_is_false(tmp_path, redactor_factory):
+    path = str(tmp_path / "ckpt.db")
+    _crash_after_one_exchange(path, redactor_factory())
+    assert recover_checkpoint(path)[0].content_redacted is False
+
+
+def test_checkpoint_without_the_flag_row_recovers_as_false(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    CheckpointWriter(path, content_redacted=True).append_exchange(b"q", b"r")
+    con = sqlite3.connect(path)
+    con.execute("DELETE FROM checkpoint_meta WHERE key='content_redacted'")
+    con.commit()
+    con.close()
+    assert recover_checkpoint(path)[0].content_redacted is False
+
+
+def test_reusing_a_checkpoint_path_keeps_the_flag_set(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    CheckpointWriter(path, content_redacted=True).append_exchange(b"q", b"r")
+    CheckpointWriter(path).append_exchange(b"q2", b"r2")
+    assert recover_checkpoint(path)[0].content_redacted is True

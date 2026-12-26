@@ -109,7 +109,8 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
     """Derive a Shields.io endpoint-schema badge dict from `receipt`.
 
     Colors, in priority order:
-      * ``yellow`` — `receipt["content_redacted"]` is `True`. A redacted
+      * ``yellow`` — `receipt["content_redacted"]` is `True`, or the replay is
+        `forensic_only`. A redacted
         tape's replay guarantee is forensic-only (see `redact.py`); it must
         never badge green regardless of the other evidence.
       * ``red`` — replay evidence is present and `bit_exact` is `False`
@@ -138,7 +139,7 @@ def build_shield_json(receipt: dict[str, Any]) -> dict[str, Any]:
     # Written as `<` so a NaN control value does not pass.
     control_passed = control is not None and control < VALIDATE_CONTROL_THRESHOLD
 
-    if receipt["content_redacted"]:
+    if receipt["content_redacted"] or replay.get("forensic_only"):
         color = "yellow"
         message = f"content redacted · {fp8}"
     elif drift_detected:

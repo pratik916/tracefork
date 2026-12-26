@@ -27,8 +27,13 @@ from .fork import BranchSpec, ForkEngine
 from .fork_allowlist import AgentNotAllowlistedError, estimate_single_fork_usd, resolve_agent_fn
 from .interop import locate_span_step, locate_trace
 from .live import tail_checkpoint
+from .matcher import RequestMatcher
+from .nondet import find_divergence
+from .redact import shows_redaction
+from .replay import ProvenanceMismatchError, matcher_for_tape
 from .report import _runs_template_path, _tape_to_data, _template_path
 from .store import ForkPointDriftError, TapeStore
+from .tape import Tape
 
 __all__ = [
     "app",
@@ -176,6 +181,29 @@ async def estimate_fork(run_id: str, body: ForkEstimateRequest) -> JSONResponse:
     return JSONResponse({"agent_name": body.agent_name, "step": body.step, "est_usd": est_usd})
 
 
+def _fork_matcher(tape: Tape) -> RequestMatcher | None:
+    """The matcher click-to-fork may use for `tape`, or HTTP 409."""
+    if tape.content_redacted:
+        raise HTTPException(
+            status_code=409,
+            detail="tape is content-redacted, so it cannot be forked",
+        )
+    try:
+        matcher, assumed = matcher_for_tape(tape)
+    except ProvenanceMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    if assumed or (getattr(matcher, "redactor", None) is None and shows_redaction(tape)):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "tape was recorded with a redactor (or shows the REDACTED placeholder), "
+                "which click-to-fork cannot be told; "
+                "fork it with `tracefork fork --matcher module:fn`"
+            ),
+        )
+    return matcher
+
+
 @app.post("/api/run/{run_id}/fork")
 async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
     """Execute a REAL fork (`fork.ForkEngine.fork`) and persist the branch —
@@ -185,7 +213,10 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
     (`fork_allowlist.estimate_single_fork_usd`, the same single-fork
     estimator `/fork/estimate` exposes) at or under `body.max_usd` — checked
     BEFORE anything executes, so a rejected request persists no branch and
-    spends nothing. Runs the synchronous `ForkEngine.fork` call in a worker
+    spends nothing. 409 when the tape cannot be forked safely: it is
+    content-redacted, its matcher cannot be resolved, it was recorded with a
+    redactor (this endpoint cannot be told which, and a weaker one could persist
+    secrets), or the agent diverges from it. Runs the synchronous `ForkEngine.fork` call in a worker
     thread (`asyncio.to_thread`) rather than directly on this coroutine, so
     this single-worker server's one event loop — including its own SSE
     stream — doesn't freeze for the fork's duration."""
@@ -208,13 +239,20 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
             detail=(f"estimated fork cost ${est_usd:.4f} exceeds max_usd cap ${body.max_usd:.4f}"),
         )
 
+    matcher = _fork_matcher(tape)
     mutated_response = base64.b64decode(body.mutated_response_b64)
     spec = BranchSpec(
         divergence_step=body.step,
         mutated_response=mutated_response,
         mutation_desc=body.mutation_desc,
     )
-    branch = await asyncio.to_thread(ForkEngine.fork, tape, spec, agent_fn)
+    try:
+        branch = await asyncio.to_thread(ForkEngine.fork, tape, spec, agent_fn, matcher=matcher)
+    except Exception as exc:
+        divergence = find_divergence(exc)
+        if divergence is None:
+            raise
+        raise HTTPException(status_code=409, detail=str(divergence)) from None
     branch_id = store.save_branch(
         parent_run_id=run_id,
         divergence_step=body.step,

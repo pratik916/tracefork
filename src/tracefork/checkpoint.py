@@ -16,6 +16,10 @@ that never completed. ``recover_checkpoint`` returns that prefix alongside a
 ``was_finalized`` flag; a recovered-but-not-finalized tape is explicitly marked
 incomplete rather than silently treated as a clean, complete recording.
 
+The tape's ``provenance`` (matcher and redaction markers) and
+``content_redacted`` flag are stored too (``mark_tape``), so a recovered tape is
+still refused by fork without its redactor, or shown as forensic-only.
+
 **Scope**: only ``exchanges`` are checkpointed — not nondeterminism draws
 (``Tape.draws``) or tool exchanges. This is a narrower-than-ideal but honest
 boundary: a crash-recovered tape has an accurate exchange prefix but no draw log,
@@ -41,6 +45,7 @@ paying to rebuild a ``Tape`` on every poll.
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
@@ -153,8 +158,16 @@ class CheckpointWriter:
     recording session completes normally.
     """
 
-    def __init__(self, path: str, *, agent_name: str = "", boundary: str = BOUNDARY_V1) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        agent_name: str = "",
+        boundary: str = BOUNDARY_V1,
+        content_redacted: bool = False,
+    ) -> None:
         self.path = path
+        self._marked: tuple[dict[str, str], bool] | None = None
         con = open_sqlite(path)
         try:
             con.executescript(_CREATE_CHECKPOINT_SCHEMA)
@@ -170,9 +183,45 @@ class CheckpointWriter:
             con.execute(
                 "INSERT OR IGNORE INTO checkpoint_meta (key, value) VALUES ('was_finalized', '0')"
             )
+            # Sticky: a reused path may still hold earlier redacted rows.
+            verb = "REPLACE" if content_redacted else "IGNORE"
+            con.execute(
+                f"INSERT OR {verb} INTO checkpoint_meta (key, value) "
+                "VALUES ('content_redacted', ?)",
+                (str(int(content_redacted)),),
+            )
             con.execute("COMMIT")
         finally:
             con.close()
+
+    def mark_tape(self, tape: Tape) -> None:
+        """Persist `tape`'s provenance and `content_redacted` so a recovered
+        tape keeps them. The transports call this before `append_exchange` when
+        that is their `on_exchange` hook. Markers only accumulate: a reused path
+        may still hold earlier redacted rows."""
+        state = (dict(tape.provenance), tape.content_redacted)
+        if state == self._marked:
+            return
+        con = open_sqlite(self.path)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT value FROM checkpoint_meta WHERE key = 'provenance'"
+            ).fetchone()
+            merged = {**(json.loads(row[0]) if row else {}), **tape.provenance}
+            con.execute(
+                "INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES ('provenance', ?)",
+                (json.dumps(merged),),
+            )
+            if tape.content_redacted:
+                con.execute(
+                    "INSERT OR REPLACE INTO checkpoint_meta (key, value) "
+                    "VALUES ('content_redacted', '1')"
+                )
+            con.execute("COMMIT")
+        finally:
+            con.close()
+        self._marked = state
 
     def append_exchange(self, request_body: bytes, response_body: bytes) -> None:
         """Durably commit one exchange. Safe to pass directly as an
@@ -275,10 +324,12 @@ def recover_checkpoint(path: str) -> tuple[Tape, bool]:
         tape = Tape(
             agent_name=meta.get("agent_name", ""),
             boundary=meta.get("boundary", BOUNDARY_V1),
+            content_redacted=meta.get("content_redacted") == "1",
         )
         rows = con.execute("SELECT req, resp FROM checkpoint_exchanges ORDER BY seq").fetchall()
         for req, resp in rows:
             tape.append_exchange(bytes(req), bytes(resp))
+        tape.provenance = dict(json.loads(meta.get("provenance", "{}")))
         return tape, False
     finally:
         con.close()

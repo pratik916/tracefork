@@ -36,7 +36,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .nondet import DivergenceError
-from .redact import Redactor
+from .redact import REDACTION_PROVENANCE_KEY, Redactor, mark_derived
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -205,6 +205,9 @@ class ToolTransport:
         stored_resp = (
             self.redactor.apply_response(response_frame) if self.redactor else response_frame
         )
+        if self.redactor:
+            self.tape.provenance[REDACTION_PROVENANCE_KEY] = "true"
+            self.tape.content_redacted |= self.redactor.content_redacted
         self.tape.append_tool_exchange(stored_req, stored_resp)
 
     def replay_exchange(self, request_frame: bytes) -> bytes:
@@ -258,6 +261,7 @@ class ToolForkTransport:
         self.k = divergence_step
         self.mutated = mutated_response
         self.delta = delta_tape
+        mark_derived(delta_tape, parent_tape)
         self.inner = inner
         self.volatile = frozenset(volatile_fields)
         self._i = 0

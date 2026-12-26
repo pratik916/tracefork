@@ -90,6 +90,7 @@ from .constants import (
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .observability import instrument
+from .redact import mark_derived, stored_response
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -223,6 +224,7 @@ class ForkTransport(httpx2.BaseTransport):
         # Default is identity: raw sha256(request.content) — the pre-seam
         # contract, same fallback `transport.py`'s transports use.
         self.matcher: RequestMatcher = matcher or IDENTITY_MATCHER
+        mark_derived(delta_tape, parent_tape, self.matcher)
         self._i = 0
         self.prefix_replayed = 0
         self.tail_recorded = 0
@@ -263,7 +265,11 @@ class ForkTransport(httpx2.BaseTransport):
         inner_resp = self.inner.handle_request(request)
         resp_body = inner_resp.read()
         stored_req = self.matcher.stored_request(request)
-        self.delta.append_exchange(stored_req, resp_body)
+        content_type = inner_resp.headers.get("content-type", "application/json")
+        self.delta.append_exchange(
+            stored_req,
+            stored_response(self.delta, resp_body, self.matcher, content_type=content_type),
+        )
         self.tail_recorded += 1
         return httpx2.Response(
             inner_resp.status_code,
@@ -361,6 +367,7 @@ class CoalitionForkTransport(httpx2.BaseTransport):
         # Default is identity: raw sha256(request.content) — the pre-seam
         # contract, same fallback `transport.py`'s transports use.
         self.matcher: RequestMatcher = matcher or IDENTITY_MATCHER
+        mark_derived(delta_tape, parent_tape, self.matcher)
         self._i = 0
         self.prefix_replayed = 0
         self.tail_recorded = 0
@@ -413,7 +420,11 @@ class CoalitionForkTransport(httpx2.BaseTransport):
         inner_resp = self.inner.handle_request(request)
         resp_body = inner_resp.read()
         stored_req = self.matcher.stored_request(request)
-        self.delta.append_exchange(stored_req, resp_body)
+        content_type = inner_resp.headers.get("content-type", "application/json")
+        self.delta.append_exchange(
+            stored_req,
+            stored_response(self.delta, resp_body, self.matcher, content_type=content_type),
+        )
         self.tail_recorded += 1
         return httpx2.Response(
             inner_resp.status_code,
@@ -461,6 +472,9 @@ class RebaseTransport(httpx2.BaseTransport):
         # Default is identity: raw sha256(request.content) — the pre-seam
         # contract, same fallback `transport.py`'s transports use.
         self.matcher: RequestMatcher = matcher or IDENTITY_MATCHER
+        mark_derived(delta_tape, new_parent_tape, self.matcher)
+        # Reused responses come from the old delta, redacted or not.
+        mark_derived(delta_tape, old_branch.delta_tape)
         self.first_step = old_branch.divergence_step
         self._intervened = set(old_branch.intervened_steps)
 
@@ -529,7 +543,11 @@ class RebaseTransport(httpx2.BaseTransport):
 
         inner_resp = self.inner.handle_request(request)
         resp_body = inner_resp.read()
-        self.delta.append_exchange(stored_req, resp_body)
+        content_type = inner_resp.headers.get("content-type", "application/json")
+        self.delta.append_exchange(
+            stored_req,
+            stored_response(self.delta, resp_body, self.matcher, content_type=content_type),
+        )
         self.tail_recorded += 1
         return httpx2.Response(
             inner_resp.status_code,
@@ -594,6 +612,7 @@ class ForkEngine:
         delta_tape = Tape(
             boundary=parent_tape.boundary,
             agent_name=parent_tape.agent_name,
+            content_redacted=parent_tape.content_redacted,
         )
         inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
         fork_transport = ForkTransport(
@@ -678,6 +697,7 @@ class ForkEngine:
         delta_tape = Tape(
             boundary=parent_tape.boundary,
             agent_name=parent_tape.agent_name,
+            content_redacted=parent_tape.content_redacted,
         )
         inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
         fork_transport = CoalitionForkTransport(
@@ -769,6 +789,7 @@ class ForkEngine:
         delta_tape = Tape(
             boundary=new_parent_tape.boundary,
             agent_name=new_parent_tape.agent_name,
+            content_redacted=new_parent_tape.content_redacted,
         )
         inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
         rebase_transport = RebaseTransport(
