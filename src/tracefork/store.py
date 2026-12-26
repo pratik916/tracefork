@@ -14,7 +14,8 @@ Schema:
   causal_edges(edge_id TEXT PK, run_id TEXT, step_index INT, method TEXT,
                flip_rate REAL, ci_lo/ci_hi REAL, ci_method TEXT,
                p_value/q_value REAL, responsible INT, necessity/sufficiency INT,
-               shapley_value REAL, created_at TEXT)
+               shapley_value REAL, created_at TEXT,
+               necessity_score REAL, sufficiency_score REAL)
 
 `prune()` is a soft-archive-only retention pass (git gc / borg prune's
 mark-and-sweep-with-soft-archive discipline): a pruned row moves from a live
@@ -91,6 +92,10 @@ legacy/omitted value).
 instead of discarding it once the CLI/caller has printed or JSON-dumped it —
 a causal graph strictly stronger than a bare caused_by DAG, since every edge
 carries its Wilson-CI flip-rate (or Shapley value) and BH-FDR ``q_value``.
+``necessity_score``/``sufficiency_score`` are NULL on blame rows and on Shapley
+rows saved before those columns existed: NULL means "not recorded". An older
+``store.db`` gains the columns on open; a read-only one is left as it is and
+read with NULL in their place (see ``_migrate_causal_edge_columns``).
 It deliberately has no ``FOREIGN KEY`` back to ``tapes``: unlike ``branches``,
 which `prune()` must archive in FK order, causal edges are independent
 metadata `prune()` need not know about (see ``prune()``'s own docstring —
@@ -125,6 +130,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -418,7 +424,9 @@ CREATE TABLE IF NOT EXISTS causal_edges (
     necessity     INTEGER,
     sufficiency   INTEGER,
     shapley_value REAL,
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    necessity_score   REAL,
+    sufficiency_score REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_causal_edges_run ON causal_edges(run_id);
@@ -452,13 +460,16 @@ CREATE INDEX IF NOT EXISTS idx_spawn_edges_child ON spawn_edges(child_run_id);
 """
 )
 
+# Added after the table shipped, so kept last: an old database gets them appended.
+_EDGE_SCORE_COLUMNS = ("necessity_score", "sufficiency_score")
 _EDGE_COLUMNS = (
     "edge_id, run_id, step_index, method, flip_rate, ci_lo, ci_hi, ci_method, "
-    "p_value, q_value, responsible, necessity, sufficiency, shapley_value, created_at"
+    "p_value, q_value, responsible, necessity, sufficiency, shapley_value, created_at, "
+    + ", ".join(_EDGE_SCORE_COLUMNS)
 )
 
 _INSERT_EDGE_SQL = (
-    f"INSERT INTO causal_edges({_EDGE_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    f"INSERT INTO causal_edges({_EDGE_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 
@@ -481,6 +492,8 @@ def _edge_row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "sufficiency": None if row[12] is None else bool(row[12]),
         "shapley_value": row[13],
         "created_at": row[14],
+        "necessity_score": row[15],
+        "sufficiency_score": row[16],
     }
 
 
@@ -517,6 +530,7 @@ class TapeStore:
             self._con.executescript(_DDL)
             self._migrate_branch_metadata_columns()
             self._migrate_spawn_edge_columns()
+            self._migrate_causal_edge_columns()
         except BaseException:
             self._con.close()
             raise
@@ -570,6 +584,26 @@ class TapeStore:
         cols = {row[1] for row in self._con.execute("PRAGMA table_info(spawn_edges)").fetchall()}
         if "spawn_step_index" not in cols:
             self._con.execute("ALTER TABLE spawn_edges ADD COLUMN spawn_step_index INTEGER")
+
+    def _migrate_causal_edge_columns(self) -> None:
+        """Guarded ``ALTER TABLE`` adding the two Shapley score columns to an
+        older ``causal_edges`` table, nullable with no default.
+
+        A read-only database cannot be altered but could be opened and read
+        before these columns existed, so that one error is tolerated and
+        ``causal_edges_for_run`` selects NULL for whatever is missing.
+        """
+        cols = {row[1] for row in self._con.execute("PRAGMA table_info(causal_edges)").fetchall()}
+        self._edge_select = _EDGE_COLUMNS
+        missing = [c for c in _EDGE_SCORE_COLUMNS if c not in cols]
+        for column in missing:
+            try:
+                self._con.execute(f"ALTER TABLE causal_edges ADD COLUMN {column} REAL")
+            except sqlite3.OperationalError as exc:
+                # The low byte is the primary code; extended codes sit above it.
+                if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_READONLY:
+                    raise
+                self._edge_select = self._edge_select.replace(column, f"NULL AS {column}")
 
     # ── tapes ──────────────────────────────────────────────────────────────
 
@@ -1116,6 +1150,8 @@ class TapeStore:
                             None,
                             None,
                             created_at,
+                            None,
+                            None,
                         ),
                     )
                 self._con.execute("COMMIT")
@@ -1159,6 +1195,8 @@ class TapeStore:
                             int(r.sufficiency),
                             r.shapley_value,
                             created_at,
+                            r.necessity_score,
+                            r.sufficiency_score,
                         ),
                     )
                 self._con.execute("COMMIT")
@@ -1171,7 +1209,7 @@ class TapeStore:
         """All causal edges (blame and Shapley) saved for ``run_id``, ordered
         by ``step_index`` then ``method``."""
         rows = self._con.execute(
-            f"SELECT {_EDGE_COLUMNS} FROM causal_edges WHERE run_id=? ORDER BY step_index, method",
+            f"SELECT {self._edge_select} FROM causal_edges WHERE run_id=? ORDER BY step_index, method",
             (run_id,),
         ).fetchall()
         return [_edge_row_to_dict(r) for r in rows]

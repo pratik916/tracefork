@@ -3,6 +3,10 @@ cited_by (derived from the existing branches table, no new citation concept),
 causal_closure (BFS over the fork graph's branches.parent_run_id chains), and the
 CLI's additive wiring after `tracefork blame`. All offline/$0."""
 
+import os
+import sqlite3
+
+import pytest
 from typer.testing import CliRunner
 
 from tracefork.blame import BlameReport, CIMethod, FlipRateResult, ShapleyReport, ShapleyResult
@@ -64,6 +68,8 @@ def test_save_blame_report_round_trips_every_field(tmp_path):
         assert by_step[1]["responsible"] is False
         assert by_step[0]["method"] == "blame"
         assert by_step[0]["ci_method"] == "wilson"
+        assert by_step[0]["necessity_score"] is None
+        assert by_step[0]["sufficiency_score"] is None
     finally:
         store.close()
 
@@ -108,8 +114,100 @@ def test_save_shapley_report_round_trips_necessity_and_sufficiency(tmp_path):
         assert edge["shapley_value"] == 0.42
         assert edge["necessity"] is True
         assert edge["sufficiency"] is False
+        assert edge["necessity_score"] == 0.42
+        assert edge["sufficiency_score"] == 0.05
     finally:
         store.close()
+
+
+# ── score-column migration ───────────────────────────────────────────────────
+
+# `causal_edges` exactly as it was before the two score columns existed.
+_OLD_EDGES_DDL = """
+CREATE TABLE causal_edges (
+    edge_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_index INTEGER NOT NULL,
+    method TEXT NOT NULL, flip_rate REAL, ci_lo REAL, ci_hi REAL, ci_method TEXT,
+    p_value REAL, q_value REAL, responsible INTEGER, necessity INTEGER,
+    sufficiency INTEGER, shapley_value REAL, created_at TEXT NOT NULL
+)
+"""
+
+
+def _shapley_report() -> ShapleyReport:
+    result = ShapleyResult(
+        step_index=1,
+        shapley_value=0.5,
+        ci_lo=0.1,
+        ci_hi=0.9,
+        n_samples=2,
+        necessity=True,
+        necessity_score=0.75,
+        sufficiency=False,
+        sufficiency_score=0.0,
+    )
+    return ShapleyReport(results=[result], n_permutation_samples=2, k=3, total_forks=6)
+
+
+def _old_store(path) -> None:
+    store = TapeStore(str(path))
+    store.save_tape(_small_tape(), run_id="old-run")
+    store.close()
+    con = sqlite3.connect(path)
+    con.execute("DROP TABLE causal_edges")
+    con.execute(_OLD_EDGES_DDL)
+    con.execute("CREATE INDEX idx_causal_edges_run ON causal_edges(run_id)")
+    con.execute(
+        "INSERT INTO causal_edges VALUES('old-run:0:shapley','old-run',0,'shapley',"
+        "NULL,0.1,0.9,NULL,NULL,NULL,NULL,1,0,0.4,'')"
+    )
+    con.commit()
+    con.close()
+
+
+def test_old_store_gains_score_columns_and_keeps_its_rows(tmp_path):
+    db = tmp_path / "old.db"
+    _old_store(db)
+
+    store = TapeStore(str(db))
+    try:
+        (edge,) = store.causal_edges_for_run("old-run")
+        assert edge["shapley_value"] == 0.4
+        assert edge["necessity"] is True
+        assert edge["necessity_score"] is None
+        assert edge["sufficiency_score"] is None
+
+        store.save_shapley_report("old-run", _shapley_report())
+        (edge,) = store.causal_edges_for_run("old-run")
+        assert edge["necessity_score"] == 0.75
+        assert edge["sufficiency_score"] == 0.0
+    finally:
+        store.close()
+
+    again = TapeStore(str(db))
+    try:
+        assert again.causal_edges_for_run("old-run")[0]["necessity_score"] == 0.75
+    finally:
+        again.close()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs POSIX permissions, not root"
+)
+def test_read_only_old_store_still_opens_and_reads(tmp_path):
+    db = tmp_path / "old.db"
+    _old_store(db)
+    db.chmod(0o444)
+    try:
+        store = TapeStore(str(db))
+        try:
+            (edge,) = store.causal_edges_for_run("old-run")
+            assert edge["shapley_value"] == 0.4
+            assert edge["necessity_score"] is None
+            assert edge["sufficiency_score"] is None
+        finally:
+            store.close()
+    finally:
+        db.chmod(0o644)
 
 
 # ── cited_by ─────────────────────────────────────────────────────────────────
