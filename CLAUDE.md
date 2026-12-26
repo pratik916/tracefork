@@ -48,6 +48,9 @@ uv run tracefork replay --check experiments/replay_fixtures   # replay-as-regres
 bash scripts/e2e.sh                  # single-receipt gate: sync, ruff check+format, mypy, README link check, tests+coverage,
                                       # test-count claims vs junit.xml, executed-evidence check, validate --check,
                                       # replay --check, bench, build+twine, wheel smoke, one PASS banner
+bash scripts/mutation.sh             # mutation pass (slow; nightly mutation.yml). Survivors exit 0; a broken
+                                      # tool or a run that tests no mutant exits non-zero. Bounded run:
+                                      # bash scripts/mutation.sh --max-children 2 'tracefork.matcher.*'
 ```
 
 ## Architecture (the parts that span files)
@@ -934,7 +937,8 @@ The product lives in `src/tracefork/`:
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
   409 for a content-redacted or redactor-recorded tape, an unresolvable matcher or a diverging
-  agent; never on by default; 400 for an out-of-range step or invalid base64, 503 with no credential for
+  agent; never on by default; 400 for an out-of-range step, invalid base64 or a replacement that
+  is neither a JSON object nor SSE, 422 (error type only) when the agent fails on it, 503 with no credential for
   a live tail, 502 with type and status only when that API call fails); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
@@ -989,7 +993,11 @@ The product lives in `src/tracefork/`:
   check: if the tape's `provenance` (see `tape.py`) is non-empty and recorded a
   `matcher_name`, a mismatch against the matcher actually used at replay raises a distinct
   `ProvenanceMismatchError` instead of a generic byte-diff divergence; empty provenance
-  skips the check entirely. `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
+  skips the check entirely. `replayed_fingerprint` is `Tape.digest()` over the requests
+  made (in the matcher's stored form) and responses served, with draws and tool frames
+  copied from the recording, so `fingerprints_match` can be false while `bit_exact` is true
+  (a swallowed extra request, or changed bytes a coarse matcher accepted); both HTML
+  templates then show "matched, fingerprint differs". `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
   and session rollup pick the matcher: supplied (names must agree), else registered, else
   an ASSUMED `safe_defaults().matcher()` for a `"redacted"` tape (redactor rules are never
   stored; hashes still have to match exactly). `verify_for_artifact` raises
@@ -1001,6 +1009,7 @@ The product lives in `src/tracefork/`:
   (`UNVERIFIED`/`HASH_MATCHED`/`BIT_EXACT_FULL_REPLAY`) is constructor-enforced against its
   own `matched`/`total`/fingerprint fields (`ProofEnvelopeError` on overclaim) — a typed
   ceiling on the bit-exactness claim instead of a bare boolean a caller could misreport.
+  `HASH_MATCHED` requires `0 < matched <= total`.
   `certificate_from_verification(result, tape)` is the sole producer wired to real data,
   recomputing the recorded fingerprint from `tape.digest()` rather than trusting `result`'s
   own field. Additive only: `VerificationResult.certificate` defaults to `None` and
@@ -1020,7 +1029,7 @@ The product lives in `src/tracefork/`:
   endpoint-badge dict: green (`brightgreen`) only when replay is bit-exact
   AND validate's `overall_top1_precision` clears the same 0.7 bar
   `cli.py`'s `validate` command already prints against AND its negative control is present
-  and below `constants.VALIDATE_CONTROL_THRESHOLD`, red on a detected
+  and below `constants.VALIDATE_CONTROL_THRESHOLD` AND `fingerprints_match` is not `False`, red on a detected
   replay divergence, yellow otherwise — a `content_redacted` tape (see
   `redact.py` / tracefork-bge.20) never badges green regardless of the
   other evidence. The badge message embeds the receipt's own fingerprint
@@ -1040,7 +1049,8 @@ The product lives in `src/tracefork/`:
   `Tape.digest()`/`fork.py`'s `branch_digest`. `sign_release_receipt(receipt, signing_key=)`
   HMAC-SHA256-signs it when `TRACEFORK_RELEASE_SIGNING_KEY` is set — documented honestly as
   a symmetric attestation, **not** a DSSE/asymmetric signature; `verify_release_receipt_
-  signature()` checks one back. `tracefork release-receipt <version>` writes the signed
+  signature()` recomputes the digest from the body before checking the HMAC, so an edited
+  receipt fails. `tracefork release-receipt <version>` writes the signed
   receipt to `docs/release_receipts/<version>.json` (exit 1 if the replay corpus or
   calibration sweep isn't clean).
 - `proxy.py` — `RecordProxy`/`ReplayProxy` (wired into FastAPI apps via
@@ -1107,7 +1117,9 @@ The product lives in `src/tracefork/`:
   stubbed in replay; Live/websocket calls are not covered — + a
   `BasePlugin` registered once on the `Runner` for agent/model/tool before/after boundaries) are the concrete adapters, each its
   own optional extra with every framework import guarded, so `import tracefork`
-  and the whole offline suite work with none of them installed. Where a
+  and the whole offline suite work with none of them installed. CI's `adapter-extras` job
+  runs each extra's module plus `tests/test_adapters_real_packages.py`, and fails a leg unless
+  the real-package tests in its `required` matrix field ran and passed. Where a
   framework's exact internal attribute names/event shapes aren't a documented
   stable API, injection is defensive (a short candidate list, never one
   hard-coded name) — see each module's docstring. `pydantic_ai.py` (Pydantic AI: `bind()` injects into the async openai/anthropic client its
