@@ -62,8 +62,10 @@ For context when assessing impact, here's how tracefork is actually built:
   (`boundary_guard.py`) is an in-process allowlist that `ctypes` or a C extension can bypass.
   The opt-in OS tier (`fork --sandbox`, `src/tracefork/sandbox.py`) runs the agent in a child
   process under macOS Seatbelt or Linux Landlock plus seccomp, with no network and no
-  credentials, and fails closed when it cannot engage. Its limits (the project directory stays
-  readable, the kernel is shared, Apple has deprecated `sandbox-exec`) are listed in the README.
+  credentials, and fails closed when it cannot engage. The parent limits what it sends with your
+  key to what the recorded run used, and refuses writable roots where code could be planted. Its
+  limits (the project directory stays readable, the prompt text reaches the provider, the kernel
+  is shared, Apple has deprecated `sandbox-exec`) are listed in the README.
   The server's click-to-fork endpoints do not use it.
 - **The HTML report escapes `</script>`.** `report.py`'s `_safe_json`
   (`src/tracefork/report.py`) escapes the tape JSON it injects into the single-file

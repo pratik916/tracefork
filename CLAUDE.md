@@ -139,8 +139,8 @@ The product lives in `src/tracefork/`:
   args (the confused-deputy hole). It is not an OS sandbox (`ctypes`, C extensions,
   `mkfifo`/`mknod`, SQLite `ATTACH`/`VACUUM INTO`, writes through earlier-opened
   descriptors, earlier-started workers and DNS trust are outside it; see the module
-  docstring) — Landlock/Seatbelt-grade backends are an explicit future
-  tier.
+  docstring) — for kernel-enforced confinement of a fork see
+  `sandbox.py` below.
   `ForkEngine.fork()`/`fork_coalition()` (`fork.py`) take a matching `confinement=`
   kwarg that forces the guard active for the re-executed agent even when
   `boundary_guard=False`, confining a fork's tail-record phase to a declared
@@ -157,6 +157,31 @@ The product lives in `src/tracefork/`:
   `confinement_diagnostic_to_dict()` is the CLI/web JSON view. Read-only: builds nothing new,
   changes no raise site. `cli.py`'s `fork`/`coalition-fork` commands catch
   `ConfinementViolationError` and print this diagnostic before exiting 1.
+- `sandbox.py` / `_sandbox_child.py` / `sandbox_policy.py` — the opt-in OS sandbox tier for
+  fork re-execution (`ForkEngine.fork(..., sandbox=SandboxOptions())`, `fork`/
+  `coalition-fork`/`session fork --sandbox`; `rebase`, blame, tournament, eval and the server
+  do not use it). The agent runs in a child (`python -I -S -B _sandbox_child.py`) under macOS
+  Seatbelt or Linux Landlock (ABI 3+) plus a seccomp **denylist** (x86_64/aarch64; syscalls
+  newer than `_LAST_SYSCALL` get `ENOSYS`; capabilities are dropped), with no network and no
+  credentials, and proves a forbidden read and socket are refused before importing the agent.
+  An unavailable or unengaged backend raises; it never runs the agent in-process. The child
+  is hostile: the parent parses bounded, exact-shape frames (never pickle). `_sandbox_child.py`
+  is stdlib-only until confined. **What the parent sends** (`sandbox_policy.RequestPolicy`,
+  wrapped round the fork transport's tail only): `POST` to the Messages endpoints on the real
+  client's base URL, the body parsed and re-serialized, and no server-side tool, MCP server,
+  provider-fetched URL, file id or unrecognised body key that the parent tape's requests did
+  not use (`allow_server_side`); `anthropic-beta` only from `allowed_betas` (a tape records no
+  headers); `_LiveTail` also enforces `allowed_hosts`. The prompt text itself still reaches
+  the provider. **Writable roots** (`check_writable_root`) must be data directories: never
+  the project, an import or `PATH` entry, the Python install, a store, git, a package,
+  home dot files, or anything already holding code. **Draws**: the child builds the same
+  `BranchNondet` an in-process fork does and reports fresh draws in its `done` frame, which
+  the parent validates (`nondet.check_draw`) and redacts; a recorded env/file draw the child
+  could not make itself (`pass_env`, readable roots) refuses the fork. The agent also runs
+  under `BoundaryGuard`. The child dies with its parent (`PR_SET_PDEATHSIG` on Linux; on
+  macOS a watcher thread that hostile code can defeat). Bypass attacks, each with an
+  unsandboxed control, are in `tests/sandbox_attacks.py`; `tests/sandbox_hostile.py` is the
+  stand-in hostile child.
 - `transport.py` — `TraceforkTransport` (sync) + `AsyncTraceforkTransport` (async) are the
   capture seam, streaming-SSE capable (buffer via `.read()`/`.aread()`). Record mode tees
   request+response bytes into the tape; replay mode serves recorded bytes and
@@ -348,7 +373,7 @@ The product lives in `src/tracefork/`:
   citable fork point, re-verified independently on every `store.py` `load_branch` (see
   below) rather than trusted once at write time. Every `Branch` also carries
   `confinement_tier` (`compute_confinement_tier(boundary_guard, confinement)`, one of
-  `constants.CONFINEMENT_TIER_NONE`/`_GUARDED`/`_DECLARED`) — an axis orthogonal to a tape's
+  `constants.CONFINEMENT_TIER_NONE`/`_GUARDED`/`_DECLARED`/`_SEATBELT`/`_LANDLOCK`) — an axis orthogonal to a tape's
   own `boundary` tiers, describing how confined the re-executed agent was during the fork's
   tail-record phase; a declared `ConfinementSpec` wins regardless of `boundary_guard`'s value
   (passing it forces the guard active). Branch/store-level metadata only, same discipline as
@@ -1176,8 +1201,9 @@ The product lives in `src/tracefork/`:
   direct calls to the exact 5 call-shapes `BoundaryGuard` patches
   (`Thread.start`/`Popen.__init__`/`random.random`/`time.monotonic`/`time.sleep`) plus
   `uuid.uuid4` (patched globally by `recorder.py`, not `BoundaryGuard`, but the same class of
-  violation), outside a tiny, comment-justified `SANCTIONED_CALL_SITES` allowlist (today:
-  only `store.py`'s `uuid.uuid4().hex[:12]` id-generator calls). Turns the prose invariant
+  violation), outside a tiny, comment-justified `SANCTIONED_CALL_SITES` allowlist
+  (`store.py`'s `uuid.uuid4().hex[:12]` id generators, the sandbox broker's `Popen`/
+  `time.monotonic`, and the sandboxed child's parent-watch thread). Turns the prose invariant
   ("tracefork's own source never bypasses `NondetSource`/`BoundaryGuard`") into a
   machine-checked one, reusing `coverage.py`'s existing `_call_path` dotted-path resolver
   rather than duplicating it. Same best-effort scope limits as `coverage.py`'s own lint

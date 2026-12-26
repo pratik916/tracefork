@@ -139,12 +139,21 @@ A fork re-executes agent code. `--sandbox` on `fork`, `coalition-fork` and `sess
 macOS Seatbelt, or Linux Landlock (ABI 3 or later) with a seccomp filter on x86_64 and aarch64.
 The child has no network and no credentials. The parent keeps the tape and your key, and sends
 the child's model calls itself, only to an `--allowed-host` and only as `POST` to the Messages
-endpoints.
+endpoints. It refuses a request that uses a server-side tool, an MCP server, a URL or file id the
+provider would fetch, or another request key that the recorded run did not use
+(`--sandbox-allow-server-side` lifts this), and any `anthropic-beta` value not named with
+`--sandbox-beta`.
 
 ```bash
 uv run tracefork fork <run_id> --step 2 --response new.json --agent myproj.agent:run \
   --sandbox --allowed-host api.anthropic.com --writable-root out
 ```
+
+A writable root has to be a data directory. The fork refuses the project directory or anything
+above it, `sys.path` and `PATH` entries, the Python install, the trace store, git and dot
+directories, Python packages, home startup files and configuration, and any directory that
+already holds code, an executable, a git repository or a hard link. A plain directory inside the
+project, such as `out`, is fine.
 
 The child can read the Python environment, `sys.path`, the working directory, the writable roots,
 each `--readable-root` and the system libraries; never `/`, your home directory or anything above
@@ -156,6 +165,16 @@ Know the limits before relying on it:
 
 - Your project is readable, `.env` and `store.db` included, and what the agent reads it can send
   to the allowed model host.
+- The prompt itself reaches the provider. The child writes it and picks the model and
+  `max_tokens`, and a server tool that the recorded run used can be steered by it.
+- What the agent leaves in a writable root is untrusted: a new `conftest.py` there would be run
+  by your next `pytest`.
+- The agent also runs under `BoundaryGuard`: threads, `time.sleep`, `time.monotonic` and direct
+  `random` are refused.
+- A recorded `get_env` or `read_file` draw is served only if the child could make it itself
+  (`--sandbox-env`, `--readable-root`); otherwise the fork is refused.
+- If the parent is killed, Linux kills the child. On macOS the child notices from a thread, which
+  hostile code can defeat; a child left behind stays confined.
 - The kernel is shared, so a kernel bug escapes. Memory and CPU are not strongly limited.
 - Apple has deprecated `sandbox-exec`; if a macOS release rejects the profile, forks fail closed.
 - On macOS one `ioctl` can still send SIGIO to another process (ignored by default).
