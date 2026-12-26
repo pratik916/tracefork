@@ -24,7 +24,8 @@ Grammar (one verb per line):
   closure of responsible edges (``store.causal_closure``).
 * ``tree <run_id>`` — ``run_id``'s direct branches (``store.list_branches``).
 
-`QueryError` wraps bad syntax, an out-of-range step, an unknown verb, a branch
+`QueryError` wraps bad syntax, an out-of-range step, an unknown verb or id (a
+known run with nothing recorded is not an error), a branch
 of another run (`diff.DiffInputError`), or a
 `KeyError` from `store.load_tape`/`load_branch` (the existing not-found
 convention) re-raised with the same message rather than propagated raw.
@@ -61,9 +62,15 @@ _VERBS = ("state", "diff", "causes", "tree")
 
 class QueryError(TraceforkError):
     """Bad query syntax, an out-of-range step, an unknown verb, or an unknown
-    run_id/branch_id (``state``/``diff`` only -- ``causes``/``tree`` render an
-    empty result for an unknown id) -- always a clean, printable message,
-    never a raw `KeyError`/`ValueError`/`IndexError` escaping `dispatch()`."""
+    run_id/branch_id -- always a clean, printable message, never a raw
+    `KeyError`/`ValueError`/`IndexError` escaping `dispatch()`."""
+
+
+def _require_run(store: TapeStore, run_id: str) -> None:
+    """Tell an unknown run from one with nothing to show. Decodes no tape, so a
+    damaged but known run still answers."""
+    if all(run["run_id"] != run_id for run in store.list_runs()):
+        raise QueryError(f"run {run_id!r} not found")
 
 
 def format_state(store: TapeStore, run_id: str, step: int) -> str:
@@ -154,6 +161,8 @@ def format_causes(
     fork-graph closure of responsible edges (``store.causal_closure``)."""
     if closure:
         edges = store.causal_closure(run_id)
+        if not edges and not store.causal_edges_for_run(run_id):
+            _require_run(store, run_id)
         lines = [f"causes {run_id} --closure"]
         if not edges:
             lines.append("  (no responsible edges in the fork-graph closure)")
@@ -168,6 +177,8 @@ def format_causes(
     assert step is not None  # enforced by dispatch()'s parsing
     edges = [e for e in store.causal_edges_for_run(run_id) if e["step_index"] == step]
     citers = store.cited_by(run_id, step)
+    if not edges and not store.causal_edges_for_run(run_id):
+        _require_run(store, run_id)
     lines = [f"causes {run_id} {step}"]
     if not edges:
         lines.append("  (no causal edges recorded for this step)")
@@ -186,6 +197,8 @@ def format_tree(store: TapeStore, run_id: str) -> str:
     ``branch_id``/``divergence_step``/``mutation_desc``/``created_at``/
     ``branch_digest`` fields (not ``confinement_tier``), one line per branch."""
     branches = store.list_branches(run_id)
+    if not branches:
+        _require_run(store, run_id)
     lines = [f"tree {run_id}"]
     if not branches:
         lines.append("  (no branches)")
@@ -211,8 +224,8 @@ def _route(store: TapeStore, line: str) -> str:
     """Parse one query-language ``line`` and route it to the matching
     ``format_*`` function above.
 
-    Bad syntax, an unknown verb, an unparseable step index, or (for
-    ``state``/``diff``) an unknown run_id/branch_id all raise `QueryError` with a clean,
+    Bad syntax, an unknown verb, an unparseable step index, or an unknown
+    run_id/branch_id all raise `QueryError` with a clean,
     printable message -- never a raw `KeyError`/`ValueError`/`IndexError`.
     """
     tokens = line.split()

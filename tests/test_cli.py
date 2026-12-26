@@ -1181,3 +1181,14 @@ def test_conflicts_exit_codes(tmp_path, response_a, response_b, code, marker):
     assert data["unreadable_b"] == []
     if data["unreadable_a"]:
         assert data["unreadable_a"][0]["exchange_step"] >= 2
+
+
+@pytest.mark.parametrize("query", ["tree nope", "causes nope 0"])
+def test_query_on_an_unknown_run_id_exits_1(tmp_path, query):
+    db = tmp_path / "store.db"
+    TapeStore(str(db)).close()
+
+    result = _run_in(db, "query", "--cmd", query)
+
+    assert result.exit_code == 1, result.output
+    assert "run 'nope' not found" in result.output
