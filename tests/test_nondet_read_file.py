@@ -9,7 +9,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import random
+import subprocess
+import sys
 
 import pytest
 
@@ -257,3 +260,83 @@ def test_tape_draw_coverage_pre_existing_tape_has_no_zero_filled_read_file_entry
     draw_counts, _concurrency, _guard = tape_draw_coverage(tape)
     assert draw_counts == {"clock": 1, "uuid": 1, "random": 1}
     assert "read_file" not in draw_counts
+
+
+# ── non-regular files and stale sizes: the read itself is bounded ───────────
+
+
+def _read_in_subprocess(path: str) -> str:
+    """Name of the exception `read_file(path)` raises. A subprocess with a
+    timeout: an unbounded read or a blocking open would hang pytest."""
+    code = (
+        "import sys\n"
+        "from tracefork.nondet import RecordingNondet\n"
+        "n = RecordingNondet()\n"
+        "try:\n"
+        "    n.read_file(sys.argv[1])\n"
+        "except Exception as exc:\n"
+        "    print(type(exc).__name__, len(n.draws))\n"
+        "else:\n"
+        "    print('read', len(n.draws))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, path], capture_output=True, text=True, timeout=30
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_read_file_refuses_a_fifo_without_waiting_for_a_writer(tmp_path):
+    fifo = str(tmp_path / "fifo")
+    os.mkfifo(fifo)
+
+    assert _read_in_subprocess(fifo) == "ReadFileNotRegularError 0"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_read_file_refuses_a_fifo_with_a_writer(tmp_path):
+    fifo = str(tmp_path / "fifo")
+    os.mkfifo(fifo)
+    # Holding it open read-write keeps a writer present with data queued.
+    fd = os.open(fifo, os.O_RDWR)
+    try:
+        os.write(fd, b"x" * 100)
+        assert _read_in_subprocess(fifo) == "ReadFileNotRegularError 0"
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(os.devnull != "/dev/null", reason="needs a POSIX device")
+def test_read_file_refuses_a_device():
+    # Not /dev/zero: a regression would read memory full before the timeout.
+    assert _read_in_subprocess(os.devnull) == "ReadFileNotRegularError 0"
+
+
+def test_read_file_bounds_the_read_when_the_reported_size_is_stale(tmp_path, monkeypatch):
+    path = tmp_path / "grows"
+    path.write_bytes(b"x" * 100)
+    real = os.fstat
+
+    def small(fd):
+        info = real(fd)
+        return os.stat_result((*info[:6], 0, *info[7:10]))
+
+    monkeypatch.setattr(os, "fstat", small)
+    monkeypatch.setattr(os.path, "getsize", lambda _: 0)
+    recorder = RecordingNondet(max_read_file_bytes=10)
+
+    with pytest.raises(ReadFileTooLargeError):
+        recorder.read_file(str(path))
+    assert recorder.draws == []
+
+
+def test_read_file_follows_a_symlink_and_still_rejects_a_directory(tmp_path):
+    (tmp_path / "target").write_bytes(b"hello")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "target")
+    recorder = RecordingNondet()
+
+    assert recorder.read_file(str(link)) == b"hello"
+    with pytest.raises(IsADirectoryError):
+        recorder.read_file(str(tmp_path))

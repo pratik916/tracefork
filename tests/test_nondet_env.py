@@ -5,6 +5,7 @@ coverage.py's tally of the new "env" draw kind."""
 
 from __future__ import annotations
 
+import os
 import random
 
 import anthropic
@@ -262,3 +263,51 @@ def test_tape_draw_coverage_pre_existing_tape_has_no_zero_filled_env_entry():
     draw_counts, _concurrency, _guard = tape_draw_coverage(tape)
     assert draw_counts == {"clock": 1, "uuid": 1, "random": 1}
     assert "env" not in draw_counts
+
+
+# ── non-UTF-8 names and values (POSIX bytes held as lone surrogates) ─────────
+
+_RAW_VALUE = "sk\udcff\udcfe-secretsecret"
+
+
+@pytest.mark.parametrize(
+    "name, value", [("BADENV", _RAW_VALUE), ("BAD\udcffNAME", "plain"), ("BAD\udcffNAME", None)]
+)
+def test_non_utf8_env_draw_round_trips_through_digest_and_storage(
+    tmp_path, monkeypatch, name, value
+):
+    monkeypatch.setattr(os, "environ", {} if value is None else {name: value})
+    recorder = RecordingNondet()
+    assert recorder.get_env(name) == value
+    tape = Tape(draws=recorder.draws)
+    path = str(tmp_path / "t.tape.sqlite")
+    tape.save(path)
+
+    for loaded in (Tape.load(path), Tape.from_bytes(tape.to_bytes())):
+        assert loaded.digest() == tape.digest()
+        assert ReplayNondet(loaded.draws).get_env(name) == value
+    with pytest.raises(DivergenceError):
+        ReplayNondet(tape.draws).get_env("OTHER")
+
+
+def test_redaction_reaches_a_secret_inside_a_non_utf8_value(monkeypatch):
+    monkeypatch.setattr(os, "environ", {"BADENV": _RAW_VALUE})
+    recorder = RecordingNondet(redact_fn=lambda b: b.replace(b"secretsecret", b"REDACTED"))
+
+    assert recorder.get_env("BADENV") == _RAW_VALUE
+    Tape(draws=recorder.draws).digest()
+    assert "secretsecret" not in recorder.draws[0][1]
+    assert "REDACTED" in recorder.draws[0][1]
+    assert ReplayNondet(recorder.draws).get_env("BADENV") == "sk\udcff\udcfe-REDACTED"
+
+
+def test_utf8_env_draws_keep_their_stored_form(monkeypatch):
+    monkeypatch.setattr(os, "environ", {"NAME": "välue"})
+    recorder = RecordingNondet()
+    recorder.get_env("NAME")
+    recorder.get_env("MISSING")
+
+    assert recorder.draws == [("env", "1\0NAME\0välue"), ("env", "0\0MISSING\0")]
+    assert Tape(draws=recorder.draws).digest() == (
+        "a1f8455e540e08ebdff2969c3b07a883486a72b395477ad47f57a4807b8ee0bd"
+    )
