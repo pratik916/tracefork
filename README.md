@@ -132,6 +132,39 @@ on a name clash, and a malformed entry stops `serve`).
 > is an estimate, not a hard cap. `blame` and `tournament` on a *real* run also call the live
 > API and are budget-checked; the offline, $0 proof that blame works is `tracefork validate`.
 
+### Sandboxed forks (opt-in)
+
+A fork re-executes agent code. `--sandbox` on `fork`, `coalition-fork` and `session fork`
+(`sandbox=SandboxOptions()` from Python) runs that code in a child process the kernel confines:
+macOS Seatbelt, or Linux Landlock (ABI 3 or later) with a seccomp filter on x86_64 and aarch64.
+The child has no network and no credentials. The parent keeps the tape and your key, and sends
+the child's model calls itself, only to an `--allowed-host` and only as `POST` to the Messages
+endpoints.
+
+```bash
+uv run tracefork fork <run_id> --step 2 --response new.json --agent myproj.agent:run \
+  --sandbox --allowed-host api.anthropic.com --writable-root out
+```
+
+The child can read the Python environment, `sys.path`, the working directory, the writable roots,
+each `--readable-root` and the system libraries; never `/`, your home directory or anything above
+it. It gets an empty environment plus each `--sandbox-env NAME`. If the sandbox is unavailable or
+does not engage, the fork fails and nothing is saved; a sandboxed branch records
+`os-seatbelt-v1` or `os-landlock-seccomp-v1` as its confinement tier.
+
+Know the limits before relying on it:
+
+- Your project is readable, `.env` and `store.db` included, and what the agent reads it can send
+  to the allowed model host.
+- The kernel is shared, so a kernel bug escapes. Memory and CPU are not strongly limited.
+- Apple has deprecated `sandbox-exec`; if a macOS release rejects the profile, forks fail closed.
+- On macOS one `ioctl` can still send SIGIO to another process (ignored by default).
+- On Linux `chmod`, `chown`, `utime` and extended attributes are denied even inside writable roots.
+- The agent must be an importable module-level function, and a `--matcher module:fn` is still
+  imported unsandboxed in the parent.
+- `blame`, `tournament`, `eval` and the server's click-to-fork do not use the sandbox. Windows has
+  no backend. gVisor is not one: it needs its own runtime and an OCI image.
+
 ### Eval cases from recorded runs
 
 A blamed run can become a regression test. A dataset is a committable directory

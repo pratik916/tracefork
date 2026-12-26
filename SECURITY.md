@@ -58,6 +58,13 @@ For context when assessing impact, here's how tracefork is actually built:
   `src/tracefork/server.py`), and both the requested path and every allowed directory are
   resolved through `os.path.realpath` before comparison so a symlink can't be used to escape
   confinement.
+- **Forking executes agent code, unsandboxed by default.** `ConfinementSpec`
+  (`boundary_guard.py`) is an in-process allowlist that `ctypes` or a C extension can bypass.
+  The opt-in OS tier (`fork --sandbox`, `src/tracefork/sandbox.py`) runs the agent in a child
+  process under macOS Seatbelt or Linux Landlock plus seccomp, with no network and no
+  credentials, and fails closed when it cannot engage. Its limits (the project directory stays
+  readable, the kernel is shared, Apple has deprecated `sandbox-exec`) are listed in the README.
+  The server's click-to-fork endpoints do not use it.
 - **The HTML report escapes `</script>`.** `report.py`'s `_safe_json`
   (`src/tracefork/report.py`) escapes the tape JSON it injects into the single-file
   report (`web/report.html`) so a tape containing that sequence in recorded content can't
