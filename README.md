@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (3050 tests, $0)
+uv run pytest -q                       # full offline suite (3313 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -533,14 +533,14 @@ examples/             demo_report.py (produces the report above), record_your_ag
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike and
                       cross-tape blame spec, release receipts
-tests/                3050 offline tests ($0, no key)
+tests/                3313 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 3050 offline tests
+uv run pytest -q                       # all 3313 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

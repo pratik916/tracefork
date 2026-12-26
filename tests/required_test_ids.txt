@@ -124,7 +124,7 @@ tests.test_sandbox::test_cli_fork_sandbox_never_imports_the_agent_in_the_parent
 tests.test_sandbox_hardening::test_child_cannot_add_a_new_capability_to_a_live_request[mcp_servers]
 tests.test_sandbox_hardening::test_child_cannot_add_a_new_capability_to_a_live_request[beta_header]
 tests.test_sandbox_hardening::test_what_the_recorded_run_used_may_continue_and_nothing_wider
-tests.test_sandbox_hardening::test_a_data_directory_in_the_project_is_writable
+tests.test_sandbox_hardening::test_an_empty_directory_outside_the_project_is_writable
 
 # Forks supply the agent's own draws: a fresh env secret never lands on a delta,
 # and concurrent forks in worker threads never take each other's uuids.

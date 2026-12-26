@@ -130,6 +130,8 @@ __all__ = [
     "DriftingNondet",
     "SDK_IDS_PROVENANCE_KEY",
     "replay_nondet",
+    "check_draw",
+    "redact_draw",
     "UuidPatch",
     "BranchNondet",
     "takes_nondet",
