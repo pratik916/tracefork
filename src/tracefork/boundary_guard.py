@@ -116,37 +116,55 @@ used. What that costs:
 A few patches remain, all restored on exit: `socket.socket.connect` (so a
 denied host is rejected before any other replacement of that method runs),
 `os.open` (its audit event omits `dir_fd`), `socket.getaddrinfo` (to learn the
-addresses of a declared name), and `sys.dont_write_bytecode` (a lazy import
-would otherwise be denied while writing its `.pyc`).
+addresses of a declared name), `sqlite3.connect` (its audit event omits
+`uri`), `_posixsubprocess.fork_exec` (`multiprocessing`'s 'spawn' and
+'forkserver' call it and it raises no audit event), the functions that create
+or run code in a subinterpreter (hooks are per interpreter, and only 3.12
+audits creation), and `sys.dont_write_bytecode` (a lazy import would otherwise
+be denied while writing its `.pyc`).
 
 **Writes.** Denied outside `writable_roots`: `open()` by any route in a
 writing mode or with `O_WRONLY`/`O_RDWR`/`O_CREAT`/`O_TRUNC`; remove, rmdir,
 mkdir, rename, symlink, link (both ends), truncate, chmod, chown, utime,
 chflags and extended-attribute changes (`shutil` and `tempfile` go through
-these); and `sqlite3.connect()` unless it is in memory or a `file:` URI with
-`mode=ro`. Removing or renaming a symlink acts on the link, opening it follows
-it. A root is matched by path or by the device/inode captured on entry, which
-accepts other spellings on a case-insensitive filesystem. Reads are never
-restricted. Launching a process (`os.system`, fork, exec, spawn) raises
-`BoundaryViolationError`, since a child would be unconfined.
+these); binding an AF_UNIX socket to a path; and `sqlite3.connect()` unless it
+is in memory or a `file:` URI whose every `mode` is `ro` or `memory`. Removing
+or renaming a symlink acts on the link, opening it follows it. A metadata
+change or hard link does not say whether it follows a final symlink, so both
+the link and its target must be inside. One made through a descriptor is
+checked against the file's current path, and denied if it has none. A
+`file:` name passed without `uri=True`, or through a reference to `connect`
+taken before the guard, must also pass as a literal filename. A root is matched
+by path or by the device/inode captured on entry, which accepts other spellings
+on a case-insensitive filesystem. Reads are never restricted. Launching a
+process (`os.system`, fork, exec, spawn, `subprocess`, `multiprocessing`) or
+using a subinterpreter raises `BoundaryViolationError`, since either would be
+unconfined.
 
 **Hosts.** `connect`, `connect_ex`, `sendto` and `sendmsg` accept a declared
 host, or an address the resolver returned for a declared name during this
 window — never an arbitrary address. When every declared host is a name,
-looking up an undeclared name is denied before DNS.
+looking up an undeclared name is denied before DNS. `gethostbyaddr` and
+`getnameinfo` always require such a host or address, loopback, or this
+machine's own name.
 
 **Limits (this is not an OS sandbox).**
 
 * Code that wants to escape can: `ctypes`, C extensions (including `dbm`'s C
-  backends), or editing this module's state.
-* Not checked: `os.mkfifo`, `os.mknod`, SQLite `ATTACH`, descriptors and
-  connections opened before the guard, hard links that already exist inside a
-  root, and an `os.open` reference taken before the guard and then used with
-  `dir_fd` (it is checked against the working directory instead). Path checks
-  are check-then-use, so a concurrent change can race them.
-* DNS is trusted: a hostile answer or a shared CDN address is allowed. Ports
-  are not restricted, reverse lookups are not checked, and a proxy must itself
-  be declared.
+  backends), a `fork_exec` reference taken before the guard, or editing this
+  module's state.
+* Not checked: `os.mkfifo`, `os.mknod`, POSIX shared memory, `fcntl`/`ioctl`,
+  SQLite `ATTACH` and `VACUUM INTO`, the sidecar files SQLite may create beside
+  a database opened read-only, writes through descriptors and connections
+  opened before the guard, work sent to worker processes started before it,
+  hard links that already exist inside a root, and an `os.open` reference taken
+  before the guard and then used with `dir_fd` (it is checked against the
+  working directory instead). Path checks are check-then-use, so a concurrent
+  change can race them.
+* DNS is trusted: a hostile answer or a shared CDN address is allowed. When an
+  IP address is declared, any name may be looked up with `getaddrinfo` or
+  `gethostbyname`. Ports are not restricted, and a proxy must itself be
+  declared.
 * An address resolved before the guard, through a `getaddrinfo` reference
   taken earlier, or with `gethostbyname` is denied; declare the IP.
   Connecting by name from asyncio needs a resolver thread, which this guard
@@ -162,6 +180,7 @@ from __future__ import annotations
 
 import asyncio as _asyncio_module
 import contextlib
+import importlib as _importlib_module
 import ipaddress as _ipaddress_module
 import os as _os_module
 import random as _random_module
@@ -171,6 +190,7 @@ import random as _random_module
 # first imported while the confinement wrapper is installed.
 import shutil as _shutil_module  # noqa: F401
 import socket as _socket_module
+import sqlite3 as _sqlite3_module
 import subprocess as _subprocess_module
 import sys
 import threading as _threading_module
@@ -178,7 +198,7 @@ import time as _time_module
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import unquote, unquote_to_bytes
 
 from .errors import TraceforkError
 
@@ -270,39 +290,132 @@ def _is_write_mode(mode: str) -> bool:
 
 _WRITE_FLAGS = _os_module.O_WRONLY | _os_module.O_RDWR | _os_module.O_CREAT | _os_module.O_TRUNC
 
-# audit event -> ((path arg, dir_fd arg or None, follow final symlink), ...).
+# Which paths an event acts on: the target of a final symlink, the link itself,
+# or (when the event does not say which) both.
+_TARGET = (True,)
+_ENTRY = (False,)
+_EITHER = (True, False)
+
+# audit event -> ((path arg, dir_fd arg or None, which of the above), ...).
 # rename needs both ends (the source is removed). link needs its source too: a
 # hard link inside a root to an outside file would make that file writable.
-_PATH_EVENTS: dict[str, tuple[tuple[int, int | None, bool], ...]] = {
-    "os.remove": ((0, 1, False),),
-    "os.rmdir": ((0, 1, False),),
-    "os.mkdir": ((0, 2, False),),
-    "os.rename": ((0, 2, False), (1, 3, False)),
-    "os.symlink": ((1, 2, False),),
-    "os.link": ((0, 2, True), (1, 3, False)),
-    "os.truncate": ((0, None, True),),
-    "os.chmod": ((0, 2, True),),
-    "os.chown": ((0, 3, True),),
-    "os.utime": ((0, 3, True),),
-    "os.chflags": ((0, None, True),),
-    "os.setxattr": ((0, None, True),),
-    "os.removexattr": ((0, None, True),),
+_PATH_EVENTS: dict[str, tuple[tuple[int, int | None, tuple[bool, ...]], ...]] = {
+    "os.remove": ((0, 1, _ENTRY),),
+    "os.rmdir": ((0, 1, _ENTRY),),
+    "os.mkdir": ((0, 2, _ENTRY),),
+    "os.rename": ((0, 2, _ENTRY), (1, 3, _ENTRY)),
+    "os.symlink": ((1, 2, _ENTRY),),
+    "os.link": ((0, 2, _EITHER), (1, 3, _ENTRY)),
+    "os.truncate": ((0, None, _TARGET),),
+    "os.chmod": ((0, 2, _EITHER),),
+    "os.chown": ((0, 3, _EITHER),),
+    "os.utime": ((0, 3, _EITHER),),
+    "os.chflags": ((0, None, _EITHER),),
+    "os.setxattr": ((0, None, _EITHER),),
+    "os.removexattr": ((0, None, _EITHER),),
 }
 _HOST_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
 _LOOKUP_EVENTS = frozenset({"socket.getaddrinfo", "socket.gethostbyname"})
-_PROCESS_EVENTS = frozenset({"os.system", "os.fork", "os.forkpty", "os.exec", "os.posix_spawn"})
+_REVERSE_EVENTS = frozenset({"socket.gethostbyaddr", "socket.getnameinfo"})
+_PROCESS_EVENTS = frozenset(
+    {
+        "os.system",
+        "os.fork",
+        "os.forkpty",
+        "os.exec",
+        "os.posix_spawn",
+        "os.spawn",
+        "os.startfile",
+        "os.startfile/2",
+        "_winapi.CreateProcess",
+        "subprocess.Popen",
+    }
+)
+
+
+def _deny_process(op: str) -> NoReturn:
+    raise BoundaryViolationError(
+        f"{op}() called while BoundaryGuard confinement is active: a "
+        "child process would run outside the declared ConfinementSpec."
+    )
+
+
+def _guarded_fork_exec(*_a: Any, **_kw: Any) -> NoReturn:
+    _deny_process("_posixsubprocess.fork_exec")
+
+
+def _guarded_subinterpreter(*_a: Any, **_kw: Any) -> NoReturn:
+    raise BoundaryViolationError(
+        "subinterpreter use while BoundaryGuard confinement is active: audit hooks "
+        "are per interpreter, so code there would run outside the declared "
+        "ConfinementSpec."
+    )
+
+
+def _find_launchers() -> tuple[tuple[Any, str, Any], ...]:
+    """`(module, name, replacement)` for each way out of this interpreter that no
+    audit event covers. Which modules exist depends on platform and version."""
+    wanted = [("_posixsubprocess", "fork_exec", _guarded_fork_exec)]
+    for module in ("_interpreters", "_xxsubinterpreters"):
+        for name in ("create", "exec", "run_string", "run_func", "call"):
+            wanted.append((module, name, _guarded_subinterpreter))
+    found = []
+    for module_name, name, replacement in wanted:
+        try:
+            loaded = _importlib_module.import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(loaded, name):
+            found.append((loaded, name, replacement))
+    return tuple(found)
+
+
+_LAUNCHERS = _find_launchers()
+
+# The database that `sqlite3.connect(..., uri=True)` is opening on this thread:
+# the "sqlite3.connect" audit event does not carry the `uri` flag.
+_sqlite_uri_call = _threading_module.local()
+
+
+def _sqlite_uri_target(raw: str) -> str | None:
+    """The file a `file:` URI can write to, split as SQLite's own parser does:
+    `None` if it can write nothing. `ValueError` if that cannot be told."""
+    if "%00" in raw or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise ValueError("control character in URI")
+    path, _, query = raw[len("file:") :].partition("#")[0].partition("?")
+    if path.startswith("//"):
+        authority, slash, rest = path[2:].partition("/")
+        if authority not in ("", "localhost"):
+            raise ValueError("URI authority")
+        path = slash + rest
+    modes = [
+        unquote(value)
+        for key, _, value in (parameter.partition("=") for parameter in query.split("&"))
+        if unquote(key) == "mode"
+    ]
+    # SQLite applies every `mode`; all of them must be read-only.
+    if modes and all(mode in ("ro", "memory") for mode in modes):
+        return None
+    return _os_module.fsdecode(unquote_to_bytes(path))
 
 
 def _is_write_flags(flags: Any) -> bool:
     return isinstance(flags, int) and bool(flags & _WRITE_FLAGS)
 
 
-def _dir_fd_path(dir_fd: int) -> str:
-    """Path of an open directory descriptor; `OSError` when unknown."""
-    if sys.platform == "darwin":
-        raw = _fcntl_module.fcntl(dir_fd, _fcntl_module.F_GETPATH, bytes(1024))
-        return _os_module.fsdecode(raw.split(b"\0", 1)[0])
-    return _os_module.readlink(f"/proc/self/fd/{dir_fd}")
+def _fd_path(fd: int) -> str:
+    """Path of an open descriptor; `OSError` when it has none."""
+    try:
+        if sys.platform == "darwin":
+            raw = _fcntl_module.fcntl(fd, _fcntl_module.F_GETPATH, bytes(1024))
+            path = _os_module.fsdecode(raw.split(b"\0", 1)[0])
+        else:
+            path = _os_module.readlink(f"/proc/self/fd/{fd}")
+    except (ValueError, OverflowError) as exc:
+        raise OSError(f"no path for descriptor {fd}") from exc
+    if not _os_module.path.isabs(path):  # a pipe or socket
+        raise OSError(f"no path for descriptor {fd}")
+    return path
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -336,6 +449,8 @@ class _Confinement:
         # Identity is captured now, so a root later swapped for a symlink does
         # not move the allowlist. It also matches case-insensitive spellings.
         self._roots: list[tuple[Path, tuple[int, int] | None]] = []
+        # As declared, for a root that is itself reached through a symlink.
+        self._root_names = {_os_module.path.abspath(root) for root in spec.writable_roots}
         for root in spec.writable_roots:
             path = Path(root).resolve()
             try:
@@ -348,6 +463,7 @@ class _Confinement:
         # A caller who lists addresses may still connect by name, so lookups are
         # denied up front only when every declared host is a name.
         self._names_only = not any(host and _is_ip_literal(host) for host in self._hosts)
+        self._own_name = _normalize_host(_socket_module.gethostname())
         # IPs the resolver returned for an allowed name during this window.
         self._resolved_ips: set[str | None] = set()
 
@@ -364,13 +480,21 @@ class _Confinement:
                 return True
         return False
 
+    def _is_root_name(self, path: Any) -> bool:
+        if isinstance(path, int):
+            return False
+        return _os_module.path.abspath(_os_module.fsdecode(path)) in self._root_names
+
     def check_path(self, op: str, path: Any, dir_fd: Any = None, *, follow: bool = True) -> None:
-        if isinstance(path, int):  # a descriptor: checked when it was opened
-            return
+        if isinstance(path, int):  # acts on whatever the descriptor refers to
+            try:
+                path, follow = _fd_path(path), False
+            except OSError:
+                self._deny_write(op, f"file descriptor {path}")
         raw = _os_module.fsdecode(path)
         try:
             if isinstance(dir_fd, int) and dir_fd >= 0 and not _os_module.path.isabs(raw):
-                raw = _os_module.path.join(_dir_fd_path(dir_fd), raw)
+                raw = _os_module.path.join(_fd_path(dir_fd), raw)
         except OSError:
             self._deny_write(op, raw)
         parent, name = _os_module.path.split(raw)
@@ -392,14 +516,25 @@ class _Confinement:
         )
 
     def check_sqlite(self, database: Any) -> None:
+        op = "sqlite3.connect()"
         raw = _os_module.fsdecode(database)
+        is_uri = getattr(_sqlite_uri_call, "database", None) is database
         if raw.startswith("file:"):
-            uri = urlsplit(raw)
-            if dict(parse_qsl(uri.query)).get("mode") in ("ro", "memory"):
+            try:
+                target = _sqlite_uri_target(raw)
+            except ValueError:
+                self._deny_write(op, raw)
+            if target not in (None, "", ":memory:"):
+                self.check_path(op, target)
+            if is_uri:
                 return
-            raw = unquote(uri.path)
+            # Without the flag SQLite opens `raw` as a filename. Skip it only if
+            # no directory exists to create it in (SQLite collapses ".." first).
+            parents = (_os_module.path.dirname(p) for p in (raw, _os_module.path.normpath(raw)))
+            if not any(_os_module.path.isdir(parent or ".") for parent in parents):
+                return
         if raw not in ("", ":memory:"):
-            self.check_path("sqlite3.connect()", raw)
+            self.check_path(op, raw)
 
     def check_host(self, op: str, host: Any) -> None:
         normalized = _normalize_host(host)
@@ -408,6 +543,25 @@ class _Confinement:
         ):
             return
         self._deny_host(op, host)
+
+    def check_reverse(self, op: str, host: Any) -> None:
+        """A reverse lookup sends its argument to DNS whatever was declared."""
+        name = _normalize_host(host)
+        if name is not None:
+            if name in ("localhost", self._own_name):
+                return
+            if _is_ip_literal(name) and _ipaddress_module.ip_address(name).is_loopback:
+                return
+        self.check_host(op, host)
+
+    def check_bind(self, sock: Any, address: Any) -> None:
+        if getattr(sock, "family", None) != getattr(_socket_module, "AF_UNIX", None):
+            return
+        # A leading NUL is Linux's abstract namespace: no file is created.
+        if isinstance(address, (str, bytes, bytearray)):
+            raw = _os_module.fsdecode(bytes(address) if isinstance(address, bytearray) else address)
+            if raw and not raw.startswith("\0"):
+                self.check_path("socket.bind()", raw, follow=False)
 
     def check_address(self, op: str, sock: Any, address: Any) -> None:
         if isinstance(address, tuple):
@@ -440,24 +594,35 @@ class _Confinement:
     def audit(self, event: str, args: tuple[Any, ...]) -> None:
         if event == "open":
             path, mode, flags = args
-            if _is_write_flags(flags) or (isinstance(mode, str) and _is_write_mode(mode)):
+            # A descriptor being wrapped was checked when it was opened.
+            if not isinstance(path, int) and (
+                _is_write_flags(flags) or (isinstance(mode, str) and _is_write_mode(mode))
+            ):
                 self.check_path(f"open({path!r}, mode={mode!r})", path)
         elif event in _PATH_EVENTS:
-            for path_index, fd_index, follow in _PATH_EVENTS[event]:
+            for path_index, fd_index, follows in _PATH_EVENTS[event]:
                 dir_fd = args[fd_index] if fd_index is not None else None
-                self.check_path(f"{event}()", args[path_index], dir_fd, follow=follow)
+                path = args[path_index]
+                for follow in follows:
+                    # Metadata on a root declared through a symlink: the link
+                    # is outside, but the caller named it.
+                    if not follow and follows is _EITHER and self._is_root_name(path):
+                        continue
+                    self.check_path(f"{event}()", path, dir_fd, follow=follow)
         elif event == "sqlite3.connect":
             self.check_sqlite(args[0])
+        elif event == "socket.bind":
+            self.check_bind(args[0], args[1])
         elif event in _HOST_EVENTS:
             if args[1] is not None:  # sendmsg() on a connected socket
                 self.check_address(f"{event}()", args[0], args[1])
         elif event in _LOOKUP_EVENTS:
             self.check_lookup(f"{event}()", args[0])
+        elif event in _REVERSE_EVENTS:
+            host = args[0][0] if event == "socket.getnameinfo" else args[0]
+            self.check_reverse(f"{event}()", host)
         elif event in _PROCESS_EVENTS:
-            raise BoundaryViolationError(
-                f"{event}() called while BoundaryGuard confinement is active: a "
-                "child process would run outside the declared ConfinementSpec."
-            )
+            _deny_process(event)
 
 
 _active_confinements: list[_Confinement] = []
@@ -604,8 +769,8 @@ class BoundaryGuard:
 
     `confinement` (default `None`) additionally confines filesystem changes and
     network egress for the guard's active window — see `ConfinementSpec` and
-    the module docstring. Leaving it `None` installs no audit hook and leaves
-    `os.open` and the `socket` functions unpatched.
+    the module docstring. Leaving it `None` installs no audit hook and patches
+    nothing that the module docstring lists for confinement.
     """
 
     def __init__(self, confinement: ConfinementSpec | None = None) -> None:
@@ -619,6 +784,7 @@ class BoundaryGuard:
         self._orig_os_open: Any = None
         self._orig_getaddrinfo: Any = None
         self._orig_socket_connect: Any = None
+        self._orig_replaced: list[tuple[Any, str, Any]] = []
         self._orig_dont_write_bytecode = False
         self._active = False
 
@@ -709,7 +875,7 @@ class BoundaryGuard:
                     raw = _os_module.fsdecode(path)
                     if not _os_module.path.isabs(raw):
                         try:
-                            path = _os_module.path.join(_dir_fd_path(dir_fd), raw)
+                            path = _os_module.path.join(_fd_path(dir_fd), raw)
                         except OSError:
                             confined._deny_write("os.open()", raw)
                     dir_fd = None
@@ -726,6 +892,26 @@ class BoundaryGuard:
                 confined.check_address("socket.connect()", sock, address)
                 return orig_connect(sock, address)
 
+            orig_sqlite_connect = _sqlite3_module.connect
+
+            def _guarded_sqlite_connect(*args: Any, **kwargs: Any) -> Any:
+                database = args[0] if args else kwargs.get("database")
+                uri = kwargs.get("uri", args[7] if len(args) > 7 else False)
+                previous = getattr(_sqlite_uri_call, "database", None)
+                _sqlite_uri_call.database = database if uri else None
+                try:
+                    return orig_sqlite_connect(*args, **kwargs)
+                finally:
+                    _sqlite_uri_call.database = previous
+
+            replacements = [
+                (_sqlite3_module, "connect", _guarded_sqlite_connect),
+                (_sqlite3_module.dbapi2, "connect", _guarded_sqlite_connect),
+                *_LAUNCHERS,
+            ]
+            self._orig_replaced = [(m, n, getattr(m, n)) for m, n, _ in replacements]
+            for module, name, replacement in replacements:
+                setattr(module, name, replacement)
             _os_module.open = _guarded_os_open
             _socket_module.getaddrinfo = _guarded_getaddrinfo
             _socket_module.socket.connect = _guarded_socket_connect  # type: ignore[method-assign]
@@ -751,5 +937,7 @@ class BoundaryGuard:
             _socket_module.getaddrinfo = self._orig_getaddrinfo
             _socket_module.socket.connect = self._orig_socket_connect  # type: ignore[method-assign]
             sys.dont_write_bytecode = self._orig_dont_write_bytecode
+            for module, name, original in self._orig_replaced:
+                setattr(module, name, original)
 
         self._active = False
