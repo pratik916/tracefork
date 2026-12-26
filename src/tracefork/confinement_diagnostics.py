@@ -2,9 +2,9 @@
 `ConfinementViolationError` into an operator-facing explanation.
 
 `boundary_guard.py`'s `ConfinementViolationError` (see its class docstring)
-is raised from exactly two sites -- `_guarded_open`'s write-outside-
-`writable_roots` check and `_guarded_socket_connect`'s host-outside-
-`allowed_hosts` check -- and, since tracefork-bge.72, both raise sites set
+is raised from exactly two sites -- `_Confinement._deny_write` (a change
+outside `writable_roots`) and `_Confinement._deny_host` (a host outside
+`allowed_hosts`) -- and, since tracefork-bge.72, both raise sites set
 optional structured attributes on the exception (`violation_kind`/
 `attempted`/`declared_writable_roots`/`declared_allowed_hosts`) alongside
 its unchanged message string. This module is the confinement-violation
@@ -32,9 +32,9 @@ __all__ = ["ConfinementDiagnostic", "diagnose_confinement", "confinement_diagnos
 class ConfinementDiagnostic:
     """A structured, operator-facing explanation of one confinement violation.
 
-    `violation_kind` is `"write"` (a `builtins.open` write-mode call outside
-    `declared_writable_roots`) or `"connect"` (a `socket.connect` to a host
-    outside `declared_allowed_hosts`) -- or `None` if the source exception
+    `violation_kind` is `"write"` (any filesystem change outside
+    `declared_writable_roots`) or `"connect"` (a lookup, connect or send to a
+    host outside `declared_allowed_hosts`) -- or `None` if the source exception
     never set the attribute (e.g. one raised by hand with the pre-bge.72
     single-message-arg shape). `attempted` is the denied path (write) or
     host (connect). Exactly one of `declared_writable_roots`/

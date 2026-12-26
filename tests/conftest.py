@@ -30,7 +30,8 @@ Two independent guards, both autouse so every test gets them for free:
    `uvicorn.run` or a future local-server test would still want loopback to
    work). DNS resolution (`socket.getaddrinfo`) is deliberately left
    unpatched: it's the connect attempt that would actually spend money or
-   leak a request, not the lookup.
+   leak a request, not the lookup. A confined `BoundaryGuard` also wraps
+   `getaddrinfo`, for its own window only.
 2. **No real secret env vars.** `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`
    (`redact.py`'s own `DEFAULT_SECRET_ENV_VARS` — the single source of
    truth, not a second hardcoded list) are deleted from the environment

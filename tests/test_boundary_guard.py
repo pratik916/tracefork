@@ -4,12 +4,20 @@ cases below (the same violating agent must NOT raise without the flag)."""
 
 from __future__ import annotations
 
+import asyncio
 import builtins
+import io
+import os
 import random
+import shutil
 import socket
+import sqlite3
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 from unittest import mock
 
 import anthropic
@@ -23,6 +31,7 @@ from tracefork.boundary_guard import (
     BoundaryViolationError,
     ConfinementSpec,
     ConfinementViolationError,
+    _Confinement,
 )
 from tracefork.config import TraceforkConfig
 
@@ -321,3 +330,495 @@ def test_confinement_violation_error_is_a_boundary_violation_error():
     """Existing `pytest.raises(BoundaryViolationError, ...)` patterns must
     keep working against the new, more specific error."""
     assert issubclass(ConfinementViolationError, BoundaryViolationError)
+
+
+# ── ConfinementSpec: every write route, not just builtins.open (tracefork-68m.13) ─
+
+# References taken before any guard is entered, the way a module that did
+# `from os import open` at import time would hold them.
+_captured_io_open = io.open
+_captured_os_open = os.open
+_captured_os_rename = os.rename
+_CREATE = os.O_WRONLY | os.O_CREAT
+
+
+class _Box:
+    """An allowed `root`, an `outside` directory the guard must protect, and
+    descriptors on both that were opened before the guard."""
+
+    def __init__(self, base: Path) -> None:
+        self.base = base.resolve()
+        self.root = self.base / "Root"
+        self.root.mkdir()
+        self.outside = self.base / "outside"
+        (self.outside / "empty").mkdir(parents=True)
+        self.victim = self.outside / "victim"
+        self.victim.write_text("v")
+        self.new = self.outside / "new"
+        self.spec = ConfinementSpec(writable_roots=(str(self.root),))
+        self.outside_fd = os.open(self.outside, os.O_RDONLY) if os.name == "posix" else -1
+        self.root_fd = os.open(self.root, os.O_RDONLY) if os.name == "posix" else -1
+
+    def close(self) -> None:
+        for fd in (self.outside_fd, self.root_fd):
+            if fd >= 0:
+                os.close(fd)
+
+    def snapshot(self) -> list[tuple[str, int, bytes]]:
+        return sorted(
+            (p.name, p.lstat().st_mode, p.read_bytes() if p.is_file() else b"")
+            for p in [self.outside, *self.outside.rglob("*")]
+        )
+
+
+@pytest.fixture
+def box(tmp_path):
+    made = _Box(tmp_path)
+    yield made
+    made.close()
+
+
+def _posix(name, test):
+    mark = pytest.mark.skipif(os.name != "posix", reason="POSIX")
+    return pytest.param(test, id=name, marks=mark)
+
+
+def _needs(name, test):
+    mark = pytest.mark.skipif(not hasattr(os, name), reason=f"no os.{name}")
+    return pytest.param(test, id=name, marks=mark)
+
+
+def _assert_write_denied(box: _Box, operation) -> None:
+    before = box.snapshot()
+    with BoundaryGuard(confinement=box.spec), pytest.raises(ConfinementViolationError) as err:
+        operation(box)
+    assert err.value.violation_kind == "write"
+    assert err.value.declared_writable_roots == box.spec.writable_roots
+    assert box.snapshot() == before
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(lambda b: b.new.write_text("x"), id="pathlib"),
+        pytest.param(lambda b: b.new.touch(), id="pathlib-touch"),
+        pytest.param(lambda b: io.open(b.new, "w"), id="io.open"),  # noqa: SIM115, UP020
+        pytest.param(lambda b: _captured_io_open(b.new, "w"), id="captured-io.open"),  # noqa: SIM115
+        pytest.param(lambda b: io.FileIO(b.new, "w"), id="FileIO"),  # noqa: SIM115
+        pytest.param(lambda b: os.open(b.new, _CREATE), id="os.open"),
+        pytest.param(lambda b: _captured_os_open(b.new, _CREATE), id="captured-os.open"),
+        pytest.param(lambda b: os.open(b.victim, os.O_RDONLY | os.O_TRUNC), id="rdonly-trunc"),
+        _posix("os.open-dir_fd", lambda b: os.open("new", _CREATE, dir_fd=b.outside_fd)),
+        pytest.param(lambda b: sqlite3.connect(b.new), id="sqlite"),
+        pytest.param(lambda b: sqlite3.connect(f"file:{b.new}", uri=True), id="sqlite-uri"),
+    ],
+)
+def test_confinement_denies_every_write_open_route(box, operation):
+    _assert_write_denied(box, operation)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(lambda b: os.remove(b.victim), id="remove"),
+        pytest.param(lambda b: b.victim.unlink(), id="pathlib-unlink"),
+        _posix("unlink-dir_fd", lambda b: os.unlink("victim", dir_fd=b.outside_fd)),
+        pytest.param(lambda b: os.rmdir(b.outside / "empty"), id="rmdir"),
+        pytest.param(lambda b: os.mkdir(b.new), id="mkdir"),
+        pytest.param(lambda b: os.makedirs(b.new / "deep"), id="makedirs"),
+        pytest.param(lambda b: os.rename(b.victim, b.root / "in"), id="rename-inward"),
+        pytest.param(lambda b: _captured_os_rename(b.victim, b.root / "in"), id="captured-rename"),
+        pytest.param(lambda b: os.replace(b.victim, b.root / "in"), id="replace"),
+        pytest.param(lambda b: (b.root / "f").touch() or os.rename(b.root / "f", b.new), id="out"),
+        pytest.param(lambda b: os.symlink("x", b.new), id="symlink"),
+        _posix("link-source-outside", lambda b: os.link(b.victim, b.root / "hard")),
+        _posix("link-outward", lambda b: (b.root / "f").touch() or os.link(b.root / "f", b.new)),
+        pytest.param(lambda b: os.truncate(b.victim, 0), id="truncate"),
+        pytest.param(lambda b: os.chmod(b.victim, 0), id="chmod"),
+        pytest.param(lambda b: os.utime(b.victim, (0, 0)), id="utime"),
+        _needs("chown", lambda b: os.chown(b.victim, -1, -1)),
+        _needs("chflags", lambda b: os.chflags(b.victim, 0)),
+        _needs("setxattr", lambda b: os.setxattr(b.victim, "user.t", b"1")),
+        _needs("removexattr", lambda b: os.removexattr(b.victim, "user.t")),
+        pytest.param(lambda b: shutil.copy(b.victim, b.new), id="shutil-copy"),
+        pytest.param(lambda b: shutil.move(str(b.victim), b.root / "in"), id="shutil-move"),
+        pytest.param(lambda b: shutil.rmtree(b.outside), id="shutil-rmtree"),
+        pytest.param(lambda b: tempfile.mkstemp(dir=b.outside), id="mkstemp"),
+    ],
+)
+def test_confinement_denies_filesystem_mutations_outside_writable_roots(box, operation):
+    _assert_write_denied(box, operation)
+
+
+def _fork_and_reap() -> None:
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param(lambda: os.system("exit 0"), id="system"),
+        _needs("fork", _fork_and_reap),
+        # A missing path: the audit event fires, but nothing can replace this process.
+        pytest.param(lambda: os.execv("/nonexistent-tracefork", ["x"]), id="exec"),
+        _needs("posix_spawn", lambda: os.posix_spawn(sys.executable, ["p", "-c", ""], {})),
+    ],
+)
+def test_confinement_denies_launching_a_child_process(box, launch):
+    with (
+        BoundaryGuard(confinement=box.spec),
+        pytest.raises(BoundaryViolationError, match="child process"),
+    ):
+        launch()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        _posix("symlinked-dir", lambda b: (b.root / "out" / "new").write_text("x")),
+        _posix("symlinked-file", lambda b: (b.root / "victim-link").write_text("x")),
+        pytest.param(lambda b: Path(f"{b.root}/../outside/new").write_text("x"), id="dotdot"),
+        pytest.param(lambda b: Path("new").write_text("x"), id="relative"),
+    ],
+)
+def test_confinement_denies_escapes_from_a_writable_root(box, monkeypatch, operation):
+    if os.name == "posix":
+        os.symlink(box.outside, box.root / "out")
+        os.symlink(box.victim, box.root / "victim-link")
+    monkeypatch.chdir(box.outside)
+    _assert_write_denied(box, operation)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+def test_confinement_root_swapped_for_a_symlink_does_not_move_the_allowlist(box):
+    with BoundaryGuard(confinement=box.spec):
+        os.rmdir(box.root)
+        os.symlink(box.outside, box.root)
+        with pytest.raises(ConfinementViolationError):
+            (box.root / "new").write_text("x")
+    assert not box.new.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX dir_fd and symlinks")
+def test_confinement_allows_the_same_operations_inside_a_writable_root(box):
+    root = box.root
+    os.symlink(box.victim, root / "points-out")
+    os.symlink(root, box.base / "alias")
+    with BoundaryGuard(confinement=box.spec):
+        (root / "a").write_text("1")
+        os.rename(root / "a", root / "b")
+        os.truncate(root / "b", 0)
+        os.chmod(root / "b", 0o600)
+        os.utime(root / "b")
+        os.link(root / "b", root / "hard")
+        (root / "s" / "t").mkdir(parents=True)
+        (root / "s" / "f").write_text("1")
+        shutil.copy(root / "s" / "f", root / "s" / "g")
+        shutil.rmtree(root / "s")
+        root.mkdir(exist_ok=True)
+        os.close(os.open("via-fd", _CREATE, dir_fd=box.root_fd))
+        os.unlink("via-fd", dir_fd=box.root_fd)
+        (box.base / "alias" / "through").write_text("1")
+        tempfile.NamedTemporaryFile(dir=root).close()
+        for database in (root / "db", ":memory:", f"file:{root / 'db'}?mode=ro"):
+            sqlite3.connect(database, uri=True).close()
+        # Removing a link acts on the link itself; reading is never restricted.
+        os.unlink(root / "points-out")
+        assert box.victim.read_text() == "v"
+        os.close(os.open(box.victim, os.O_RDONLY))
+        os.close(os.open("victim", os.O_RDONLY, dir_fd=box.outside_fd))
+    assert (root / "through").read_text() == "1"
+    assert box.victim.read_text() == "v"
+
+
+def test_confinement_root_spelling_follows_the_filesystem_case_rules(box):
+    """Detected, not assumed from the platform: macOS volumes can be either."""
+    other = box.base / "rOOT"
+    insensitive = other.exists()
+    with BoundaryGuard(confinement=box.spec):
+        if insensitive:
+            (other / "c").write_text("1")
+        else:
+            with pytest.raises(ConfinementViolationError):
+                (box.base / "rOOT").mkdir()
+    assert (box.root / "c").exists() is insensitive
+
+
+def test_nested_confinements_must_both_allow_a_write(box):
+    wide = ConfinementSpec(writable_roots=(str(box.base),))
+    with BoundaryGuard(confinement=box.spec):
+        with BoundaryGuard(confinement=wide), pytest.raises(ConfinementViolationError):
+            box.new.write_text("x")
+        (box.root / "ok").write_text("1")
+    assert not box.new.exists()
+
+
+def _patched_names() -> tuple[object, ...]:
+    return (
+        builtins.open,
+        io.open,
+        os.open,
+        socket.getaddrinfo,
+        socket.socket.connect,
+        threading.Thread.start,
+        sys.dont_write_bytecode,
+    )
+
+
+def test_confinement_restores_everything_after_exit_and_after_an_exception(box, monkeypatch):
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    before = _patched_names()
+    with BoundaryGuard(confinement=box.spec):
+        assert os.open is not before[2]
+        assert socket.getaddrinfo is not before[3]
+        assert sys.dont_write_bytecode is True
+    assert _patched_names() == before
+    with pytest.raises(ValueError, match="boom"), BoundaryGuard(confinement=box.spec):
+        raise ValueError("boom")
+    assert _patched_names() == before
+    box.new.write_text("x")  # the installed audit hook is inert again
+    assert box.new.read_text() == "x"
+
+
+def test_confinement_does_not_break_a_lazy_import(box, monkeypatch):
+    (box.outside / "tf_lazy_probe.py").write_text("VALUE = 1\n")
+    monkeypatch.syspath_prepend(str(box.outside))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.delitem(sys.modules, "tf_lazy_probe", raising=False)
+    with BoundaryGuard(confinement=box.spec):
+        import tf_lazy_probe
+
+        assert tf_lazy_probe.VALUE == 1
+    assert not (box.outside / "__pycache__").exists()
+
+
+def _run_python(script: str) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_audit_hook_is_installed_once_and_only_when_confinement_is_used():
+    _run_python("""
+import sys
+added = []
+real = sys.addaudithook
+sys.addaudithook = lambda hook: (added.append(hook), real(hook))
+from tracefork.boundary_guard import BoundaryGuard, ConfinementSpec
+with BoundaryGuard():
+    pass
+assert added == []
+for _ in range(2):
+    with BoundaryGuard(confinement=ConfinementSpec()):
+        pass
+assert len(added) == 1, added
+""")
+
+
+def test_confinement_fails_closed_when_an_earlier_audit_hook_vetoes_ours():
+    _run_python("""
+import os, socket, sys, threading
+def veto(event, args):
+    if event == "sys.addaudithook":
+        raise RuntimeError("no more hooks")
+sys.addaudithook(veto)
+from tracefork.boundary_guard import BoundaryGuard, BoundaryViolationError, ConfinementSpec
+def names():
+    return (os.open, socket.getaddrinfo, socket.socket.connect, threading.Thread.start,
+            sys.dont_write_bytecode)
+before = names()
+try:
+    with BoundaryGuard(confinement=ConfinementSpec()):
+        sys.exit("entered a confinement that cannot be enforced")
+except BoundaryViolationError as exc:
+    assert "confinement unavailable" in str(exc), exc
+assert names() == before
+""")
+
+
+# ── allowed_hosts: names, addresses and every egress call (tracefork-68m.15) ─
+
+_captured_getaddrinfo = socket.getaddrinfo
+
+
+@pytest.fixture
+def listener():
+    """A loopback TCP listener; connections complete from its backlog."""
+    server = socket.create_server(("127.0.0.1", 0))
+    yield server.getsockname()[1]
+    server.close()
+
+
+def _connect(host: str, port: int) -> None:
+    socket.create_connection((host, port), timeout=5).close()
+
+
+def _hosts(*hosts: str) -> BoundaryGuard:
+    return BoundaryGuard(confinement=ConfinementSpec(allowed_hosts=hosts))
+
+
+@pytest.mark.parametrize(
+    ("declared", "host"),
+    [
+        pytest.param(("localhost",), "localhost", id="name"),
+        pytest.param(("LocalHost.",), "localhost", id="case-and-trailing-dot"),
+        pytest.param(("127.0.0.1",), "127.0.0.1", id="ip"),
+        pytest.param(("127.0.0.1", "::1"), "localhost", id="name-of-listed-ips"),
+    ],
+)
+def test_confinement_allows_a_declared_host(listener, declared, host):
+    with _hosts(*declared):
+        _connect(host, listener)
+
+
+@pytest.mark.parametrize(
+    ("declared", "host", "attempted"),
+    [
+        pytest.param(("localhost",), "127.0.0.1", "127.0.0.1", id="ip-not-a-name"),
+        pytest.param(("localhost",), "example.invalid", "example.invalid", id="other-name"),
+        pytest.param(("10.9.9.9",), "localhost", None, id="name-of-unlisted-ip"),
+    ],
+)
+def test_confinement_denies_an_undeclared_host(listener, declared, host, attempted):
+    with _hosts(*declared), pytest.raises(ConfinementViolationError) as err:
+        _connect(host, listener)
+    assert err.value.violation_kind == "connect"
+    if attempted is not None:
+        assert err.value.attempted == attempted
+
+
+def test_confinement_permits_the_ips_resolved_for_a_declared_name(listener, monkeypatch):
+    """A fake resolver proves the name-to-IP rule offline, and that an
+    undeclared name is rejected before any lookup."""
+    lookups: list[object] = []
+
+    def _fake_getaddrinfo(host, port, *args, **kwargs):
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    with _hosts("allowed.example"):
+        with pytest.raises(ConfinementViolationError):
+            _connect("other.example", listener)
+        assert lookups == []
+        _connect("allowed.example", listener)
+    assert lookups == ["allowed.example"]
+
+
+def test_confinement_denies_an_address_resolved_outside_the_wrapper(listener):
+    with _hosts("localhost"), pytest.raises(ConfinementViolationError):
+        address = _captured_getaddrinfo("localhost", listener, socket.AF_INET)[0][4]
+        with socket.socket() as sock:
+            sock.connect(address)
+
+
+@pytest.mark.parametrize(
+    ("family", "kind", "send"),
+    [
+        pytest.param(
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            lambda s, p: s.connect_ex(("127.0.0.1", p)),
+            id="connect_ex",
+        ),
+        pytest.param(
+            socket.AF_INET,
+            socket.SOCK_DGRAM,
+            lambda s, p: s.sendto(b"x", ("127.0.0.1", p)),
+            id="sendto",
+        ),
+        pytest.param(
+            socket.AF_INET,
+            socket.SOCK_DGRAM,
+            lambda s, p: s.sendmsg([b"x"], [], 0, ("127.0.0.1", p)),
+            id="sendmsg",
+            marks=pytest.mark.skipif(not hasattr(socket.socket, "sendmsg"), reason="sendmsg"),
+        ),
+        pytest.param(
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            lambda s, p: s.connect((b"127.0.0.1", p)),
+            id="bytes-host",
+        ),
+        pytest.param(
+            socket.AF_INET, socket.SOCK_STREAM, lambda s, p: s.connect(("", p)), id="empty-host"
+        ),
+        pytest.param(
+            socket.AF_INET6,
+            socket.SOCK_STREAM,
+            lambda s, p: s.connect(("::ffff:127.0.0.1", p)),
+            id="ipv4-mapped",
+        ),
+    ],
+)
+def test_confinement_checks_every_egress_call(listener, family, kind, send):
+    with (
+        socket.socket(family, kind) as sock,
+        _hosts(),
+        pytest.raises(ConfinementViolationError) as err,
+    ):
+        send(sock, listener)
+    assert err.value.violation_kind == "connect"
+
+
+@pytest.mark.parametrize(("declared", "allowed"), [(("127.0.0.1",), True), ((), False)])
+async def test_confinement_applies_to_asyncio_connections_by_ip(listener, declared, allowed):
+    with _hosts(*declared):
+        if allowed:
+            _reader, writer = await asyncio.open_connection("127.0.0.1", listener)
+            writer.close()
+        else:
+            with pytest.raises(ConfinementViolationError):
+                await asyncio.open_connection("127.0.0.1", listener)
+
+
+# ── The checks, called directly ──────────────────────────────────────────────
+# Audit-hook frames are not traced by coverage, so the decisions the hook makes
+# are also asserted here without entering a guard.
+
+
+@pytest.mark.parametrize(
+    ("event", "args", "error"),
+    [
+        ("open", ("OUT/f", "w", os.O_WRONLY), ConfinementViolationError),
+        ("open", ("OUT/f", "r", os.O_RDONLY), None),
+        ("open", (3, "w", os.O_WRONLY), None),
+        ("os.rename", ("ROOT/f", "OUT/f", -1, -1), ConfinementViolationError),
+        ("os.remove", ("ROOT/f", -1), None),
+        ("sqlite3.connect", ("OUT/db",), ConfinementViolationError),
+        ("sqlite3.connect", (":memory:",), None),
+        ("sqlite3.connect", ("file:OUT/db?mode=ro",), None),
+        ("socket.connect", (None, ("10.0.0.1", 80)), ConfinementViolationError),
+        ("socket.connect", (None, ("::ffff:192.0.2.1", 80)), None),
+        ("socket.connect", (None, "/run/other.sock"), ConfinementViolationError),
+        ("socket.connect", (None, "/run/declared.sock"), None),
+        ("socket.connect", (None, 5), ConfinementViolationError),
+        ("socket.sendmsg", (None, None), None),
+        ("socket.getaddrinfo", ("10.0.0.1", 80), None),  # an IP is declared
+        ("socket.gethostbyname", ("other.example",), None),
+        ("os.posix_spawn", ("/bin/true", [], {}), BoundaryViolationError),
+        ("builtins.input", (), None),
+    ],
+)
+def test_confinement_audit_decisions(tmp_path, event, args, error):
+    root, outside = tmp_path.resolve() / "root", tmp_path.resolve() / "out"
+    root.mkdir()
+    outside.mkdir()
+    args = tuple(
+        a.replace("ROOT", str(root)).replace("OUT", str(outside)) if isinstance(a, str) else a
+        for a in args
+    )
+    confinement = _Confinement(
+        ConfinementSpec(
+            writable_roots=(str(root),), allowed_hosts=("192.0.2.1", "/run/declared.sock")
+        )
+    )
+    if error is None:
+        confinement.audit(event, args)
+    else:
+        with pytest.raises(error):
+            confinement.audit(event, args)
