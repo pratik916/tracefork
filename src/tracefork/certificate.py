@@ -127,6 +127,9 @@ def certificate_from_verification(result: VerificationResult, tape: Tape) -> Rep
         and matched == total
         and replayed_fp == recorded_fp
         and recorded_fp != ""
+        # Placeholder content cannot show that a prompt changed.
+        and not tape.content_redacted
+        and not result.forensic_only
     ):
         strength = CertificateStrength.BIT_EXACT_FULL_REPLAY
     elif matched > 0:

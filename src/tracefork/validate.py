@@ -2,12 +2,18 @@
 ground truth and measure how often it fingers the right step.
 
 Fully offline and $0. Each run:
-  1. record a clean two-step tape with a synthetic agent;
-  2. inject a known fault into step 0 (the "root cause");
-  3. run the blame engine — forking re-runs the synthetic agent, which echoes
-     each response into its next request, so the fault marker reaches the
-     fault-aware tail and flips the outcome;
-  4. score a hit when blame ranks the fault step #1 (top-1 precision).
+  1. record a clean three-step tape with a synthetic agent;
+  2. for each position in ``_FAULT_STEPS`` (step 0 and step 1), inject a known
+     fault into that step (the "root cause");
+  3. run the blame engine — forking re-runs the synthetic agent, which carries
+     every response forward in its message history, so the fault marker reaches
+     the fault-aware tail and flips the outcome;
+  4. score the run as a hit only if, at every position, blame ranks the planted
+     step #1 AND that step's flip rate is above zero (top-1 precision).
+
+Both conditions matter: ``BlameReport.top()`` is an argmax that returns step 0
+on an all-zero tie, and a single fault position cannot tell a causal engine from
+one that always credits the same slot.
 
 A negative control runs blame with a no-op perturbation and records the
 maximum flip-rate seen (``negative_control_max_flip``); it is reported, not
@@ -21,6 +27,7 @@ the fork prefix replays bit-for-bit (the determinism contract blame relies on).
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +55,11 @@ __all__ = [
 SUCCESS_RESP = make_text_response("SUCCESS — confirmed")
 FAIL_RESP = make_text_response("FAIL — cancelled")
 TOOL_RESP = make_tool_use_response("check_availability", {"seats": 3, "destination": "Tokyo"})
+
+# Positions the validation plants each fault at. The last step is left out: a
+# marked response there is the final answer, which carries neither SUCCESS nor
+# FAIL, so it grades undefined rather than as a flip.
+_FAULT_STEPS = (0, 1)
 
 
 def _serialize_response(msg: Any) -> str:
@@ -91,8 +103,26 @@ def synthetic_agent(client: anthropic.Anthropic) -> str:
     return _serialize_response(r2)
 
 
-def _record_clean_tape() -> Tape:
-    fake = ScriptedFakeLLM([TOOL_RESP, SUCCESS_RESP])
+def _validation_agent(client: anthropic.Anthropic) -> str:
+    """Three-turn agent for `ValidationRunner`: it keeps the full history, so a
+    fault at either of the first two steps reaches a later request."""
+    messages: list[anthropic.types.MessageParam] = []
+    reply = ""
+    for prompt in ("book a flight to Tokyo", "compare the options", "confirm"):
+        messages.append({"role": "user", "content": prompt})
+        response = client.messages.create(
+            model="claude-sonnet-4-6", max_tokens=100, messages=messages
+        )
+        reply = _serialize_response(response)
+        messages.append({"role": "assistant", "content": reply})
+    return reply
+
+
+def _record_clean_tape(
+    agent: Callable[[anthropic.Anthropic], str] = synthetic_agent,
+    responses: Sequence[bytes] = (TOOL_RESP, SUCCESS_RESP),
+) -> Tape:
+    fake = ScriptedFakeLLM(list(responses))
     tape = Tape(agent_name="synthetic_booking_agent")
     transport = TraceforkTransport("record", tape, fake)
     client = anthropic.Anthropic(
@@ -100,7 +130,7 @@ def _record_clean_tape() -> Tape:
         http_client=httpx2.Client(transport=transport),
         max_retries=0,
     )
-    synthetic_agent(client)
+    agent(client)
     return tape
 
 
@@ -123,42 +153,47 @@ class ValidationRunner:
 
     def run(self) -> ValidationReport:
         oracle = StringMatchOracle(success_re=r"SUCCESS", failure_re=r"FAIL")
-        fault_step = 0
         top1_correct = 0
         max_flip_control = 0.0
 
         for _run in range(self._n_runs):
-            tape = _record_clean_tape()
-            mutated_resp = FaultInjector.inject(tape, fault_step, self._fault_class)
+            tape = _record_clean_tape(_validation_agent, (TOOL_RESP, TOOL_RESP, SUCCESS_RESP))
+            run_is_hit = True
 
-            # Scope note: this is a positive-vs-inert control — the faulted step gets a
-            # flip-capable tail, every other step an inert one. It proves the engine ranks
-            # a genuinely outcome-flipping step first (test_blame.py injects the flip at the
-            # *final* step to show it isn't hardwired to step 0), not that it discriminates
-            # among multiple competing causes on a long tape. See README → Validation scope.
-            def perturb_factory(
-                step_idx: int, _mutated: bytes = mutated_resp, _fault: int = fault_step
-            ) -> tuple[bytes, FaultAwareFakeLLM | ScriptedFakeLLM]:
-                if step_idx == _fault:
-                    # Inject the fault; the tail flips when it sees the marker.
-                    return _mutated, FaultAwareFakeLLM(
-                        normal_responses=[SUCCESS_RESP] * 10,
-                        fault_responses=[FAIL_RESP] * 10,
-                        fault_marker=FAULT_MARKER_BYTES,
-                    )
-                # Other steps: a benign perturbation that should not flip.
-                return SUCCESS_RESP, ScriptedFakeLLM([SUCCESS_RESP] * 10)
+            for fault_step in _FAULT_STEPS:
+                mutated_resp = FaultInjector.inject(tape, fault_step, self._fault_class)
 
-            report = BlameEngine.rank(
-                tape,
-                synthetic_agent,
-                oracle,
-                perturb_factory=perturb_factory,
-                k=self._k,
-                budget_usd=100.0,
-            )
-            top = report.top()
-            if top is not None and top.step_index == fault_step:
+                # Scope note: this is a positive-vs-inert control — the faulted step gets
+                # a flip-capable tail, every other step an inert one. It proves the engine
+                # ranks a genuinely outcome-flipping step first at more than one position
+                # (not a fixed slot), not that it discriminates among multiple competing
+                # causes on a long tape. See README → Validation scope.
+                def perturb_factory(
+                    step_idx: int, _mutated: bytes = mutated_resp, _fault: int = fault_step
+                ) -> tuple[bytes, FaultAwareFakeLLM | ScriptedFakeLLM]:
+                    if step_idx == _fault:
+                        # Inject the fault; the tail flips when it sees the marker.
+                        return _mutated, FaultAwareFakeLLM(
+                            normal_responses=[SUCCESS_RESP] * 10,
+                            fault_responses=[FAIL_RESP] * 10,
+                            fault_marker=FAULT_MARKER_BYTES,
+                        )
+                    # Other steps: a benign perturbation that should not flip.
+                    return SUCCESS_RESP, ScriptedFakeLLM([SUCCESS_RESP] * 10)
+
+                report = BlameEngine.rank(
+                    tape,
+                    _validation_agent,
+                    oracle,
+                    perturb_factory=perturb_factory,
+                    k=self._k,
+                    budget_usd=100.0,
+                )
+                top = report.top()
+                if top is None or top.step_index != fault_step or top.flip_rate <= 0:
+                    run_is_hit = False
+
+            if run_is_hit:
                 top1_correct += 1
 
             # Negative control: no real perturbation anywhere → expect no flips.
@@ -167,7 +202,7 @@ class ValidationRunner:
 
             ctrl = BlameEngine.rank(
                 tape,
-                synthetic_agent,
+                _validation_agent,
                 oracle,
                 perturb_factory=null_perturb_factory,
                 k=self._k,

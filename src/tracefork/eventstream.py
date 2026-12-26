@@ -29,15 +29,18 @@ Frame layout (big-endian throughout, per AWS's event-stream spec)::
                                 message except this trailing field)
 
 Each header is ``[1-byte name length][name][1-byte type tag][type-specific
-value]``. This codec only emits/reads the ``string`` type (tag 7, a 2-byte
-length-prefixed UTF-8 value) — the only type Bedrock's own event headers
-(``:event-type``, ``:content-type``, ``:message-type``) use.
+value]``. A ``string`` header (tag 7, the only type Bedrock's own event headers
+use) decodes to ``str``; every other AWS type decodes to a ``TypedHeader``
+holding its raw value bytes, so a frame re-encodes unchanged. Anything the codec
+cannot represent exactly (unknown tag, duplicate name, overrunning length) is an
+``EventStreamError``: redaction relies on a decode covering every byte.
 """
 
 from __future__ import annotations
 
 import struct
 from binascii import crc32
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .errors import TraceforkError
@@ -45,6 +48,9 @@ from .errors import TraceforkError
 __all__ = [
     "EventStreamError",
     "EventStreamMessage",
+    "TypedHeader",
+    "BYTES_TYPE",
+    "has_valid_prelude",
     "encode_message",
     "decode_message",
     "decode_messages",
@@ -56,40 +62,63 @@ _PRELUDE_CRC_INPUT_LEN = 8
 #: Full prelude including its own trailing CRC field.
 _PRELUDE_LEN = _PRELUDE_CRC_INPUT_LEN + 4
 _STRING_TYPE = 7
+BYTES_TYPE = 6
+#: Value width of each fixed-width header type: true, false, byte, short,
+#: integer, long, timestamp, uuid. `BYTES_TYPE` and strings are length-prefixed.
+_FIXED_WIDTHS = {0: 0, 1: 0, 2: 1, 3: 2, 4: 4, 5: 8, 8: 8, 9: 16}
 
 
 class EventStreamError(TraceforkError):
     """A malformed event-stream frame: bad CRC, truncated prelude/payload, or
-    an unsupported header type tag."""
+    a header block that does not parse exactly."""
+
+
+@dataclass(frozen=True)
+class TypedHeader:
+    """A non-string header value: its AWS type tag and raw bytes (without the
+    length prefix)."""
+
+    type_tag: int
+    value: bytes
 
 
 @dataclass(frozen=True)
 class EventStreamMessage:
     """One decoded event-stream message: its headers and raw payload bytes."""
 
-    headers: dict[str, str]
+    headers: dict[str, str | TypedHeader]
     payload: bytes
 
 
-def _encode_header(name: str, value: str) -> bytes:
+def has_valid_prelude(data: bytes) -> bool:
+    """True when `data` starts with an event-stream prelude whose CRC holds."""
+    if len(data) < _PRELUDE_LEN:
+        return False
+    (prelude_crc,) = struct.unpack_from("!I", data, _PRELUDE_CRC_INPUT_LEN)
+    return bool(crc32(data[:_PRELUDE_CRC_INPUT_LEN]) & 0xFFFFFFFF == prelude_crc)
+
+
+def _encode_header(name: str, value: str | TypedHeader) -> bytes:
     name_bytes = name.encode("utf-8")
     if len(name_bytes) > 0xFF:
         raise ValueError(f"header name too long ({len(name_bytes)} bytes): {name!r}")
-    value_bytes = value.encode("utf-8")
+    if isinstance(value, TypedHeader):
+        type_tag, value_bytes = value.type_tag, value.value
+    else:
+        type_tag, value_bytes = _STRING_TYPE, value.encode("utf-8")
     if len(value_bytes) > 0xFFFF:
         raise ValueError(f"header value too long ({len(value_bytes)} bytes) for header {name!r}")
     return (
         struct.pack("!B", len(name_bytes))
         + name_bytes
-        + struct.pack("!B", _STRING_TYPE)
-        + struct.pack("!H", len(value_bytes))
+        + struct.pack("!B", type_tag)
+        + (b"" if type_tag in _FIXED_WIDTHS else struct.pack("!H", len(value_bytes)))
         + value_bytes
     )
 
 
-def encode_message(headers: dict[str, str], payload: bytes) -> bytes:
-    """Encode one event-stream message. All header values are strings (the
-    only type Bedrock's own frames use — see the module docstring)."""
+def encode_message(headers: Mapping[str, str | TypedHeader], payload: bytes) -> bytes:
+    """Encode one event-stream message (see the module docstring for headers)."""
     header_bytes = b"".join(_encode_header(k, v) for k, v in headers.items())
     total_length = _PRELUDE_LEN + len(header_bytes) + len(payload) + 4
     prelude_crc_input = struct.pack("!II", total_length, len(header_bytes))
@@ -99,20 +128,25 @@ def encode_message(headers: dict[str, str], payload: bytes) -> bytes:
     return prelude_crc_input + body + struct.pack("!I", message_crc)
 
 
-def _decode_header(data: bytes) -> tuple[str, str, bytes]:
+def _decode_header(data: bytes) -> tuple[str, str | TypedHeader, bytes]:
     (name_len,) = struct.unpack_from("!B", data, 0)
     off = 1
     name = data[off : off + name_len].decode("utf-8")
     off += name_len
     (type_tag,) = struct.unpack_from("!B", data, off)
     off += 1
-    if type_tag != _STRING_TYPE:
+    if type_tag in (BYTES_TYPE, _STRING_TYPE):
+        (value_len,) = struct.unpack_from("!H", data, off)
+        off += 2
+    elif type_tag in _FIXED_WIDTHS:
+        value_len = _FIXED_WIDTHS[type_tag]
+    else:
         raise EventStreamError(f"unsupported header type tag {type_tag} for header {name!r}")
-    (value_len,) = struct.unpack_from("!H", data, off)
-    off += 2
-    value = data[off : off + value_len].decode("utf-8")
-    off += value_len
-    return name, value, data[off:]
+    raw = data[off : off + value_len]
+    if len(raw) != value_len:
+        raise EventStreamError(f"truncated value for header {name!r}")
+    value = raw.decode("utf-8") if type_tag == _STRING_TYPE else TypedHeader(type_tag, raw)
+    return name, value, data[off + value_len :]
 
 
 def decode_message(data: bytes) -> tuple[EventStreamMessage, bytes]:
@@ -128,6 +162,10 @@ def decode_message(data: bytes) -> tuple[EventStreamMessage, bytes]:
             f"prelude CRC mismatch: expected {prelude_crc:#010x}, "
             f"computed {computed_prelude_crc:#010x}"
         )
+    if total_length < _PRELUDE_LEN + headers_length + 4:
+        raise EventStreamError(
+            f"impossible lengths: total {total_length}, headers {headers_length}"
+        )
     if len(data) < total_length:
         raise EventStreamError(f"truncated message: need {total_length} bytes, got {len(data)}")
     message_crc_offset = total_length - 4
@@ -140,10 +178,12 @@ def decode_message(data: bytes) -> tuple[EventStreamMessage, bytes]:
         )
     headers_start = _PRELUDE_LEN
     headers_end = headers_start + headers_length
-    headers: dict[str, str] = {}
+    headers: dict[str, str | TypedHeader] = {}
     remaining = data[headers_start:headers_end]
     while remaining:
         name, value, remaining = _decode_header(remaining)
+        if name in headers:
+            raise EventStreamError(f"duplicate header {name!r}")
         headers[name] = value
     payload = data[headers_end:message_crc_offset]
     return EventStreamMessage(headers=headers, payload=payload), data[total_length:]

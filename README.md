@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (1796 tests, $0)
+uv run pytest -q                       # full offline suite (2092 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -272,8 +272,9 @@ bit-exact, hash-verified replay substrate (`replay --check`, `verify`, the spike
 causal/blame claims are validated on controlled, labeled fixtures — **not** real-world traces.
 
 - **`tracefork validate` — is the engine genuinely causal?** Yes, on a short control: injecting
-  an outcome-flipping fault at *any* step makes the engine rank that step #1 (verified by also
-  injecting at a non-root step), so 1.00 top-1 is not a fixed-slot artifact. The negative
+  an outcome-flipping fault makes the engine rank that step #1. `validate` itself plants each
+  fault at two positions (steps 0 and 1) and counts a hit only if the planted step ranks first
+  with a positive flip rate at both, so 1.00 top-1 is not a fixed-slot artifact. The negative
   control is enforced with a hard threshold. It does **not** claim discrimination among
   competing causes.
 - **`tracefork bench` — does it discriminate competing causes?** Mostly: a longer tape plants a
@@ -372,7 +373,20 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients
   (curl, Node, Go).
 - **Redaction** (`redact.py`) — opt-in secret/PII scrubbing; metadata redaction stays
-  bit-exact-replayable, content redaction is marked forensic-only.
+  bit-exact-replayable, content redaction is marked forensic-only. Request URLs are stored
+  without userinfo, query or fragment. A tape never stores redactor rules: the CLI tries
+  `safe_defaults()`, and `--matcher tracefork.redact:safe_defaults` (or your own
+  `module:function`) names the redactor explicitly, with the same environment. `fork`,
+  `coalition-fork` and click-to-fork save new exchanges, so they never assume one:
+  the CLI needs `--matcher`, and click-to-fork answers 409. A content-redacted tape is
+  never reported as a passing replay. An AWS event stream that does not fully decode is
+  stored as `REDACTED`. **Limits:** filters see one stored body at a time, so a secret split
+  across several streaming delta events is **not** caught (streamed model output usually
+  splits a long key this way). Redacted tapes carry a marker. A tape with no
+  recorded matcher name (older tapes and bare in-process transports) is treated as redacted
+  only if it shows the `REDACTED` placeholder. That can also refuse a plain tape that
+  mentions the word, until `--matcher` names a redactor, and an old redacted tape where
+  nothing happened to be replaced forks as unredacted.
 - **OTel / OpenInference interop** (`interop.py`) — export a run as a `gen_ai.*` trace or
   OpenInference dataset; ingest an external trace's step structure (blame-by-re-execution, not
   bit-exact replay).
@@ -401,14 +415,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                1796 offline tests ($0, no key)
+tests/                2092 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 1796 offline tests
+uv run pytest -q                       # all 2092 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

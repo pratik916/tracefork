@@ -30,17 +30,25 @@ resolution, for the CLI's `--agents-manifest <path.json>` surface.
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .replay import DivergenceReport, ReplayVerifier
+from .replay import (
+    DivergenceReport,
+    ProvenanceMismatchError,
+    ReplayVerifier,
+    matcher_for_tape,
+)
 
 if TYPE_CHECKING:
+    from .matcher import RequestMatcher
     from .store import TapeStore
+    from .tape import Tape
 
 __all__ = [
     "SessionDivergenceResult",
     "session_divergence_rollup",
+    "session_matcher_for",
     "resolve_agent_manifest",
 ]
 
@@ -64,10 +72,17 @@ class SessionDivergenceResult:
     skipped_run_ids: list[str]
     diverged_run_id: str | None
     divergence: DivergenceReport | None = None
+    # The diverging tape was replayed with an assumed `safe_defaults()` redactor.
+    assumed_redactor: bool = False
+    # Checked tapes that matched but are content-redacted: not a pass.
+    forensic_only_run_ids: list[str] = field(default_factory=list)
 
 
 def session_divergence_rollup(
-    store: TapeStore, session_id: str, agent_fns: dict[str, Any]
+    store: TapeStore,
+    session_id: str,
+    agent_fns: dict[str, Any],
+    matcher: RequestMatcher | None = None,
 ) -> SessionDivergenceResult:
     """Replay every `session_tapes(session_id)`-reachable tape that
     `agent_fns` maps a callable for, in BFS/session order, via the existing
@@ -78,7 +93,9 @@ def session_divergence_rollup(
     `.divergence` carries the `DivergenceReport` (feed it to
     `replay.DriftDoctor.classify` for a `DriftCause`). Returns
     `diverged_run_id=None`/`divergence=None` when every mapped tape replayed
-    bit-exact (whether or not every reachable run_id had a mapping).
+    bit-exact (whether or not every reachable run_id had a mapping). A tape that
+    matched but is content-redacted is listed in `forensic_only_run_ids`; callers
+    must not report it as a pass.
 
     A reachable run_id with no `agent_fns` entry lands in
     `skipped_run_ids` and is neither loaded nor replayed — never a crash,
@@ -86,10 +103,16 @@ def session_divergence_rollup(
 
     Raises `KeyError` (via `store.session_tapes` -> `store.get_session`) for
     an unknown `session_id`, exactly as `session_tapes` itself does.
+
+    Each tape replays with its own recorded matcher (`replay.matcher_for_tape`);
+    `matcher` applies only to the tapes recorded under its name, since a session
+    can mix them. Raises `ProvenanceMismatchError` for a tape whose matcher
+    cannot be resolved.
     """
     order = store.session_tapes(session_id)
     checked: list[str] = []
     skipped: list[str] = []
+    forensic: list[str] = []
 
     for run_id in order:
         agent_fn = agent_fns.get(run_id)
@@ -98,8 +121,14 @@ def session_divergence_rollup(
             continue
 
         tape = store.load_tape(run_id)
-        result = ReplayVerifier(tape, agent_fn).verify()
+        try:
+            tape_matcher, assumed = matcher_for_tape(tape, session_matcher_for(tape, matcher))
+        except ProvenanceMismatchError as exc:
+            raise ProvenanceMismatchError(f"run {run_id!r}: {exc}") from exc
+        result = ReplayVerifier(tape, agent_fn, matcher=tape_matcher).verify()
         checked.append(run_id)
+        if result.forensic_only:
+            forensic.append(run_id)
 
         if not result.bit_exact:
             return SessionDivergenceResult(
@@ -108,6 +137,8 @@ def session_divergence_rollup(
                 skipped_run_ids=skipped,
                 diverged_run_id=run_id,
                 divergence=result.divergence,
+                assumed_redactor=assumed,
+                forensic_only_run_ids=forensic,
             )
 
     return SessionDivergenceResult(
@@ -116,7 +147,15 @@ def session_divergence_rollup(
         skipped_run_ids=skipped,
         diverged_run_id=None,
         divergence=None,
+        forensic_only_run_ids=forensic,
     )
+
+
+def session_matcher_for(tape: Tape, matcher: RequestMatcher | None) -> RequestMatcher | None:
+    """`matcher` if `tape` was recorded under its name, else `None`."""
+    if matcher is not None and tape.provenance.get("matcher_name") == matcher.name:
+        return matcher
+    return None
 
 
 def resolve_agent_manifest(manifest: dict[str, str]) -> dict[str, Any]:

@@ -196,6 +196,9 @@ function replayBadgeHtml(replay) {
   if (!replay || Object.keys(replay).length === 0) {
     return '<span class="tag tag-neutral">no replay receipt</span>';
   }
+  if (replay.forensic_only) {
+    return `<span class="tag tag-neutral">replay ${replay.matched}/${replay.total} forensic only</span>`;
+  }
   if (replay.bit_exact) {
     return `<span class="tag tag-pass">replay ${replay.matched}/${replay.total} bit-exact</span>`;
   }

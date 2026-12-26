@@ -11,6 +11,7 @@ from tests.fakes import (
     make_text_response,
     make_tool_use_response,
 )
+from tracefork.blame import BlameEngine, BlameReport, FlipRateResult
 from tracefork.faults import FAULT_MARKER_BYTES, FaultClass, FaultInjector
 from tracefork.tape import Tape
 from tracefork.transport import TraceforkTransport
@@ -154,3 +155,32 @@ def test_all_fault_classes_pin_exact_precision_and_flat_control():
         report = ValidationRunner(fc, k=3, n_runs=5).run()
         assert report.top1_precision == 1.0, f"{fc}: {report.top1_precision}"
         assert report.negative_control_max_flip == 0.0, f"{fc}: {report.negative_control_max_flip}"
+
+
+def test_validation_scores_zero_when_no_step_flips(monkeypatch):
+    """Negative control for the gate itself: if the fault marker never matches,
+    no step flips, and an all-zero tie must not count as a correct attribution."""
+    monkeypatch.setattr("tracefork.validate.FAULT_MARKER_BYTES", b"NEVER-MATCHES")
+
+    results = run_all_fault_classes(k=1, n_runs=1)
+
+    assert {fc: r["top1_precision"] for fc, r in results.items()} == {
+        fc.value: 0.0 for fc in FaultClass
+    }
+
+
+def test_validation_scores_zero_for_a_fixed_slot_engine(monkeypatch):
+    """An engine that always credits one slot, whatever was planted, scores 0."""
+    for slot in (0, 1):
+
+        def fixed_slot_rank(*args, _slot=slot, **kwargs):
+            result = FlipRateResult(
+                step_index=_slot, flip_rate=1.0, ci_lo=0.0, ci_hi=1.0, flips=1, trials=1
+            )
+            return BlameReport(results=[result], k=1, total_forks=1)
+
+        monkeypatch.setattr(BlameEngine, "rank", staticmethod(fixed_slot_rank))
+
+        report = ValidationRunner(next(iter(FaultClass)), k=1, n_runs=1).run()
+
+        assert report.top1_precision == 0.0, f"fixed slot {slot} scored a hit"

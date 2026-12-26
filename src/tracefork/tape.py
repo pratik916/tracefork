@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit, urlunsplit
 
 import zstandard as zstd
 
@@ -35,6 +36,7 @@ from .plugins import SERIALIZER_GROUP, Registry
 
 __all__ = [
     "sha256_hex",
+    "bare_url",
     "open_sqlite",
     "Tape",
     "TapeSerializer",
@@ -51,6 +53,18 @@ _ZCTX = zstd.ZstdCompressor(level=3)
 _DCTX = zstd.ZstdDecompressor()
 
 _MAGIC_LEN = len(TAPE_MAGIC)
+
+
+def bare_url(url: str) -> str:
+    """``url`` without userinfo, query or fragment ("" if it cannot be parsed).
+
+    Those parts carry credentials (Gemini's ``?key=``, signed URLs) and nothing
+    reads them back: the path is all that model detection needs."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
 
 
 def sha256_hex(data: bytes) -> str:
@@ -111,7 +125,8 @@ class Tape:
     # upcasts to an empty dict. See `replay.ReplayVerifier` for the opt-in
     # `matcher_name` mismatch check this enables.
     provenance: dict[str, str] = field(default_factory=dict)
-    # Request-URL witness log (v6): the URL captured at each exchange's real
+    # Request-URL witness log (v6): the URL (without userinfo, query or fragment;
+    # see `bare_url`) captured at each exchange's real
     # capture seam (`transport.py`'s `TraceforkTransport`/`AsyncTraceforkTransport`,
     # `bedrock_transport.py`'s `BedrockTransport`), parallel-indexed to
     # `exchanges` — index `i` here is the URL for `exchanges[i]`. Exists so a
@@ -154,7 +169,7 @@ class Tape:
         response_content_type: str | None = None,
     ) -> None:
         self.exchanges.append((request_body, response_body))
-        self.request_urls.append(request_url or "")
+        self.request_urls.append(bare_url(request_url) if request_url else "")
         self.response_status.append(response_status if response_status is not None else 200)
         self.response_content_type.append(response_content_type or "application/json")
 

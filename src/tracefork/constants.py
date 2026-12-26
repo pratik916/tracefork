@@ -22,6 +22,7 @@ __all__ = [
     "CONFINEMENT_TIER_GUARDED",
     "CONFINEMENT_TIER_DECLARED",
     "VALIDATE_CHECK_TOLERANCE",
+    "VALIDATE_CONTROL_THRESHOLD",
 ]
 
 BOUNDARY_V1 = "single-process-asyncio-v1"
@@ -175,3 +176,8 @@ CONFINEMENT_TIER_DECLARED = "declared-allowlist-v1"
 # to absorb floating-point summation-order jitter across process runs, not to
 # forgive a real precision drop.
 VALIDATE_CHECK_TOLERANCE = 0.02
+
+# `validate`'s negative control: a no-op perturbation flipping the outcome this
+# often (or more) means the precision number is not trustworthy. Shared by the
+# CLI gate and the trust badge (`receipt.py`).
+VALIDATE_CONTROL_THRESHOLD = 0.30

@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1796 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(2092 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1796 tests)
+uv run pytest -q                     # full offline suite (2092 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -96,21 +96,37 @@ The product lives in `src/tracefork/`:
   real API call. Wired into `Recorder`/`AsyncRecorder` via `boundary_guard=` (tri-state:
   explicit wins over `TraceforkConfig.boundary_guard`, both default `False`). A second,
   independently opt-in `confinement: ConfinementSpec | None = None` parameter
-  additionally patches `builtins.open` (reject write-mode opens resolving outside
-  `writable_roots`; reads always allowed) and `socket.socket.connect` (reject hosts
-  outside `allowed_hosts`, raised before any DNS/TCP attempt) for the guard's active
-  window, restored symmetrically on exit; `confinement=None` (the default) leaves both
-  completely unpatched. `ConfinementViolationError` subclasses `BoundaryViolationError`.
+  limits filesystem changes to `writable_roots` (reads always allowed) and egress to
+  `allowed_hosts` for the guard's active window. The seam is a `sys.addaudithook` hook,
+  not patched names, so `pathlib`, `io.open`, `os.open`, captured references,
+  remove/rename/mkdir/link/truncate/chmod (by path or descriptor), AF_UNIX `bind` and
+  `sqlite3.connect` are all covered, reverse lookups are checked, and launching a process
+  raises. The hook cannot be removed: it is installed once, only on the first confined
+  entry, is inert with no active confinement, and entry fails closed if an earlier hook
+  vetoes it. What the hook cannot see is patched and restored on exit:
+  `socket.socket.connect`, `os.open` (the audit event omits `dir_fd`), `socket.getaddrinfo`
+  (a declared name permits only the addresses the resolver returned for it),
+  `sqlite3.connect` (the event omits `uri`), `_posixsubprocess.fork_exec`
+  (`multiprocessing` 'spawn'/'forkserver' raise no event), subinterpreter create/run
+  functions and `sys.dont_write_bytecode`;
+  `confinement=None` (the default) installs and patches none of this.
+  Every patched function (the guard's own thread/process/random/clock ones too) calls the
+  original once nothing is active, so a module that kept one (`from time import sleep`)
+  is not guarded after exit.
+  `ConfinementViolationError` subclasses `BoundaryViolationError`.
   Capabilities are declared as data (`ConfinementSpec`, a frozen dataclass) and verified
   independently at this boundary rather than derived from the agent's own tool-call
-  args (the confused-deputy hole); this is a fixed local allowlist, not a full OS
-  sandbox — Landlock/Seatbelt-grade backends are an explicit future tier.
+  args (the confused-deputy hole). It is not an OS sandbox (`ctypes`, C extensions,
+  `mkfifo`/`mknod`, SQLite `ATTACH`/`VACUUM INTO`, writes through earlier-opened
+  descriptors, earlier-started workers and DNS trust are outside it; see the module
+  docstring) — Landlock/Seatbelt-grade backends are an explicit future
+  tier.
   `ForkEngine.fork()`/`fork_coalition()` (`fork.py`) take a matching `confinement=`
   kwarg that forces the guard active for the re-executed agent even when
   `boundary_guard=False`, confining a fork's tail-record phase to a declared
   writable/network surface. Since tracefork-bge.72, `ConfinementViolationError` additionally
-  sets optional structured keyword attributes at both its raise sites (`_guarded_open`/
-  `_guarded_socket_connect`) — `violation_kind` (`"write"`/`"connect"`), `attempted`, and
+  sets optional structured keyword attributes at both its raise sites (`_Confinement._deny_write`/
+  `_Confinement._deny_host`) — `violation_kind` (`"write"`/`"connect"`), `attempted`, and
   whichever of `declared_writable_roots`/`declared_allowed_hosts` applies — so
   `confinement_diagnostics.py` can build a typed diagnostic straight off the exception
   rather than parsing `str(error)`; all default to `None`, so the pre-bge.72
@@ -170,6 +186,10 @@ The product lives in `src/tracefork/`:
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
   IMMEDIATE`. `store.py` reuses it and serializes its write fan-out with a lock.
+  `append_exchange` stores every request URL through `bare_url` (no userinfo, query or
+  fragment); capture seams pass it through `redact.stored_url` first, which also runs the
+  redactor's `request_filters` (`Redactor.apply_url`) for secrets in the path. Tapes
+  recorded earlier are not rewritten.
 - `tapequery.py` — `state_at(tape, n)`/`slice(tape, start, end)`: read-only views over
   `Tape.exchanges` only (not `tool_exchanges`/`async_batches`/`draws` — an honest, documented
   scope boundary, mirroring `checkpoint.py`'s precedent), decoding each exchange's
@@ -222,7 +242,10 @@ The product lives in `src/tracefork/`:
   `(tape, was_finalized)`: a mid-crash recovery is an honest linear prefix with
   `was_finalized=False`; a clean `finalize(tape)` writes the complete tape (draws
   included) via `Tape.save` and flips `was_finalized=True`. Scoped to exchanges
-  only, not draws — a narrower-than-ideal but honest, documented boundary. Wired
+  only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
+  `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
+  before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
+  them), so recovery keeps the redaction marker. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -262,6 +285,17 @@ The product lives in `src/tracefork/`:
   (passing it forces the guard active). Branch/store-level metadata only, same discipline as
   `branch_digest` — never fed into `Tape.digest()`; persisted by `store.py`'s
   `save_branch(confinement_tier=)`/returned by `load_branch`/`list_branches`.
+  The tail-record paths of all three fork transports store responses through a
+  `RedactingMatcher`'s response filters (the agent still reads the raw body), and delta
+  tapes inherit the parent's `content_redacted`.
+  `redact.stored_response` is that step at every LLM capture seam (transports, Bedrock,
+  record proxy, forks); `Redactor.apply_response` filters Bedrock event streams frame by
+  frame, including the base64 `bytes` field, and stores `REDACTED` for a stream that does not
+  fully decode (`eventstream.py` handles every AWS header type and rejects duplicates).
+  `stored_response` also calls `mark_capture`, which sets `provenance["redacted"]` (never in
+  `digest()`) and `content_redacted`; `tools.py` marks its own captures, and `mark_derived`
+  carries the markers onto fork deltas and eval cases. A new capture or derivation seam must
+  call one of them. Limit: a secret split across streaming delta events is not caught.
 - `convergence.py` — `find_reconvergence(delta_tape_a, divergence_step_a, delta_tape_b,
   divergence_step_b)` checks whether two SAME-`divergence_step` sibling branches (e.g. two of
   `blame.rank`'s k trials, or two `tournament` variants) end up byte-identical again, reusing
@@ -625,8 +659,11 @@ The product lives in `src/tracefork/`:
   `"field_diff"` at import time, the same opt-in pattern `judge.py` establishes above.
   `cli.py`'s `blame --field <path>` is the CLI surface.
 - `faults.py` / `validate.py` — 5 fault classes (valid JSON, marker **inside** a content
-  field) + the self-validation runner; a synthetic agent echoes each response forward so an
-  injected fault propagates to a fault-aware tail. `run_all_fault_classes()` scores top-1.
+  field) + the self-validation runner; a three-turn synthetic agent carries each response
+  forward so an injected fault propagates to a fault-aware tail. `run_all_fault_classes()` scores
+  top-1: a run is a hit only if, at every planted position (steps 0 and 1), the fault is ranked
+  first with a positive flip rate. `validate --check` also fails on a fault class missing from
+  the run or from the committed baseline.
   **Scope (don't overstate):** the fixture is a positive-vs-inert control on a short tape —
   it proves the engine is genuinely causal (not a fixed-slot artifact), not that it
   discriminates among competing causes on long tapes. See README → Validation scope.
@@ -784,7 +821,8 @@ The product lives in `src/tracefork/`:
   `server.py` additionally exposes: click-to-fork endpoints `POST /api/run/{id}/fork
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
-  never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
+  409 for a content-redacted or redactor-recorded tape, an unresolvable matcher or a diverging
+  agent; never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
   back-link redirecting to the report view, localhost-only); `GET /api/checkpoint/tail`
@@ -822,14 +860,21 @@ The product lives in `src/tracefork/`:
 - `replay.py` — `ReplayVerifier` (per-tape) and `run_fixture_corpus_check()`, which extends
   the `validate --check` idea to plain replay: gates a committed tape corpus
   (`experiments/replay_fixtures/` + its `manifest.json`) by asserting both bit-exact replay
-  and a `digest()` match per fixture — `tracefork replay --check <dir>`. `fixtures.py` holds
+  and a `digest()` match per fixture — `tracefork replay --check <dir>` (an empty corpus fails). `fixtures.py` holds
   the tiny deterministic agents the corpus is built from (kept out of `validate.py` so the
   corpus doesn't couple to fault-testing concerns); `scripts/gen_replay_fixtures.py`
   (re)generates the corpus offline. `ReplayVerifier.verify()` also runs an opt-in provenance
   check: if the tape's `provenance` (see `tape.py`) is non-empty and recorded a
   `matcher_name`, a mismatch against the matcher actually used at replay raises a distinct
   `ProvenanceMismatchError` instead of a generic byte-diff divergence; empty provenance
-  skips the check entirely.
+  skips the check entirely. `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
+  and session rollup pick the matcher: supplied (names must agree), else registered, else
+  an ASSUMED `safe_defaults().matcher()` for a `"redacted"` tape (redactor rules are never
+  stored; hashes still have to match exactly). `verify_for_artifact` raises
+  `AssumedRedactorError` rather than let `report`/`receipt`/`session board` write a
+  divergence found under an assumed redactor. `is_forensic_only(tape, matcher)` is the one
+  rule for content-redacted tapes: `verify()` sets `VerificationResult.forensic_only`, and
+  `verification_result_to_dict` then publishes `bit_exact: false, forensic_only: true`.
 - `certificate.py` — `ReplayCertificate`, a frozen dataclass whose `strength`
   (`UNVERIFIED`/`HASH_MATCHED`/`BIT_EXACT_FULL_REPLAY`) is constructor-enforced against its
   own `matched`/`total`/fingerprint fields (`ProofEnvelopeError` on overclaim) — a typed
@@ -852,7 +897,8 @@ The product lives in `src/tracefork/`:
   "verified" claim. `build_shield_json(receipt)` derives a Shields.io
   endpoint-badge dict: green (`brightgreen`) only when replay is bit-exact
   AND validate's `overall_top1_precision` clears the same 0.7 bar
-  `cli.py`'s `validate` command already prints against, red on a detected
+  `cli.py`'s `validate` command already prints against AND its negative control is present
+  and below `constants.VALIDATE_CONTROL_THRESHOLD`, red on a detected
   replay divergence, yellow otherwise — a `content_redacted` tape (see
   `redact.py` / tracefork-bge.20) never badges green regardless of the
   other evidence. The badge message embeds the receipt's own fingerprint
@@ -958,7 +1004,16 @@ The product lives in `src/tracefork/`:
   fields before exiting 1. `blame` gains `--field <path>` (routes to
   `field_oracle.FieldDiffOracle` instead of `StringMatchOracle`), prints
   `BudgetGovernor.confinement_risk`'s disclosure line, and additionally writes a
-  `narrative.explain_blame_report` markdown companion. `replay`/`fork`/`coalition-fork` all
+  `narrative.explain_blame_report` markdown companion. Every command that replays or forks
+  a tape takes `--matcher` (a registered name, or `pkg.mod:attr` naming a `Redactor`,
+  `RequestMatcher` or zero-argument factory). `fork`/`coalition-fork`/`blame`/`tournament`
+  refuse content-redacted tapes. `fork`/`coalition-fork` persist new exchanges, so they also
+  refuse an assumed redactor (`--matcher` must name it), and, like click-to-fork, any tape
+  `redact.shows_redaction` flags unless the matcher carries a redactor (tapes too old to have a
+  marker or `matcher_name` are flagged by the `REDACTED` placeholder); `blame`/`tournament` persist only
+  scores, and under an assumed redactor run a $0 replay check before any spend.
+  `replay`/`verify`, `replay --check`, `session replay`/`divergence` report a
+  content-redacted tape that matched as forensic only and exit 1. `replay`/`fork`/`coalition-fork` all
   print a non-fatal `basis.format_basis_drift_warning` when a tape's recorded build
   (`basis.py`) differs from the current one. `report` additionally embeds `causal_edges`/
   `branch_details`/`shapley`/`cost_profile`/`causal_closure` (see the `report.py` entry

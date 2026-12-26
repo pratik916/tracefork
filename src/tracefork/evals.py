@@ -41,7 +41,6 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 import anthropic
 import httpx2
@@ -61,7 +60,8 @@ from .errors import TraceforkError
 from .field_oracle import FieldDiffOracle
 from .matcher import get_matcher, registered_matchers
 from .nondet import find_divergence
-from .tape import Tape
+from .redact import mark_derived
+from .tape import Tape, bare_url
 from .transport import TraceforkTransport
 
 __all__ = [
@@ -381,15 +381,6 @@ def _temp_path(directory: Path) -> Path:
     return Path(name)
 
 
-def _bare_url(url: str) -> str:
-    """``url`` without userinfo, query or fragment ("" if it cannot be parsed)."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return ""
-    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
-
-
 def _minimise_tape(tape: Tape) -> Tape:
     """The part of ``tape`` that loading, running and pricing a case read:
     exchanges, response status and content type, bare request URLs (the model
@@ -398,11 +389,8 @@ def _minimise_tape(tape: Tape) -> Tape:
     other metadata are left out."""
     kept = _prefix_tape(tape, len(tape.exchanges))
     kept.agent_name = ""
-    kept.content_redacted = tape.content_redacted
-    kept.request_urls = [_bare_url(url) for url in kept.request_urls]
-    matcher = tape.provenance.get("matcher_name")
-    if matcher:
-        kept.provenance = {"matcher_name": matcher}
+    kept.request_urls = [bare_url(url) for url in kept.request_urls]
+    mark_derived(kept, tape)
     return kept
 
 

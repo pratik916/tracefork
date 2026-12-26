@@ -977,3 +977,50 @@ def test_report_embeds_nested_branches_for_run_id_but_not_tape(tmp_path):
 
     assert [b["branch_id"] for b in _nested(["run1", "--store", str(db)])] == [nested]
     assert _nested(["--tape", str(tape_path)]) == []
+
+
+# ── gate negative controls: vacuous evidence must fail ─────────────────────
+
+
+def test_validate_check_fails_when_blame_detects_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr("tracefork.validate.FAULT_MARKER_BYTES", b"NEVER-MATCHES")
+
+    result = runner.invoke(
+        app,
+        ["validate", "--check", "--k", "1", "--n-runs", "1", "-o", str(tmp_path / "v.json")],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "REGRESSION" in result.output
+
+
+def test_validate_regressions_flags_a_missing_fault_class():
+    from tracefork.cli import _validate_regressions
+    from tracefork.constants import VALIDATE_CHECK_TOLERANCE
+
+    old = {
+        "top1_precision_by_class": {"wrong_tool_args": 1.0, "poisoned_argument": 1.0},
+        "negative_control_max_flip": 0.0,
+    }
+    new = {
+        "top1_precision_by_class": {"wrong_tool_args": 1.0},
+        "negative_control_max_flip": 0.0,
+    }
+
+    regressions = _validate_regressions(new, old, VALIDATE_CHECK_TOLERANCE)
+
+    assert regressions == ["poisoned_argument: missing from this run (committed 1.00)"]
+
+
+def test_validate_regressions_flags_a_class_without_a_baseline():
+    from tracefork.cli import _validate_regressions
+    from tracefork.constants import VALIDATE_CHECK_TOLERANCE
+
+    new = {
+        "top1_precision_by_class": {"wrong_tool_args": 0.0},
+        "negative_control_max_flip": 0.0,
+    }
+
+    for old in ({}, {"top1_precision_by_class": {}, "negative_control_max_flip": 0.0}):
+        regressions = _validate_regressions(new, old, VALIDATE_CHECK_TOLERANCE)
+        assert regressions == ["wrong_tool_args: no committed baseline"]

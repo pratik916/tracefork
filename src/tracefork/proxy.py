@@ -62,6 +62,7 @@ from starlette.datastructures import Headers
 from .constants import PROXY_BOUNDARY
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
+from .redact import stored_response
 from .tape import Tape
 
 __all__ = ["RecordProxy", "ReplayProxy", "build_record_app", "build_replay_app"]
@@ -182,7 +183,12 @@ class RecordProxy:
             # Only reached if the stream above ran to completion (not on a
             # client disconnect / cancellation) — a partial capture is never
             # written to the tape.
-            tape.append_exchange(matcher.stored_request(client_req), b"".join(chunks))
+            if not tape.exchanges:
+                tape.provenance.setdefault("matcher_name", matcher.name)
+            tape.append_exchange(
+                matcher.stored_request(client_req),
+                stored_response(tape, b"".join(chunks), matcher, content_type=content_type),
+            )
 
         return StreamingResponse(body_iterator(), status_code=status_code, media_type=content_type)
 

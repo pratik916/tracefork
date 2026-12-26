@@ -56,7 +56,7 @@ import httpx2
 
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
-from .redact import Redactor
+from .redact import Redactor, stored_response, stored_url
 from .tape import Tape
 
 __all__ = [
@@ -65,6 +65,19 @@ __all__ = [
     "AsyncTraceforkTransport",
     "chaos_release_order",
 ]
+
+
+def _checkpoint(
+    on_exchange: Callable[[bytes, bytes], None] | None, tape: Tape, req: bytes, resp: bytes
+) -> None:
+    """Run the `on_exchange` hook. A `CheckpointWriter`'s first gets the tape's
+    markers, which a crash-recovered tape could not otherwise know."""
+    if on_exchange is None:
+        return
+    mark = getattr(getattr(on_exchange, "__self__", None), "mark_tape", None)
+    if mark is not None:
+        mark(tape)
+    on_exchange(req, resp)
 
 
 class TraceforkTransport(httpx2.BaseTransport):
@@ -130,18 +143,19 @@ class TraceforkTransport(httpx2.BaseTransport):
         if self.mode == "record":
             inner_resp = self.inner.handle_request(request)  # type: ignore[union-attr]
             resp_body = inner_resp.read()
-            stored_resp = self.redactor.apply_response(resp_body) if self.redactor else resp_body
-            stored_req = self.matcher.stored_request(request)
             resp_content_type = inner_resp.headers.get("content-type", "application/json")
+            stored_resp = stored_response(
+                self.tape, resp_body, self.matcher, self.redactor, content_type=resp_content_type
+            )
+            stored_req = self.matcher.stored_request(request)
             self.tape.append_exchange(
                 stored_req,
                 stored_resp,
-                request_url=str(request.url),
+                request_url=stored_url(str(request.url), self.matcher, self.redactor),
                 response_status=inner_resp.status_code,
                 response_content_type=resp_content_type,
             )
-            if self.on_exchange is not None:
-                self.on_exchange(stored_req, stored_resp)
+            _checkpoint(self.on_exchange, self.tape, stored_req, stored_resp)
             return self._response_cls(
                 inner_resp.status_code,
                 headers={"content-type": resp_content_type},
@@ -173,18 +187,19 @@ class TraceforkTransport(httpx2.BaseTransport):
             # mirroring "record" mode's own logic exactly.
             inner_resp = self.inner.handle_request(request)  # type: ignore[union-attr]
             resp_body = inner_resp.read()
-            stored_resp = self.redactor.apply_response(resp_body) if self.redactor else resp_body
-            stored_req = self.matcher.stored_request(request)
             resp_content_type = inner_resp.headers.get("content-type", "application/json")
+            stored_resp = stored_response(
+                self.tape, resp_body, self.matcher, self.redactor, content_type=resp_content_type
+            )
+            stored_req = self.matcher.stored_request(request)
             self.tape.append_exchange(
                 stored_req,
                 stored_resp,
-                request_url=str(request.url),
+                request_url=stored_url(str(request.url), self.matcher, self.redactor),
                 response_status=inner_resp.status_code,
                 response_content_type=resp_content_type,
             )
-            if self.on_exchange is not None:
-                self.on_exchange(stored_req, stored_resp)
+            _checkpoint(self.on_exchange, self.tape, stored_req, stored_resp)
             self._i += 1
             self.new_episodes_recorded += 1
             return self._response_cls(
@@ -331,18 +346,19 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
         inner_resp = await self.inner.handle_async_request(request)  # type: ignore[union-attr]
         resp_body = await inner_resp.aread()
 
-        stored_resp = self.redactor.apply_response(resp_body) if self.redactor else resp_body
-        stored_req = self.matcher.stored_request(request)
         resp_content_type = inner_resp.headers.get("content-type", "application/json")
+        stored_resp = stored_response(
+            self.tape, resp_body, self.matcher, self.redactor, content_type=resp_content_type
+        )
+        stored_req = self.matcher.stored_request(request)
         self.tape.append_exchange(
             stored_req,
             stored_resp,
-            request_url=str(request.url),
+            request_url=stored_url(str(request.url), self.matcher, self.redactor),
             response_status=inner_resp.status_code,
             response_content_type=resp_content_type,
         )
-        if self.on_exchange is not None:
-            self.on_exchange(stored_req, stored_resp)
+        _checkpoint(self.on_exchange, self.tape, stored_req, stored_resp)
         idx = len(self.tape.exchanges) - 1
 
         # Completion bookkeeping — atomic from here to the return (no await).

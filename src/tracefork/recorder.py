@@ -51,7 +51,7 @@ from .config import TraceforkConfig
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import RecordingNondet
 from .observability import traced_span
-from .redact import Redactor
+from .redact import Redactor, capture_redactor, mark_capture
 from .tape import Tape
 from .transport import AsyncTraceforkTransport, TraceforkTransport
 
@@ -168,25 +168,28 @@ class Recorder:
         # request/response bytes (redact.py's "no knob to keep a live secret
         # on a tape" applies to this channel too) -- `None` when no redactor
         # is in use, byte-identical to before this parameter existed.
+        effective_matcher = redactor.matcher(self._matcher) if redactor else self._matcher
+        # A redactor may arrive inside `matcher=` alone; it covers draws too.
+        capture = capture_redactor(effective_matcher, redactor)
         self._nondet = RecordingNondet(
-            redact_fn=redactor.apply_request if redactor is not None else None
+            redact_fn=capture.apply_request if capture is not None else None
         )
         self._tape = Tape(agent_name=self._agent_name)
         # Share the draws list so recording nondet populates the tape's draws directly
         self._tape.draws = self._nondet.draws
-        if redactor is not None:
-            self._tape.content_redacted = redactor.content_redacted
+        if capture is not None:
+            mark_capture(self._tape, effective_matcher or IDENTITY_MATCHER, redactor)
 
         # Extract the original httpx2 transport to use as the recording inner transport.
         # This preserves ScriptedFakeLLM in tests and HTTPTransport in production.
         orig_inner = self._orig_client._client._transport
-        effective_matcher = redactor.matcher(self._matcher) if redactor else self._matcher
         on_exchange = None
         if self._checkpoint_path is not None:
             self._checkpoint = CheckpointWriter(
                 self._checkpoint_path,
                 agent_name=self._agent_name,
                 boundary=self._tape.boundary,
+                content_redacted=self._tape.content_redacted,
             )
             on_exchange = self._checkpoint.append_exchange
         transport = TraceforkTransport(
@@ -227,7 +230,7 @@ class Recorder:
         # Provenance/witness block (see tape.py): the matcher/boundary-guard/
         # nondet-mode context this tape was recorded under, for `ReplayVerifier`'s
         # opt-in mismatch check. Never fed into `digest()`.
-        self._tape.provenance = {
+        self._tape.provenance |= {
             "matcher_name": (effective_matcher or IDENTITY_MATCHER).name,
             "boundary_guard": str(guard_enabled).lower(),
             "nondet_mode": "recording",
@@ -315,23 +318,27 @@ class AsyncRecorder:
         redactor = self._redactor
         if redactor is None and self._config is not None:
             redactor = self._config.build_redactor()
-        # See the sync Recorder for the redact_fn contract.
+        # See the sync Recorder for the redact_fn and `capture` contracts.
+        effective_matcher = redactor.matcher(self._matcher) if redactor else self._matcher
+        # A redactor may arrive inside `matcher=` alone; it covers draws too.
+        capture = capture_redactor(effective_matcher, redactor)
         self._nondet = RecordingNondet(
-            redact_fn=redactor.apply_request if redactor is not None else None
+            redact_fn=capture.apply_request if capture is not None else None
         )
         self._tape = Tape(agent_name=self._agent_name)
         self._tape.draws = self._nondet.draws
-        if redactor is not None:
-            self._tape.content_redacted = redactor.content_redacted
+        # Marked now: the checkpoint and a draws-only tape need it before any exchange.
+        if capture is not None:
+            mark_capture(self._tape, effective_matcher or IDENTITY_MATCHER, redactor)
 
         orig_inner = self._orig_client._client._transport
-        effective_matcher = redactor.matcher(self._matcher) if redactor else self._matcher
         on_exchange = None
         if self._checkpoint_path is not None:
             self._checkpoint = CheckpointWriter(
                 self._checkpoint_path,
                 agent_name=self._agent_name,
                 boundary=self._tape.boundary,
+                content_redacted=self._tape.content_redacted,
             )
             on_exchange = self._checkpoint.append_exchange
         transport = AsyncTraceforkTransport(
@@ -377,7 +384,7 @@ class AsyncRecorder:
             self._guard.__enter__()
 
         # See the sync Recorder for the provenance/witness block contract.
-        self._tape.provenance = {
+        self._tape.provenance |= {
             "matcher_name": (effective_matcher or IDENTITY_MATCHER).name,
             "boundary_guard": str(guard_enabled).lower(),
             "nondet_mode": "recording",

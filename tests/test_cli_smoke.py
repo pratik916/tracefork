@@ -1031,3 +1031,15 @@ def test_cli_coverage_with_agent_source_scans_and_writes_json(tmp_path):
 
     data = json.loads(out_path.read_text())
     assert data["findings"][0]["call"] == "random.random"
+
+
+def test_cli_empty_corpus_is_nonzero_exit(tmp_path):
+    (tmp_path / "manifest.json").write_text("[]")
+
+    for argv in (
+        ["replay", "--check", str(tmp_path)],
+        ["verify", "--corpus", "--corpus-dir", str(tmp_path)],
+    ):
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 1, result.output
+        assert "lists no fixtures" in result.output

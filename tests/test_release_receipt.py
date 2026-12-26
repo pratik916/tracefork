@@ -347,3 +347,38 @@ def test_cli_release_receipt_signs_when_env_var_set(tmp_path, monkeypatch):
         data["replay_corpus"]["all_passed"] and data["calibration"]["all_within_tolerance"]
     )
     assert result.exit_code == (0 if expected_ok else 1), result.output
+
+
+def test_cli_release_receipt_fails_on_an_empty_replay_corpus(tmp_path, monkeypatch):
+    from tracefork.cli import app
+
+    monkeypatch.setattr(ci_calibration, "DEFAULT_N_REPEATS", _CLI_CALIBRATION_N_REPEATS)
+    corpus = tmp_path / "fixtures"
+    corpus.mkdir()
+    (corpus / "manifest.json").write_text("[]")
+    output_dir = tmp_path / "release_receipts"
+
+    result = runner.invoke(
+        app,
+        [
+            "release-receipt",
+            "v9.9.9",
+            "--junit-xml",
+            str(tmp_path / "junit.xml"),
+            "--coverage-json",
+            str(tmp_path / "coverage.json"),
+            "--validation-report",
+            str(tmp_path / "validation_report.json"),
+            "--bench-report",
+            str(tmp_path / "bench_report.json"),
+            "--replay-fixtures",
+            str(corpus),
+            "--output-dir",
+            str(output_dir),
+        ],
+    )
+
+    data = json.loads((output_dir / "v9.9.9.json").read_text())
+    assert data["replay_corpus"]["all_passed"] is False
+    assert "replay corpus check FAILED" in result.output
+    assert result.exit_code == 1

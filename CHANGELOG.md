@@ -44,6 +44,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Security: request URLs are stored without userinfo, query or fragment, and a `Redactor` also
+  scrubs secrets from the path, percent-encoded ones included. Older tapes are not rewritten:
+  rotate any key that was recorded in a URL.
+- Security: every capture seam (in-process, Bedrock, record proxy, tool frames and forks) now
+  stores redacted responses, applying every redactor in play. An AWS event stream that does not
+  fully decode is stored as `REDACTED`. A secret split across streaming chunks is not caught.
+- Security: `ConfinementSpec` now denies writes and other filesystem changes outside
+  `writable_roots` by any Python route (`pathlib`, `io.open`, `os.open`, rename, descriptors,
+  `sqlite3` and others), and blocks child processes and subinterpreters. Branches tagged
+  `declared-allowlist-v1` before this had weaker enforcement. It is still not an OS sandbox.
+- `--allowed-host` with a hostname now allows the connection, only to addresses resolved for
+  that name. `connect_ex`, `sendto`, `sendmsg` and reverse DNS lookups are checked too.
+- `replay`, `verify`, `report`, `receipt`, `fork`, `coalition-fork`, `blame`, `tournament` and
+  the `session` commands work on tapes recorded with a `Redactor`, with a new `--matcher`
+  option to name it. Commands that save new exchanges require it, and click-to-fork answers 409.
+- Content-redacted tapes are reported as forensic only, never as bit-exact, and cannot be
+  forked. A tape recovered from a crash checkpoint keeps its redaction markers.
+- `validate` no longer scores a hit when no step flips: each fault is planted at two positions
+  and must rank first with a positive flip rate. `validate --check` also reports a fault class
+  that disappears or has no committed baseline.
+- The trust badge is no longer green when the `validate` negative control failed or is missing.
+- An empty replay corpus now fails `replay --check`, `verify --corpus` and the release receipt,
+  and the executed-evidence check fails on a manifest that lists no test ids.
 - The checkpoint tail could report `done` without sending an exchange committed just before
   finalization, and its blocking SQLite reads ran on the server's event loop. (#55)
 - The packaging tests now skip with a clear reason, instead of failing, when uv is missing

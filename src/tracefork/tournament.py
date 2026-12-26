@@ -60,6 +60,7 @@ from .blame import (
     proportion_ci,
 )
 from .fork import BranchSpec, ForkEngine
+from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .observability import instrument
 from .tape import Tape
@@ -238,6 +239,7 @@ class TournamentEngine:
         model: str | None = None,
         boundary_guard: bool = False,
         progress: Callable[[int, int], None] | None = None,
+        matcher: RequestMatcher | None = None,
     ) -> TournamentReport:
         """Fork each of `variants` `k` times at `step_index` and rank them by
         success rate.
@@ -254,6 +256,9 @@ class TournamentEngine:
         establish, for the same reason: a silent, sequential, potentially
         real-money `n_variants x k` loop otherwise gives no way to tell
         progress from a hang.
+
+        `matcher` is forwarded to `ForkEngine.fork`: pass the one `tape` was
+        recorded with.
         """
         n = len(tape.exchanges)
         if step_index < 0 or step_index >= n:
@@ -286,7 +291,7 @@ class TournamentEngine:
             tally = _VariantTally()
             for _trial in range(k):
                 graded, diverged = TournamentEngine._run_variant_trial(
-                    tape, step_index, variant, agent_fn, oracle, api_key, boundary_guard
+                    tape, step_index, variant, agent_fn, oracle, api_key, boundary_guard, matcher
                 )
                 total_forks += 1
                 if graded is True:
@@ -379,6 +384,7 @@ class TournamentEngine:
         oracle: Oracle,
         api_key: str,
         boundary_guard: bool,
+        matcher: RequestMatcher | None,
     ) -> tuple[bool | None, bool]:
         """Run one fork trial for `variant`; return `(graded, diverged)`.
 
@@ -400,6 +406,7 @@ class TournamentEngine:
                 post_fork_transport=variant.tail_transport,
                 api_key=api_key,
                 boundary_guard=boundary_guard,
+                matcher=matcher,
             )
         except Exception as exc:
             return None, find_divergence(exc) is not None

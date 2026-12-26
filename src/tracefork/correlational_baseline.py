@@ -13,10 +13,11 @@ tracefork's own interventional attribution against, and structurally the
 same task the field's public benchmark, Who&When (Zhang et al., ICML 2025
 Spotlight), scores over real annotated multi-agent failure logs.
 
-Scored on the SAME fixture `validate.py`'s `ValidationRunner` already scores
-interventionally -- `validate._record_clean_tape`/`synthetic_agent` plus
-`faults.FaultInjector`'s five fault classes, ground truth `FAULT_STEP` -- so
-the two numbers are directly comparable, not tuned against different data.
+Scored with the same fault classes and injector `validate.py`'s
+`ValidationRunner` uses (`faults.FaultInjector`'s five classes), on the
+two-turn `validate._record_clean_tape`/`synthetic_agent` tape with the fault at
+`FAULT_STEP` (step 0) only. `ValidationRunner` itself scores a longer tape at
+two fault positions, so the two numbers are related, not the same fixture.
 For each run this module forks the SAME known fault step ONCE (not `blame`'s
 k-trial sweep: there is exactly one observed failing run to hand a post-hoc
 judge, not many counterfactual ones) via `fork.ForkEngine.fork`, renders the
@@ -85,10 +86,7 @@ __all__ = [
 ]
 
 
-#: The root-cause step every fixture plants the fault at -- the same ground
-#: truth `validate.ValidationRunner.run()` scores its own top-1 precision
-#: against (its `fault_step = 0` local, not exported; documented here so the
-#: shared convention is explicit rather than an unstated coincidence).
+#: The root-cause step every fixture here plants the fault at.
 FAULT_STEP = 0
 
 _JSON_STEP_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
@@ -209,8 +207,8 @@ def run_correlational_baseline(
     n_runs: int = 5,
 ) -> CorrelationalBaselineReport:
     """Score a correlational (post-hoc, non-interventional) attribution
-    baseline on the SAME fault-injection fixture `validate.ValidationRunner`
-    scores interventionally.
+    baseline with the same fault classes and injector
+    `validate.ValidationRunner` scores interventionally (two-turn tape, step 0).
 
     For each run: record a clean tape (`validate._record_clean_tape`), inject
     `fault_class`'s marked fault at `FAULT_STEP`, and materialize the ONE

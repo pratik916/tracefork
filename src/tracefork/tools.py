@@ -36,7 +36,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .nondet import DivergenceError
-from .redact import Redactor
+from .redact import REDACTION_PROVENANCE_KEY, Redactor, mark_derived, shows_redaction
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -153,6 +153,16 @@ def decode_result(frame: bytes) -> Any:
 # ── record / replay transport ────────────────────────────────────────────────
 
 
+def _append_frames(tape: Tape, request: bytes, response: bytes, redactor: Redactor | None) -> None:
+    """Store one frame pair, scrubbed and marked when there is a `redactor`."""
+    if redactor:
+        request = redactor.apply_request(request)
+        response = redactor.apply_response(response)
+        tape.provenance[REDACTION_PROVENANCE_KEY] = "true"
+        tape.content_redacted |= redactor.content_redacted
+    tape.append_tool_exchange(request, response)
+
+
 class ToolTransport:
     """Record/replay seam for JSON-RPC tool frames — mirrors `TraceforkTransport`.
 
@@ -201,11 +211,7 @@ class ToolTransport:
         """Tee one request/response frame pair into the tape (redacted if a
         `Redactor` is set). The unredacted `response_frame` is what the caller
         keeps — only the stored copy is scrubbed, matching the LLM seam."""
-        stored_req = self._prepare_request(request_frame)
-        stored_resp = (
-            self.redactor.apply_response(response_frame) if self.redactor else response_frame
-        )
-        self.tape.append_tool_exchange(stored_req, stored_resp)
+        _append_frames(self.tape, request_frame, response_frame, self.redactor)
 
     def replay_exchange(self, request_frame: bytes) -> bytes:
         """Assert the request frame matches the next recorded tool exchange and
@@ -242,6 +248,10 @@ class ToolForkTransport:
     `mutated_response` and record it into `delta`; tail (i > k): call `inner`
     (fresh, counterfactual) and record it. `inner` is only consulted for the
     tail, so a tool fork costs nothing up to and including the divergence point.
+
+    `redactor` scrubs what is stored in `delta` (the agent still gets the raw
+    frames) and must be the parent recording's own; a parent that shows redaction
+    is refused without one.
     """
 
     def __init__(
@@ -252,19 +262,32 @@ class ToolForkTransport:
         delta_tape: Tape,
         inner: ToolCall | None = None,
         *,
+        redactor: Redactor | None = None,
         volatile_fields: frozenset[str] = DEFAULT_VOLATILE_FRAME_FIELDS,
     ) -> None:
+        if redactor is None and shows_redaction(parent_tape):
+            raise ValueError(
+                "the parent tape was recorded with a redactor and a tool fork saves new "
+                "frames: pass redactor= (the one used to record it)"
+            )
         self.parent = parent_tape
+        self.redactor = redactor
         self.k = divergence_step
         self.mutated = mutated_response
         self.delta = delta_tape
+        mark_derived(delta_tape, parent_tape)
         self.inner = inner
         self.volatile = frozenset(volatile_fields)
         self._i = 0
         self.prefix_replayed = 0
         self.tail_recorded = 0
 
+    def _store(self, request_frame: bytes, response_frame: bytes) -> None:
+        _append_frames(self.delta, request_frame, response_frame, self.redactor)
+
     def _assert_match(self, i: int, rec_req: bytes, live_frame: bytes, label: str) -> None:
+        if self.redactor:
+            live_frame = self.redactor.apply_request(live_frame)
         rec_fp = frame_fingerprint(rec_req, self.volatile)
         live_fp = frame_fingerprint(live_frame, self.volatile)
         if rec_fp != live_fp:
@@ -286,14 +309,14 @@ class ToolForkTransport:
         if i == self.k:
             rec_req, _ = self.parent.tool_exchange(i)
             self._assert_match(i, rec_req, request_frame, "fork tool call at divergence_step")
-            self.delta.append_tool_exchange(request_frame, self.mutated)
+            self._store(request_frame, self.mutated)
             return retarget_frame_id(self.mutated, frame_id(request_frame))
 
         call = inner if inner is not None else self.inner
         if call is None:
             raise ValueError("fork tail requires an inner tool call")
         response_frame = call(request_frame)
-        self.delta.append_tool_exchange(request_frame, response_frame)
+        self._store(request_frame, response_frame)
         self.tail_recorded += 1
         return response_frame
 
