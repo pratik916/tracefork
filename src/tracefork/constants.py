@@ -66,8 +66,14 @@ BOUNDARY_V1 = "single-process-asyncio-v1"
 # completion order, so without it identical concurrent requests cannot be given
 # their own responses on replay. `None` means unknown. Envelope/metadata only --
 # NOT fed into `digest()` -- and v1-v7 tapes upcast to `[None] * len(exchanges)`.
+#
+# v9 adds `request_methods` and `response_headers` (both parallel-indexed to
+# `exchanges`): the request method, so the record proxy's replay can check it,
+# and the few non-secret response headers a replay has to serve back. `""` means
+# the method is unknown. Metadata only -- NOT fed into `digest()` -- and v1-v8
+# tapes upcast to `""` and `{}` per exchange.
 TAPE_MAGIC = b"TFTAPE\x00"
-TAPE_FORMAT_VERSION = 8
+TAPE_FORMAT_VERSION = 9
 
 # ── digest() hash-chain framing ─────────────────────────────────────────────
 #

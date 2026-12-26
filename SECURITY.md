@@ -31,7 +31,7 @@ For context when assessing impact, here's how tracefork is actually built:
   pickle.** `Tape.to_bytes()` (`src/tracefork/tape.py`) serializes to a magic marker, a
   `uint16` format version, a plain-JSON header (agent name, draws, exchange hash pairs,
   blob-hash order), then each unique request/response blob zstd-compressed and
-  content-addressed by sha256 (`_encode_v8`, `src/tracefork/tape.py`). There is no
+  content-addressed by sha256 (`_encode_v9`, `src/tracefork/tape.py`). There is no
   base64 in the current format (earlier releases
   used a JSON + base64 encoding; `from_bytes` still reads it for backward compatibility, but
   nothing produced today writes it). Because none of this is pickle or any other

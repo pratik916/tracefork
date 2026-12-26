@@ -451,3 +451,19 @@ def test_failed_export_leaves_no_partial_file(tmp_path, monkeypatch, zero_byte):
     assert [(p.name, p.stat().st_size) for p in out_dir.iterdir()] == (
         [("bundle.db", 0)] if zero_byte else []
     )
+
+
+def test_bundle_keeps_request_method_and_response_headers(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    tape = Tape()
+    headers = {"x-amzn-errortype": "ThrottlingException"}
+    tape.append_exchange(b"req", b"resp", request_method="POST", response_headers=headers)
+    run_id = store.save_tape(tape, run_id="run-m")
+    out = str(tmp_path / "bundle.db")
+    export_bundle(store, run_id, out)
+    target = TapeStore(str(tmp_path / "target.db"))
+    import_bundle(target, out)
+
+    loaded = target.load_tape(run_id)
+    assert loaded.request_methods == ["POST"]
+    assert loaded.response_headers == [headers]
