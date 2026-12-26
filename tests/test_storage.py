@@ -239,7 +239,7 @@ def test_arrival_order_roundtrips_and_never_feeds_digest(tmp_path):
     assert t.digest() == plain.digest()
 
     ver, header = _parse_v2_envelope(t.to_bytes())
-    assert ver == 8
+    assert ver == TAPE_FORMAT_VERSION
     assert header["arrival_order"] == [1, 0, None]
     assert Tape.from_bytes(t.to_bytes()).arrival_order == [1, 0, None]
 
@@ -1659,3 +1659,68 @@ def test_failed_prune_rolls_back_rows_and_the_schema_migration(tmp_path):
 
     assert {t: _table_rows(db, t) for t in tables} == before
     assert _schema(db) == schema
+
+
+def test_v9_request_method_and_response_headers_roundtrip_outside_the_digest(tmp_path):
+    t = Tape(agent_name="v9")
+    errtype = {"x-amzn-errortype": "ThrottlingException"}
+    t.append_exchange(b"req-1", b"resp-1", request_method="GET", response_headers=errtype)
+    t.append_exchange(b"req-2", b"resp-2")
+    plain = Tape(agent_name="v9")
+    plain.append_exchange(b"req-1", b"resp-1")
+    plain.append_exchange(b"req-2", b"resp-2")
+    assert t.digest() == plain.digest()
+
+    path = str(tmp_path / "t.tape.sqlite")
+    t.save(path)
+    for restored in (Tape.from_bytes(t.to_bytes()), Tape.load(path)):
+        assert restored.request_methods == ["GET", ""]
+        assert restored.response_headers == [errtype, {}]
+        assert restored.exchange_method(0) == "GET"
+        assert restored.exchange_headers(0) == errtype
+    assert TAPE_FORMAT_VERSION == 9
+
+    con = open_sqlite(path)
+    con.execute("DELETE FROM meta WHERE key IN ('request_methods', 'response_headers')")
+    con.commit()
+    con.close()
+    old = Tape.load(path)
+    assert old.request_methods == ["", ""]
+    assert old.response_headers == [{}, {}]
+
+
+def test_v8_bytes_upcast_to_unknown_method_and_no_headers():
+    blob = _golden_tape().to_bytes()
+    v8 = blob[: len(TAPE_MAGIC)] + struct.pack(">H", 8) + blob[len(TAPE_MAGIC) + 2 :]
+    restored = Tape.from_bytes(v8)
+    assert restored.request_methods == [""] * len(restored.exchanges)
+    assert restored.response_headers == [{}] * len(restored.exchanges)
+    assert restored.digest() == GOLDEN_DIGEST
+
+
+def test_two_processes_may_migrate_the_same_old_store_at_once(tmp_path, monkeypatch):
+    """Another process adds the columns between our check and our ALTER."""
+    path = str(tmp_path / "old.db")
+    TapeStore(path).close()
+    con = sqlite3.connect(path)
+    for table, column in (
+        ("causal_edges", "necessity_score"),
+        ("spawn_edges", "spawn_step_index"),
+        ("branches", "confinement_tier"),
+    ):
+        con.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    con.commit()
+    con.close()
+    original = TapeStore._add_column
+
+    def racing(self, table, column, declaration):
+        other = sqlite3.connect(path)
+        other.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+        other.commit()
+        other.close()
+        original(self, table, column, declaration)
+
+    monkeypatch.setattr(TapeStore, "_add_column", racing)
+    store = TapeStore(path)
+    assert store.causal_edges_for_run("none") == []
+    store.close()

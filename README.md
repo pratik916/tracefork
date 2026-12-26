@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (2885 tests, $0)
+uv run pytest -q                       # full offline suite (3050 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -103,7 +103,7 @@ uv run tracefork --help
 | `fork <run_id> --step N --response f --agent pkg:fn` | Fork a run at step N with a mutated response; record the counterfactual branch (live and billed before the last step; `--budget`). |
 | `blame <run_id> --agent pkg:fn [--k 10] [--budget 5.0]` | Rank every step by causal flip-rate with 95% CIs (re-runs the agent; budget-capped). |
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
-| `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |
+| `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1; loopback `Host` names only). |
 
 Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tournament`, `diff`,
 `converge`, `conflicts`, `settlement-diff`,
@@ -419,9 +419,17 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   requests that go around them (native providers, other litellm providers). That is a check on the
   URL path, not a sandbox: see `adapters/crewai.py` for what it cannot stop.
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
-  canonicalization and a standalone event-stream codec).
+  canonicalization and a standalone event-stream codec). The Bedrock seam replays the recorded
+  status, content type and error type, so botocore raises the same exception on replay.
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients
-  (curl, Node, Go).
+  (curl, Node, Go). Replay matches method and path as well as the body, where the tape recorded
+  them (format v9 on; `proxy replay` says how many exchanges did not). The host is never
+  compared, and the query string is not checked under the default matcher, because it is never
+  stored; `--matcher gemini` or `redacting` checks it. `proxy record` appends each exchange to the
+  tape as it completes and saves on SIGINT or SIGTERM, so a killed proxy loses only what was in
+  flight. If the tape file is changed by someone else meanwhile, it is left alone and the recording
+  goes to a new file beside it. The proxy answers only a loopback `Host` (`localhost`,
+  `127.0.0.1`, `[::1]`); `--allow-host NAME` adds another, e.g. `host.docker.internal`.
 - **Redaction** (`redact.py`) — opt-in secret/PII scrubbing; metadata redaction stays
   bit-exact-replayable, content redaction is marked forensic-only. Request URLs are stored
   without userinfo, query or fragment. A tape never stores redactor rules: the CLI tries
@@ -467,14 +475,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                2885 offline tests ($0, no key)
+tests/                3050 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 2885 offline tests
+uv run pytest -q                       # all 3050 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination
@@ -519,7 +527,8 @@ read the [Code of Conduct](https://github.com/pratik916/tracefork/blob/main/CODE
 
 See [`SECURITY.md`](https://github.com/pratik916/tracefork/blob/main/SECURITY.md). In short: tapes are a versioned zstd +
 content-addressed binary envelope with a JSON header (never pickle, so loading one can't
-execute code), and `tracefork serve` binds to 127.0.0.1 only.
+execute code), and `tracefork serve` binds to 127.0.0.1 only
+and refuses foreign `Host` and cross-origin `POST` requests.
 
 ## License
 

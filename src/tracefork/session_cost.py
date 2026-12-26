@@ -1,7 +1,7 @@
 """session_cost.py — cost model for a minimal-recompute session fork
 (``tracefork session cost``), additive on top of the already-landed
 orchestration-session model (``store.py``'s ``sessions``/``spawn_edges``,
-``TapeStore.session_tapes``/``spawn_children``/``get_session``/
+``TapeStore.session_tapes``/``session_spawn_children``/``get_session``/
 ``load_tape``) and ``blame.py``'s existing ``BudgetGovernor.estimate``
 (reused verbatim — zero diff to ``blame.py``).
 
@@ -9,9 +9,10 @@ orchestration-session model (``store.py``'s ``sessions``/``spawn_edges``,
 tapes in its session could a counterfactual at that tape possibly have
 touched, and what does re-pricing only that "recompute set" save over the
 naive "re-price the whole session" baseline? It walks the spawn-edge DAG
-via ``_spawn_descendants`` (a BFS over ``store.spawn_children``, the same
-BFS-dedup shape as ``session_tapes``, just rooted at an arbitrary run
-instead of the session root) to find ``target_run_id``'s full transitive
+via ``_spawn_descendants`` (a BFS over ``store.session_spawn_children``, so
+another session's edges never count; the same BFS-dedup shape as
+``session_tapes``, just rooted at an arbitrary run instead of the session root)
+to find ``target_run_id``'s full transitive
 spawn subtree. Since this planner does not consult the optional, nullable
 ``spawn_edges.spawn_step_index`` column (absent on edges recorded without
 it), it has no per-step association between a parent tape and the child it
@@ -55,8 +56,8 @@ class SessionForkPlan:
     savings_pct: float
 
 
-def _spawn_descendants(store: TapeStore, run_id: str) -> list[str]:
-    """BFS ``store.spawn_children`` reachable from ``run_id`` (excluding
+def _spawn_descendants(store: TapeStore, session_id: str, run_id: str) -> list[str]:
+    """BFS ``store.session_spawn_children`` reachable from ``run_id`` (excluding
     ``run_id`` itself) — the same BFS-dedup shape as ``TapeStore.session_tapes``
     (a run reached via more than one path, e.g. a diamond, appears once),
     just rooted at an arbitrary run instead of a session's root."""
@@ -65,7 +66,7 @@ def _spawn_descendants(store: TapeStore, run_id: str) -> list[str]:
     frontier = [run_id]
     while frontier:
         current = frontier.pop(0)
-        for child in store.spawn_children(current):
+        for child in store.session_spawn_children(session_id, current):
             if child not in seen:
                 seen.add(child)
                 order.append(child)
@@ -86,7 +87,8 @@ def plan_session_fork(
     ``session_id``.
 
     ``recompute_run_ids`` is ``[target_run_id, *its transitive spawn
-    descendants]`` (conservative — see module docstring); ``skip_run_ids``
+    descendants within this session]`` (conservative — see module docstring);
+    ``skip_run_ids``
     is every other tape in ``session_tapes(session_id)``. Both sets are
     priced by calling the existing public ``BudgetGovernor.estimate``
     once per tape (summed) — no new pricing math, no ``blame.py`` edit —
@@ -108,7 +110,7 @@ def plan_session_fork(
     if target_run_id not in all_tapes:
         raise ValueError(f"target_run_id {target_run_id!r} not reachable in session {session_id!r}")
 
-    recompute_run_ids = [target_run_id, *_spawn_descendants(store, target_run_id)]
+    recompute_run_ids = [target_run_id, *_spawn_descendants(store, session_id, target_run_id)]
     recompute_set = set(recompute_run_ids)
     skip_run_ids = [rid for rid in all_tapes if rid not in recompute_set]
 

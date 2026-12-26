@@ -41,6 +41,7 @@ __all__ = [
     "bare_url",
     "open_sqlite",
     "CorruptTapeError",
+    "TapeChangedError",
     "Tape",
     "TapeSerializer",
     "BinaryTapeSerializer",
@@ -72,6 +73,10 @@ class CorruptTapeError(ValueError, TraceforkError):
     bodies. It does not stop someone who recomputes the hashes, and it does not
     cover draws, exchange order or other metadata: only a digest kept elsewhere
     (``replay --check``, a branch's ``parent_tape_digest``) covers those."""
+
+
+class TapeChangedError(RuntimeError, TraceforkError):
+    """A tape file no longer holds what `Tape.append_to_file` last wrote there."""
 
 
 #: What decoding damaged tape bytes raises, across `struct`, `json`, zstd and lookups.
@@ -220,6 +225,14 @@ class Tape:
     # concurrent requests their own responses. Metadata only, NEVER fed into
     # `digest()`. Read through `exchange_arrival`.
     arrival_order: list[int | None] = field(default_factory=list)
+    # Request-method and response-header logs (v9), parallel-indexed to
+    # `exchanges`. `""` means the method is unknown (pre-v9, or hand-built), so a
+    # reader must not claim to have checked it. `response_headers` holds only
+    # allowlisted, non-secret headers a replay has to serve back (today
+    # Bedrock's `x-amzn-errortype`). Metadata only, NEVER fed into `digest()`.
+    # Read through `exchange_method`/`exchange_headers`.
+    request_methods: list[str] = field(default_factory=list)
+    response_headers: list[dict[str, str]] = field(default_factory=list)
     # Not persisted. Lives on the tape because several transports can share one.
     _arrivals: int | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -238,10 +251,17 @@ class Tape:
         response_status: int | None = None,
         response_content_type: str | None = None,
         arrival: int | None = None,
+        request_method: str | None = None,
+        response_headers: dict[str, str] | None = None,
     ) -> None:
         # Pad first: a hand-built tape may carry exchanges without this log.
         self.arrival_order += [None] * (len(self.exchanges) - len(self.arrival_order))
         self.arrival_order.append(arrival)
+        self.request_methods += [""] * (len(self.exchanges) - len(self.request_methods))
+        self.request_methods.append(request_method or "")
+        missing = len(self.exchanges) - len(self.response_headers)
+        self.response_headers += [{} for _ in range(missing)]
+        self.response_headers.append(dict(response_headers or {}))
         self.exchanges.append((request_body, response_body))
         self.request_urls.append(bare_url(request_url) if request_url else "")
         self.response_status.append(response_status if response_status is not None else 200)
@@ -268,6 +288,14 @@ class Tape:
     def exchange_arrival(self, i: int) -> int | None:
         """Exchange `i`'s arrival ordinal, `None` if it was not recorded."""
         return self.arrival_order[i] if i < len(self.arrival_order) else None
+
+    def exchange_method(self, i: int) -> str:
+        """Exchange `i`'s request method, `""` if it was not recorded."""
+        return self.request_methods[i] if i < len(self.request_methods) else ""
+
+    def exchange_headers(self, i: int) -> dict[str, str]:
+        """Exchange `i`'s recorded response headers (a copy), `{}` by default."""
+        return dict(self.response_headers[i]) if i < len(self.response_headers) else {}
 
     def append_tool_exchange(self, request_frame: bytes, response_frame: bytes) -> None:
         self.tool_exchanges.append((request_frame, response_frame))
@@ -309,7 +337,7 @@ class Tape:
         a content-addressed, zstd-compressed binary container). Shared blobs are
         stored once by sha256, and there is no base64, so the ~1.33x base64
         blow-up of the legacy format is gone. Read back with `from_bytes`."""
-        return _encode_v8(self)
+        return _encode_v9(self)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> Tape:
@@ -333,6 +361,8 @@ class Tape:
         tape.response_status = list(f.get("response_status", []))
         tape.response_content_type = list(f.get("response_content_type", []))
         tape.arrival_order = list(f.get("arrival_order", []))
+        tape.request_methods = list(f.get("request_methods", []))
+        tape.response_headers = [dict(h) for h in f.get("response_headers", [])]
         return tape
 
     def save(self, path: str) -> None:
@@ -346,38 +376,75 @@ class Tape:
         finally:
             con.close()
 
+    def append_to_file(self, path: str, start: int) -> None:
+        """Add `exchanges[start:]` to the tape file at ``path`` in one transaction,
+        so the file is a valid tape after every call. `start` is how many
+        exchanges the file already holds; with 0, a missing tape is written in
+        full. Draws and tool exchanges are only written with a new tape.
+
+        Raises `TapeChangedError`, writing nothing, if the file holds anything
+        else: it is never overwritten."""
+        changed = f"tape at {path!r} was changed or removed by someone else"
+        if start and not Path(path).exists():
+            raise TapeChangedError(changed)
+        con = open_sqlite(path)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if not con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone():
+                if start:
+                    raise TapeChangedError(changed)
+                self._write_tables(con)
+            else:
+                (held,) = con.execute(
+                    "SELECT COUNT(*) FROM events WHERE kind = 'exchange'"
+                ).fetchone()
+                last = con.execute(
+                    "SELECT a, b FROM events WHERE kind = 'exchange' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                expected = tuple(map(sha256_hex, self.exchanges[start - 1])) if start else None
+                if held != start or last != expected:
+                    raise TapeChangedError(changed)
+                if len(self.exchanges) == start:
+                    return  # nothing new: leave the file as it is
+                self._write_exchanges(con, "exchange", self.exchanges[start:])
+                self._write_meta(con)
+            con.execute("COMMIT")
+        finally:
+            con.close()  # rolls back anything not committed
+
     def _write_tables(self, con: sqlite3.Connection) -> None:
         for statement in _TAPE_SCHEMA:
             con.execute(statement)
         for kind, value in self.draws:
             con.execute("INSERT INTO events (kind, a, b) VALUES ('draw', ?, ?)", (kind, value))
-        for req, resp in self.exchanges:
-            rh, sh = sha256_hex(req), sha256_hex(resp)
-            con.execute(
-                "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                (rh, _ZSTD.compress(req)),
-            )
-            con.execute(
-                "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                (sh, _ZSTD.compress(resp)),
-            )
-            con.execute("INSERT INTO events (kind, a, b) VALUES ('exchange', ?, ?)", (rh, sh))
-        for req, resp in self.tool_exchanges:
+        self._write_exchanges(con, "exchange", self.exchanges)
+        self._write_exchanges(con, "tool_exchange", self.tool_exchanges)
+        self._write_meta(con)
+
+    @staticmethod
+    def _write_exchanges(
+        con: sqlite3.Connection, kind: str, pairs: list[tuple[bytes, bytes]]
+    ) -> None:
+        for req, resp in pairs:
             rh, sh = sha256_hex(req), sha256_hex(resp)
             con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (rh, _ZSTD.compress(req)))
             con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (sh, _ZSTD.compress(resp)))
-            con.execute("INSERT INTO events (kind, a, b) VALUES ('tool_exchange', ?, ?)", (rh, sh))
-        con.execute("INSERT INTO meta VALUES ('boundary', ?)", (self.boundary,))
-        con.execute("INSERT INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
-        con.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+            con.execute("INSERT INTO events (kind, a, b) VALUES (?, ?, ?)", (kind, rh, sh))
+
+    def _write_meta(self, con: sqlite3.Connection) -> None:
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('boundary', ?)", (self.boundary,))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', '3')")
         con.execute(
-            "INSERT INTO meta VALUES ('content_redacted', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('content_redacted', ?)",
             (str(int(self.content_redacted)),),
         )
         # Concurrency-batch log as a JSON meta value (structural, not an event
         # stream). Absent on legacy DBs -> loads as empty (see `load`).
         con.execute(
-            "INSERT INTO meta VALUES ('async_batches', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('async_batches', ?)",
             (json.dumps(self.async_batches),),
         )
         # Provenance witness block (v5), request-URL witness log (v6), and
@@ -390,24 +457,32 @@ class Tape:
         # `to_bytes`/`from_bytes` (see `load`). None of these fields feed
         # `digest()` — this is metadata persistence only.
         con.execute(
-            "INSERT INTO meta VALUES ('provenance', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('provenance', ?)",
             (json.dumps(self.provenance),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('request_urls', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('request_urls', ?)",
             (json.dumps(self.request_urls),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('response_status', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('response_status', ?)",
             (json.dumps(self.response_status),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('response_content_type', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('response_content_type', ?)",
             (json.dumps(self.response_content_type),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('arrival_order', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('arrival_order', ?)",
             (json.dumps(self.arrival_order),),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('request_methods', ?)",
+            (json.dumps(self.request_methods),),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('response_headers', ?)",
+            (json.dumps(self.response_headers),),
         )
 
     @classmethod
@@ -454,6 +529,14 @@ class Tape:
                 tape.arrival_order = list(json.loads(meta["arrival_order"]))
             else:
                 tape.arrival_order = [None] * len(tape.exchanges)
+            if "request_methods" in meta:
+                tape.request_methods = list(json.loads(meta["request_methods"]))
+            else:
+                tape.request_methods = [""] * len(tape.exchanges)
+            if "response_headers" in meta:
+                tape.response_headers = [dict(h) for h in json.loads(meta["response_headers"])]
+            else:
+                tape.response_headers = [{} for _ in tape.exchanges]
             return tape
         except CorruptTapeError:
             raise
@@ -473,8 +556,8 @@ class Tape:
 _Fields = dict[str, Any]
 
 
-def _encode_v8(tape: Tape) -> bytes:
-    """Version-8 body (v7 plus the `arrival_order` witness log): a JSON header
+def _encode_v9(tape: Tape) -> bytes:
+    """Version-9 body (v8 plus `request_methods` and `response_headers`): a JSON header
     (boundary, agent_name, draws, the LLM
     exchange hash pairs, the tool-exchange hash pairs, the concurrency-batch log,
     the provenance witness block, the request-URL witness log, the response
@@ -509,6 +592,8 @@ def _encode_v8(tape: Tape) -> bytes:
         "response_status": tape.response_status,
         "response_content_type": tape.response_content_type,
         "arrival_order": tape.arrival_order,
+        "request_methods": tape.request_methods,
+        "response_headers": tape.response_headers,
         "blob_hashes": order,
         "content_redacted": tape.content_redacted,
     }
@@ -660,11 +745,23 @@ def _decode_v7_binary(body: bytes) -> _Fields:
 
 
 def _decode_v8_binary(body: bytes) -> _Fields:
-    """Content-addressed zstd container written by `_encode_v8` (adds the
+    """Content-addressed zstd container written by the pre-v9 encoder (adds the
     `arrival_order` witness log over v7)."""
     (header_len,) = struct.unpack_from(">I", body, 0)
     header = json.loads(body[4 : 4 + header_len])
     return {**_decode_v7_binary(body), "arrival_order": list(header.get("arrival_order", []))}
+
+
+def _decode_v9_binary(body: bytes) -> _Fields:
+    """Content-addressed zstd container written by `_encode_v9` (adds
+    `request_methods` and `response_headers` over v8)."""
+    (header_len,) = struct.unpack_from(">I", body, 0)
+    header = json.loads(body[4 : 4 + header_len])
+    return {
+        **_decode_v8_binary(body),
+        "request_methods": list(header.get("request_methods", [])),
+        "response_headers": list(header.get("response_headers", [])),
+    }
 
 
 def _upcast_v1_to_v2(fields: _Fields) -> _Fields:
@@ -727,6 +824,15 @@ def _upcast_v7_to_v8(fields: _Fields) -> _Fields:
     return fields
 
 
+def _upcast_v8_to_v9(fields: _Fields) -> _Fields:
+    """v8 -> v9 adds the request-method and response-header logs; a pre-v9 tape
+    recorded neither, so they default to unknown (`""`) and no headers. Neither
+    is hashed into `digest()`."""
+    fields.setdefault("request_methods", [""] * len(fields["exchanges"]))
+    fields.setdefault("response_headers", [{} for _ in fields["exchanges"]])
+    return fields
+
+
 _DECODERS: dict[int, Callable[[bytes], _Fields]] = {
     1: _decode_v1_json,
     2: _decode_v2_binary,
@@ -736,6 +842,7 @@ _DECODERS: dict[int, Callable[[bytes], _Fields]] = {
     6: _decode_v6_binary,
     7: _decode_v7_binary,
     8: _decode_v8_binary,
+    9: _decode_v9_binary,
 }
 _UPCASTERS: dict[int, Callable[[_Fields], _Fields]] = {
     1: _upcast_v1_to_v2,
@@ -745,6 +852,7 @@ _UPCASTERS: dict[int, Callable[[_Fields], _Fields]] = {
     5: _upcast_v5_to_v6,
     6: _upcast_v6_to_v7,
     7: _upcast_v7_to_v8,
+    8: _upcast_v8_to_v9,
 }
 
 

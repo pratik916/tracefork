@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -431,10 +432,10 @@ def _load_run_or_exit(db: TapeStore, run_id: str, store_path: str) -> Tape:
     try:
         return db.load_tape(run_id)
     except KeyError as exc:
-        _err(
-            f"run {run_id!r} not found in {store_path!r}; run "
-            f"'tracefork query --store {store_path} --cmd \"tree\"' to list runs"
-        )
+        known = [row["run_id"] for row in db.list_runs()]
+        more = f" and {len(known) - 5} more" if len(known) > 5 else ""
+        holds = f"it holds {', '.join(map(repr, known[:5]))}{more}" if known else "it holds no runs"
+        _err(f"run {run_id!r} not found in {store_path!r}; {holds}")
         raise typer.Exit(1) from exc
     except (sqlite3.DatabaseError, ValueError) as exc:
         _exit_on_storage_error(exc, f"tape for run {run_id!r} in {store_path!r}")
@@ -1334,16 +1335,17 @@ def report(
     blame_report: Path = typer.Option(  # noqa: B008
         None,
         "--blame-report",
-        help="Optional blame_<run_id>.json (from `tracefork blame`) to embed "
-        "per-step trust flags (divergence rate, UNDEFINED trial counts) in the report",
+        help="Optional blame_<run_id>.json (from `tracefork blame`) to use instead of "
+        "the run's stored blame results; it also carries per-step trust flags "
+        "(divergence rate, UNDEFINED trial counts) the store does not keep",
     ),
     shapley_report: Path = typer.Option(  # noqa: B008
         None,
         "--shapley-report",
         help="Optional shapley_<run_id>.json (step_index-keyed ShapleyResult "
         "fields: necessity/necessity_score/sufficiency/sufficiency_score/"
-        "shapley_value) to embed a per-step necessity/sufficiency quadrant "
-        "badge in the report's Timeline panel",
+        "shapley_value) to use instead of the run's stored Shapley results for the "
+        "Timeline panel's necessity/sufficiency badges",
     ),
     branch_details_cap_bytes: int | None = typer.Option(
         None,
@@ -1360,12 +1362,21 @@ def report(
     When loaded via `run_id` (from `store`), the run's saved branches are
     looked up and embedded as the report's fork-tree panel data, together
     with the run's persisted causal edges (`tracefork blame`'s saved
-    blame/Shapley results, a free read — no recompute) and each branch's
-    full delta-tape detail, so the fork tree's causal highlighting and
-    click-to-inspect work with zero live server. A branch whose cited fork
+    blame/Shapley results, a free read — no recompute, shown in the Blame
+    panel and Timeline badges) and each branch's full delta-tape detail, so
+    the fork tree's causal highlighting and click-to-inspect work with zero
+    live server. A branch whose cited fork
     point has drifted since it was forked is surfaced as an explicit
     `{"error": "fork_point_drift", ...}` marker rather than aborting the
-    whole report. The `--tape` path has no
+    whole report.
+
+    `--blame-report`/`--shapley-report` take precedence over the stored
+    results of their own method. Stored blame rows keep no trial counts or
+    trust flags, so without a file the Blame panel omits them, as `serve`
+    does. A file changes the Blame panel and badges only: the fork tree's
+    causal highlighting keeps using the stored edges.
+
+    The `--tape` path has no
     store to look any of this up in — an honest, documented scope limit:
     those reports render an empty fork tree rather than a silently-populated
     one.
@@ -1373,7 +1384,11 @@ def report(
     import json as _json
 
     from tracefork.cost_profile import compute_cost_profile, cost_profile_to_dict
-    from tracefork.report import DEFAULT_BRANCH_DETAILS_CAP_BYTES, _tape_to_data, generate_report
+    from tracefork.report import (
+        DEFAULT_BRANCH_DETAILS_CAP_BYTES,
+        _run_report_fields,
+        generate_report,
+    )
 
     effective_branch_details_cap_bytes = (
         branch_details_cap_bytes
@@ -1381,40 +1396,14 @@ def report(
         else DEFAULT_BRANCH_DETAILS_CAP_BYTES
     )
 
-    branches: list[dict[str, Any]] | None = None
-    nested_branches: list[dict[str, Any]] | None = None
-    causal_edges: list[dict[str, Any]] | None = None
-    branch_details: dict[str, dict[str, Any]] | None = None
-    causal_closure: list[dict[str, Any]] | None = None
-    report_run_id: str | None = None
     if tape_path:
         tape = _load_tape_or_exit(tape_path)
+        fields: dict[str, Any] = {"cost_profile": cost_profile_to_dict(compute_cost_profile(tape))}
     elif run_id:
-        from tracefork.store import ForkPointDriftError
-
         db = _open_store_or_exit(store)
         try:
             tape = _load_run_or_exit(db, run_id, str(store))
-            branches = db.list_branches(run_id)
-            nested_branches = db.nested_branches(run_id)
-            causal_edges = db.causal_edges_for_run(run_id)
-            causal_closure = db.causal_closure(run_id)
-            report_run_id = run_id
-            branch_details = {}
-            for b in branches:
-                bid = b["branch_id"]
-                try:
-                    branch = db.load_branch(bid)
-                except ForkPointDriftError as exc:
-                    branch_details[bid] = {"error": "fork_point_drift", "detail": str(exc)}
-                    continue
-                branch_details[bid] = {
-                    **_tape_to_data(branch["delta_tape"]),
-                    "divergence_step": branch["divergence_step"],
-                    "mutation_desc": branch["mutation_desc"],
-                    "branch_digest": branch["branch_digest"],
-                    "parent_run_id": branch["parent_run_id"],
-                }
+            fields = _run_report_fields(db, run_id, tape)
         finally:
             db.close()
     else:
@@ -1429,32 +1418,21 @@ def report(
         result = _verify_for_artifact_or_exit(tape, agent_fn, matcher_spec)
         replay_data = verification_result_to_dict(result)
 
-    blame_dict = None
+    # An explicit file replaces the store's results for its method, even when empty.
     if blame_report is not None:
         blame_data = _json.loads(blame_report.read_text(encoding="utf-8"))
-        blame_dict = {r["step_index"]: r for r in blame_data.get("results", [])}
+        fields["blame"] = {r["step_index"]: r for r in blame_data.get("results", [])}
 
-    shapley_dict = None
     if shapley_report is not None:
         shapley_data = _json.loads(shapley_report.read_text(encoding="utf-8"))
-        shapley_dict = {r["step_index"]: r for r in shapley_data.get("results", [])}
-
-    cost_profile_dict = cost_profile_to_dict(compute_cost_profile(tape))
+        fields["shapley"] = {r["step_index"]: r for r in shapley_data.get("results", [])}
 
     generate_report(
         tape,
         output,
-        blame=blame_dict,
         replay=replay_data,
-        branches=branches,
-        nested_branches=nested_branches,
-        causal_edges=causal_edges,
-        branch_details=branch_details,
-        shapley=shapley_dict,
-        cost_profile=cost_profile_dict,
-        causal_closure=causal_closure,
-        run_id=report_run_id,
         branch_details_cap_bytes=effective_branch_details_cap_bytes,
+        **fields,
     )
     typer.echo(f"Report written to {output}")
     _print_trust_lines(tape)
@@ -2438,6 +2416,72 @@ def prune(
     typer.echo("")
 
 
+def _serve_recording(record_app: Any, tape_path: Path, port: int) -> None:
+    """Run the record proxy until SIGINT or SIGTERM, then save what is left.
+
+    uvicorn shuts down on either signal and then raises it again. The default
+    SIGTERM action would kill the process before the save, so it is turned into
+    the `KeyboardInterrupt` that `uvicorn.run` swallows, and re-raised after."""
+    import asyncio
+    import signal
+
+    import uvicorn
+
+    terminated = False
+
+    def on_sigterm(signum: int, frame: Any) -> None:
+        nonlocal terminated
+        terminated = True
+        raise KeyboardInterrupt
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+    signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        uvicorn.run(record_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
+    finally:
+        for sig in signals:  # a second signal must not cut the save short
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            try:
+                _save_recording(record_app.state.proxy, tape_path)
+            except BaseException:
+                terminated = False  # exit with the failure, not by the signal
+                raise
+            asyncio.run(record_app.state.proxy.aclose())
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler or signal.SIG_DFL)
+            if terminated:  # exit as a supervisor expects: killed by SIGTERM
+                sys.stdout.flush()
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.raise_signal(signal.SIGTERM)
+
+
+def _save_recording(proxy: Any, tape_path: Path) -> None:
+    """Final save. If the tape file cannot take it, write the whole recording to
+    a new file beside it and exit 1; the existing file is never overwritten."""
+    import tempfile
+
+    from tracefork.tape import TapeChangedError
+
+    count = len(proxy.tape.exchanges)
+    try:
+        proxy.save()
+    except (TapeChangedError, sqlite3.Error, OSError) as exc:
+        fd, other = tempfile.mkstemp(
+            prefix=f"{tape_path.name}.", suffix=".tape.sqlite", dir=tape_path.parent
+        )
+        os.close(fd)
+        proxy.tape.save(other)
+        _err(
+            f"could not save to {tape_path} ({exc}); the recording "
+            f"({count} exchange(s)) is in {other}"
+        )
+        raise typer.Exit(1) from exc
+    typer.echo(f"\n  Tape saved to {tape_path} ({count} exchange(s))")
+
+
 @app.command()
 def proxy(
     mode: str = typer.Argument(..., help="record | replay"),
@@ -2455,6 +2499,12 @@ def proxy(
         "--matcher",
         help="Registered RequestMatcher name (identity|gemini|bedrock|redacting|anthropic-headers)",
     ),
+    allow_host: list[str] = typer.Option(  # noqa: B008
+        [],
+        "--allow-host",
+        help="Host name, repeatable, accepted in the Host header besides localhost, "
+        "127.0.0.1 and [::1] (e.g. host.docker.internal)",
+    ),
 ) -> None:
     """Localhost base-URL record/replay proxy for non-Python / non-httpx clients
     (curl, Node, Go, ...): point the client's base URL at
@@ -2462,17 +2512,17 @@ def proxy(
 
     Record mode forwards each request to --upstream over the real network and
     tees request+response bytes into --tape (created fresh if it doesn't exist
-    yet). Replay mode serves recorded bytes from --tape with NO upstream — an
-    unrecorded request, or a real request-body change, is a hard error (HTTP
-    502).
+    yet), each exchange as it completes, so a killed proxy loses only what was
+    in flight; SIGINT and SIGTERM save before exiting. Replay mode serves
+    recorded bytes from --tape with NO upstream — an unrecorded request
+    (another method or path, or a real request-body change) is a hard error
+    (HTTP 502). The query string is not checked under the identity matcher.
 
     This mode has NO in-process NondetSource (a non-Python client can't read
     one), so it sits OUTSIDE tracefork's full determinism boundary: bit-exact
     replay depends on the client sending a canonically-identical request each
     time. See the README's proxy section and `proxy.py`'s module docstring.
     """
-    import asyncio
-
     import uvicorn
 
     from tracefork.matcher import get_matcher
@@ -2492,26 +2542,36 @@ def proxy(
         if not upstream:
             _err("record mode requires --upstream <base_url>")
             raise typer.Exit(1)
-        tape = _load_tape_or_exit(tape_path) if tape_path.exists() else Tape()
-        record_app = build_record_app(tape, upstream, matcher=m)
+        new = not tape_path.exists()
+        tape = Tape() if new else _load_tape_or_exit(tape_path)
+        record_app = build_record_app(
+            tape, upstream, matcher=m, tape_path=str(tape_path), allowed_hosts=allow_host
+        )
+        if new:  # an unwritable path fails now, not after the session
+            try:
+                record_app.state.proxy.save()
+            except (sqlite3.Error, OSError) as exc:
+                _exit_on_storage_error(exc, f"tape at {str(tape_path)!r}")
+                raise
 
         typer.echo(f"\n  tracefork proxy record -> http://127.0.0.1:{port} -> {upstream}")
         typer.echo(f"  tape: {tape_path}\n")
-        try:
-            uvicorn.run(record_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
-        finally:
-            asyncio.run(record_app.state.proxy.aclose())
-            tape.save(str(tape_path))
-            typer.echo(f"\n  Tape saved to {tape_path} ({len(tape.exchanges)} exchange(s))")
+        _serve_recording(record_app, tape_path, port)
         return
 
     if not tape_path.exists():
         _err(f"No tape found at {tape_path}")
         raise typer.Exit(1)
     tape = _load_tape_or_exit(tape_path)
-    replay_app = build_replay_app(tape, matcher=m)
+    replay_app = build_replay_app(tape, matcher=m, allowed_hosts=allow_host)
     typer.echo(f"\n  tracefork proxy replay -> http://127.0.0.1:{port}")
     typer.echo(f"  tape: {tape_path} ({len(tape.exchanges)} exchange(s))\n")
+    unchecked = replay_app.state.proxy.unchecked
+    if unchecked:
+        typer.echo(
+            f"  note: {unchecked} of {len(tape.exchanges)} exchange(s) record no request method "
+            "or URL; what is missing is not checked, only the request body\n"
+        )
     uvicorn.run(replay_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 
 
@@ -3364,7 +3424,8 @@ def session_spawn(
     within SESSION_ID.
 
     SESSION_ID/PARENT_RUN_ID/CHILD_RUN_ID must already exist (a live session
-    and two stored tapes) — each enforced by its own `FOREIGN KEY`.
+    and two stored tapes) — each enforced by its own `FOREIGN KEY`. A
+    `--spawn-step` outside the parent tape is rejected.
     """
     import sqlite3
 
@@ -3377,7 +3438,7 @@ def session_spawn(
             spawn_reason=reason,
             spawn_step_index=spawn_step,
         )
-    except sqlite3.IntegrityError as exc:
+    except (sqlite3.IntegrityError, ValueError) as exc:
         typer.echo(f"  {exc}")
         raise typer.Exit(1) from exc
     finally:
@@ -3500,7 +3561,7 @@ def session_cost(
 ) -> None:
     """Plan a minimal-recompute fork of TARGET_RUN_ID within SESSION_ID.
 
-    Walks the spawn-edge DAG (`store.py`'s `session_tapes`/`spawn_children`) to
+    Walks this session's spawn-edge DAG (`store.py`'s `session_spawn_children`) to
     partition the session's tapes into a recompute set (TARGET_RUN_ID plus its
     transitive spawn descendants) and a skip set (everything else, genuinely
     independent upstream), prices both sets via `blame.py`'s existing
@@ -3650,10 +3711,8 @@ def session_record(
     """Batch-create a session rooted at ROOT_RUN_ID and register every
     `--spawn` edge in one call.
 
-    Equivalent to N+1 separate `session create`/`session spawn` calls; each
-    edge is still individually FK-validated by `TapeStore.add_spawn_edge`
-    (a dangling parent/child run_id raises `sqlite3.IntegrityError`,
-    propagated unchanged).
+    All or nothing: a dangling root, parent or child run_id stores no session
+    and no edge.
     """
     import sqlite3
 
@@ -3664,7 +3723,7 @@ def session_record(
         try:
             session_id, edges = record_session(db, root_run_id, spawn)
         except sqlite3.IntegrityError as exc:
-            typer.echo(f"  {exc}")
+            typer.echo(f"  {exc} (no session was created)")
             raise typer.Exit(1) from exc
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc

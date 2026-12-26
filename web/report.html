@@ -264,11 +264,13 @@
   /* Causal heatmap overlay on fork-tree nodes: a branch's divergence_step
      cross-referenced against data.causal_edges.
      `-responsible` (blame's FDR-selected set) wins the fill color;
-     `-necessary`/`-sufficient` (Shapley) are stroke-only encodings so both
-     can be visible on the same node at once. */
+     `-necessary`/`-sufficient` (Shapley) are stroke-only encodings: necessary
+     is a solid yellow ring, sufficient a thin dashed grey one, and a node that
+     is both gets a thick dashed yellow ring from the compound rule. */
   .forktree-node-responsible { fill: var(--red); }
   .forktree-node-necessary { stroke: var(--yellow); stroke-width: 3; }
   .forktree-node-sufficient { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2,2; }
+  .forktree-node-necessary.forktree-node-sufficient { stroke: var(--yellow); stroke-width: 3; stroke-dasharray: 4,2; }
   .forktree-row:focus-visible .forktree-node { stroke: var(--text); stroke-width: 3; }
 
   /* Right rail — Cost tab (Cost Profile) */
@@ -372,7 +374,7 @@
         <div id="live-tail-bar" class="live-tail-bar" hidden>
           <span id="live-tail-status" role="status"></span>
           <span id="live-tail-count"></span>
-          <button type="button" id="live-tail-toggle" class="nav-btn" onkeydown="if (event.key === ' ') event.stopPropagation()"></button>
+          <button type="button" id="live-tail-toggle" class="nav-btn"></button>
         </div>
         <div id="timeline-scrubber"></div>
         <div id="timeline-content" role="listbox" aria-label="Recorded exchanges"><div class="loading">loading…</div></div>
@@ -453,7 +455,9 @@ const TF = {
     },
   },
   // TF.keys — keyboard manager: register({key: handler}) installs ONE shared
-  // document keydown listener that ignores input/textarea/select focus.
+  // document keydown listener. It stays out of the way of whatever already owns
+  // the key: typing targets, a widget that called preventDefault, an IME,
+  // browser/OS chords, and (for Space) a focused button.
   keys: {
     _map: {},
     _installed: false,
@@ -467,6 +471,12 @@ const TF = {
       document.addEventListener('keydown', (e) => {
         const t = e.target;
         if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+        if (e.defaultPrevented || e.isComposing) return;
+        // Some layouts type [ and ] with Option or AltGr.
+        const altTyped = e.altKey && (e.key === '[' || e.key === ']');
+        if (e.metaKey || (!altTyped && (e.ctrlKey || e.altKey))) return;
+        // Space activates a button; Shift is not filtered because `?` needs it.
+        if (e.key === ' ' && t && t.closest && t.closest('button, summary, [role="button"]')) return;
         const handler = this._map[e.key];
         if (typeof handler === 'function') handler(e);
       });
@@ -539,6 +549,7 @@ function selectRailTab(name, persist) {
 // key is left alone (e.g. Tab moves focus OUT of the tablist entirely, the
 // native/expected behaviour for a single roving stop).
 function _onTablistKeydown(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // browser chords (Alt+Left is Back)
   const tabs = Array.from(document.querySelectorAll('#rail-right .rail-tab'));
   const from = tabs.findIndex(t => t.classList.contains('active'));
   let to = -1;
@@ -596,6 +607,11 @@ async function _decompressGzipB64(b64) {
   return JSON.parse(text);
 }
 
+// Run ids are free text ('#', '?', '/' …), so every run URL is built here.
+function _runApiUrl(runId) {
+  return `${window.__TRACEFORK_SERVER_URL__}/api/run/${encodeURIComponent(runId)}`;
+}
+
 async function loadData() {
   if (window.__TRACEFORK_DATA_GZIP_B64__) {
     // static mode, large run: gzip+base64-compressed payload (report.py's
@@ -614,9 +630,8 @@ async function loadData() {
     // live mode: fetch from the serving origin (empty base → same-origin, any port)
     document.getElementById('mode-tag').textContent = 'live';
     document.getElementById('mode-tag').className = 'tag tag-live';
-    const url = window.__TRACEFORK_SERVER_URL__;
     const runId = new URLSearchParams(location.search).get('run_id');
-    const resp = await fetch(`${url}/api/run/${runId}`);
+    const resp = await fetch(_runApiUrl(runId));
     if (!resp.ok) throw new Error(`server ${resp.status}: run not found`);
     return resp.json();
   }
@@ -665,9 +680,9 @@ function shapleyQuadrantHtml(info) {
   else if (necessity) { label = 'N'; cls = 'necessary'; }
   else if (sufficiency) { label = 'S'; cls = 'sufficient'; }
   else { label = '·'; cls = 'inert'; }
-  const nScore = info.necessity_score != null ? Number(info.necessity_score).toFixed(3) : '?';
-  const sScore = info.sufficiency_score != null ? Number(info.sufficiency_score).toFixed(3) : '?';
-  const title = `necessity=${necessity} (${nScore}) · sufficiency=${sufficiency} (${sScore})`;
+  // A score the store never recorded is left out; 0 is a real score.
+  const score = (value) => (value != null ? ` (${Number(value).toFixed(3)})` : '');
+  const title = `necessity=${necessity}${score(info.necessity_score)} · sufficiency=${sufficiency}${score(info.sufficiency_score)}`;
   return `<span class="shapley-badge ${cls}" title="${escapeAttr(title)}">${label}</span>`;
 }
 
@@ -756,7 +771,7 @@ function renderBlame(data) {
     return `<div class="blame-row">
       <span class="blame-rank">${rank+1}</span>
       <div class="blame-info">
-        <div class="blame-step">step-${step}${evidenceHtml}</div>
+        <div class="blame-step">step-${escape(step)}${evidenceHtml}</div>
         <div class="blame-ci">95% CI [${info.ci_lo.toFixed(2)}, ${info.ci_hi.toFixed(2)}]${statsHtml}</div>
         ${trustHtml}
       </div>
@@ -846,7 +861,7 @@ function renderTrustFlags(info) {
   const undef = info.undefined !== undefined ? info.undefined : 0;
   const trials = info.trials !== undefined ? info.trials : (info.valid_trials || 0) + undef;
   const warn = info.trustworthy === false ? ' <span class="trust-warn">⚠ low-confidence</span>' : '';
-  return `<div class="trust-flags">divergence ${divPct}% · undefined ${undef}/${trials}${warn}</div>`;
+  return `<div class="trust-flags">divergence ${divPct}% · undefined ${escape(undef)}/${escape(trials)}${warn}</div>`;
 }
 
 let _selected = -1;
@@ -904,6 +919,7 @@ function selectExchange(i) {
 // container (attached once at boot) rather than per-row, since rows are
 // re-rendered wholesale on every renderTimeline call.
 function _onTimelineKeydown(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // browser chords (Alt+Left is Back)
   if (!DATA || DATA.exchanges.length === 0) return;
   let to = -1;
   if (e.key === 'ArrowDown') to = Math.min(_selected + 1, DATA.exchanges.length - 1);
@@ -959,12 +975,11 @@ function _forkResponseBytesBase64() {
 async function _postFork(path, i, extra) {
   const agentName = document.getElementById('fork-agent-name').value;
   const runId = new URLSearchParams(location.search).get('run_id');
-  const url = window.__TRACEFORK_SERVER_URL__;
   const body = Object.assign(
     { agent_name: agentName, step: i, mutated_response_b64: _forkResponseBytesBase64() },
     extra || {}
   );
-  const resp = await fetch(`${url}/api/run/${runId}${path}`, {
+  const resp = await fetch(`${_runApiUrl(runId)}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -991,8 +1006,7 @@ async function confirmFork(i) {
     resultEl.innerHTML = `forked → branch ${escape(branch.branch_id)}`;
     // Re-fetch the run so the new branch shows up in the fork tree.
     const runId = new URLSearchParams(location.search).get('run_id');
-    const url = window.__TRACEFORK_SERVER_URL__;
-    const runResp = await fetch(`${url}/api/run/${runId}`);
+    const runResp = await fetch(_runApiUrl(runId));
     if (runResp.ok) {
       DATA = await runResp.json();
       renderForkTree(DATA);
@@ -1402,7 +1416,7 @@ function renderBranchDiffTableHtml(branchId, branch) {
   const rowsHtml = rows
     .map(
       (r) => `<tr class="${r.changed ? 'diff-row-changed' : 'diff-row-same'}">
-      <td>${r.step}</td>
+      <td>${escape(r.step)}</td>
       <td>${_diffCellHtml(r.parentEx)}</td>
       <td>${_diffCellHtml(r.branchEx)}</td>
       <td>${r.changed ? '<span class="diff-status changed">changed</span>' : '<span class="diff-status same">same</span>'}</td>
@@ -1468,7 +1482,7 @@ function onForkNodeClick(branchId) {
       if (branch.parent_run_id === DATA.run_id) return branch;
       // Nested branch: diff against its own parent tape. A failed fetch is
       // an error -- never fall back to this run's exchanges.
-      return fetch(`${url}/api/run/${encodeURIComponent(branch.parent_run_id)}`)
+      return fetch(_runApiUrl(branch.parent_run_id))
         .then(resp => {
           if (!resp.ok) throw new Error(`server ${resp.status}: parent run not found`);
           return resp.json();
@@ -1525,9 +1539,8 @@ function renderCostProfile(data) {
 // Every action below already has a plain function (click handlers, above) --
 // this just gives each one a keyboard binding via the TF.keys manager that
 // shipped with the workbench shell but was never wired up. TF.keys' shared
-// listener already ignores INPUT/TEXTAREA/SELECT/contenteditable focus, so
-// typing in the fork-response textarea or the agent-name field never steps
-// the timeline. The bindings list below IS the shortcut-overlay content (see
+// listener already leaves typing targets, browser chords, a focused button's
+// Space and keys a widget handled alone (see `_install`). The bindings list below IS the shortcut-overlay content (see
 // `?`) -- one source of truth, never two lists to keep in sync.
 const KEY_BINDINGS = [
   { keys: ['j', 'ArrowDown'], desc: 'step forward one exchange', handler: () => stepScrubber(1) },
@@ -1537,10 +1550,8 @@ const KEY_BINDINGS = [
   {
     keys: [' '],
     desc: 'play / pause the scrubber',
-    // preventDefault: Space's native behaviour is "scroll the page" (or,
-    // when the play button itself has focus, ALSO a native click) --
-    // without this a keyboard press here would either scroll or
-    // double-toggle play/pause.
+    // preventDefault: Space would otherwise scroll the page. A focused button
+    // never gets here (see `_install`), so it keeps its native activation.
     handler: (e) => { e.preventDefault(); playPause(); },
   },
   { keys: ['d'], desc: 'jump to the diverging step', handler: () => jumpToDivergence() },

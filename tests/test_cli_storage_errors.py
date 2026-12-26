@@ -209,3 +209,17 @@ def test_an_agents_own_sqlite_error_keeps_its_traceback(tmp_path, monkeypatch):
     result = runner.invoke(app, ["replay", str(path), "-a", "agent_with_a_bug:run"])
 
     assert isinstance(result.exception, sqlite3.OperationalError), repr(result.exception)
+
+
+def test_an_unknown_run_id_error_lists_the_runs_there_are(tmp_path):
+    from tracefork.store import TapeStore
+    from tracefork.tape import Tape
+
+    store = TapeStore(str(tmp_path / "s.db"))
+    for i in range(7):
+        store.save_tape(Tape(exchanges=[(b"q", str(i).encode())]), run_id=f"run{i}")
+    store.close()
+    args = ["report", "nope", "--store", str(tmp_path / "s.db"), "-o", str(tmp_path / "r.html")]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "it holds" in result.output and "2 more" in result.output

@@ -422,7 +422,7 @@ async def test_fork_runs_off_the_event_loop_so_concurrent_requests_are_not_block
     monkeypatch.setattr("tracefork.server.ForkEngine.fork", staticmethod(slow_fork))
 
     transport = httpx2.ASGITransport(app=fastapi_app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as async_client:
         fork_task = asyncio.create_task(
             async_client.post(
                 f"/api/run/{run_id}/fork",

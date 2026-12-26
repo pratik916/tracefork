@@ -2,7 +2,7 @@
 `session` sub-app verb family (tracefork-bge.66: `record`/`replay`/`fork`/
 `blame`/`serve`), additive on top of the already-landed orchestration-session
 model (`store.py`'s `sessions`/`spawn_edges`, `TapeStore.create_session`/
-`add_spawn_edge`/`session_tapes`/`get_session`).
+`add_spawn_edge`/`create_session_with_edges`/`session_tapes`/`get_session`).
 
 Every function here is pure CLI-level looping/validation over calls that
 already exist and are already tested -- zero engine-module
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from .store import TapeStore
@@ -78,27 +79,21 @@ def parse_spawn_spec(spec: str) -> SpawnEdgeSpec:
 def record_session(
     db: TapeStore, root_run_id: str, spawn_specs: list[str]
 ) -> tuple[str, list[SpawnEdgeSpec]]:
-    """Batch-create a session rooted at ROOT_RUN_ID, then register every
-    parsed `--spawn` edge in one call -- looping `TapeStore.create_session`/
-    `add_spawn_edge`, the SAME calls `session create`/`session spawn`
-    already make one at a time, so a caller doesn't need N+1 separate CLI
-    invocations to stand up a session with its spawn manifest.
+    """Batch-create a session rooted at ROOT_RUN_ID with every parsed
+    `--spawn` edge, in one transaction
+    (`TapeStore.create_session_with_edges`).
 
-    No new engine logic: every edge is still FK-validated by
-    `add_spawn_edge` itself, so a dangling parent/child run_id still raises
-    `sqlite3.IntegrityError`, propagated unchanged (never swallowed here).
+    All or nothing: a dangling root/parent/child run_id raises
+    `sqlite3.IntegrityError`, propagated unchanged (never swallowed here),
+    and no session or edge is stored.
     A malformed `--spawn` spec raises `ValueError` (via `parse_spawn_spec`)
     before any write happens.
     """
     edges = [parse_spawn_spec(spec) for spec in spawn_specs]
-    session_id = db.create_session(root_run_id=root_run_id)
-    for edge in edges:
-        db.add_spawn_edge(
-            session_id=session_id,
-            parent_run_id=edge.parent_run_id,
-            child_run_id=edge.child_run_id,
-            spawn_reason=edge.spawn_reason,
-        )
+    session_id = db.create_session_with_edges(
+        root_run_id=root_run_id,
+        edges=[(e.parent_run_id, e.child_run_id, e.spawn_reason) for e in edges],
+    )
     return session_id, edges
 
 
@@ -134,4 +129,4 @@ def session_deep_link_path(session_id: str) -> str:
     """The `server.py`-hosted deep-link path for SESSION_ID -- `session
     serve`'s only new surface. `GET /api/session/{id}` is an EXISTING route
     on `server.py`, not a new one."""
-    return f"/api/session/{session_id}"
+    return f"/api/session/{quote(session_id, safe='')}"

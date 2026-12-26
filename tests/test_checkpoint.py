@@ -597,3 +597,63 @@ def test_a_refused_checkpoint_closes_the_recording_span(tmp_path, monkeypatch, c
         else:
             asyncio.run(recorder.__aenter__())
     assert open_spans == []
+
+
+def test_request_method_and_url_survive_a_crash(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer = CheckpointWriter(path)
+    tape = Tape()
+    tape.append_exchange(b"req", b"resp", request_method="GET", request_url="http://host/v1/models")
+    writer.mark_tape(tape)
+    writer.append_exchange(b"req", b"resp")
+
+    recovered, was_finalized = recover_checkpoint(path)
+    assert was_finalized is False
+    assert recovered.request_methods == ["GET"]
+    assert recovered.request_urls == ["http://host/v1/models"]
+
+
+def test_checkpoint_file_without_the_request_columns_still_opens_and_writes(tmp_path):
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE checkpoint_exchanges (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "req BLOB NOT NULL, resp BLOB NOT NULL, arrival INTEGER);"
+        "CREATE TABLE checkpoint_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO checkpoint_exchanges (req, resp) VALUES (x'01', x'02');"
+    )
+    con.commit()
+    con.close()
+
+    tape, _ = recover_checkpoint(path)
+    assert tape.request_methods == [""]
+    assert tape.request_urls == [""]
+
+    con = sqlite3.connect(path)
+    con.execute("DELETE FROM checkpoint_exchanges")
+    con.commit()
+    con.close()
+    writer = CheckpointWriter(path)
+    writer.append_exchange(b"a", b"b")
+    assert recover_checkpoint(path)[0].exchanges == [(b"a", b"b")]
+
+
+def test_response_metadata_survives_a_crash(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    writer, tape = CheckpointWriter(path), Tape()
+    tape.append_exchange(
+        b"q",
+        b"r",
+        response_status=429,
+        response_content_type="text/plain",
+        response_headers={"x-amzn-errortype": "Throttled"},
+    )
+    writer.mark_tape(tape)
+    writer.append_exchange(b"q", b"r")
+    writer.append_exchange(b"q2", b"r2")  # nothing marked: defaults
+
+    recovered, _ = recover_checkpoint(path)
+
+    assert recovered.response_status == [429, 200]
+    assert recovered.response_content_type == ["text/plain", "application/json"]
+    assert recovered.response_headers == [{"x-amzn-errortype": "Throttled"}, {}]

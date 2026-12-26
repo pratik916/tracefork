@@ -6,7 +6,8 @@ index-based scrubber — the offline CLI static-generator path
 Reuses `report.py`'s existing `_tape_to_data`/`_safe_json` verbatim (zero
 edits to `report.py`) for each lane's tape data, in
 `store.TapeStore.session_tapes`'s already-shipped BFS order. Each lane is
-additionally annotated with `store.spawn_parent`/`spawn_children` and, only
+additionally annotated with its spawn parent and children as recorded in THIS
+session (`store.spawn_edges_for_session`/`session_spawn_children`) and, only
 when that run_id appears in an optional `agent_map: dict[run_id, callable]`
 (the SAME resolved-callable shape `session_replay.resolve_agent_manifest`
 already produces from a `{run_id: "module:fn"}` JSON file — reused, not
@@ -70,6 +71,13 @@ def _session_to_data(
     run_ids = store.session_tapes(session_id)
     agent_map = agent_map or {}
 
+    # Oldest edge wins. A parent unreachable from the root has no lane.
+    members = set(run_ids)
+    parents: dict[str, str] = {}
+    for edge in store.spawn_edges_for_session(session_id):
+        if edge["parent_run_id"] in members:
+            parents.setdefault(edge["child_run_id"], edge["parent_run_id"])
+
     lanes = []
     for run_id in run_ids:
         tape = store.load_tape(run_id)
@@ -83,8 +91,8 @@ def _session_to_data(
             {
                 **lane_data,
                 "run_id": run_id,
-                "spawn_parent": store.spawn_parent(run_id),
-                "spawn_children": store.spawn_children(run_id),
+                "spawn_parent": parents.get(run_id),
+                "spawn_children": store.session_spawn_children(session_id, run_id),
                 "replay": replay_data,
             }
         )

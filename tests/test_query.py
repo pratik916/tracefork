@@ -347,3 +347,51 @@ def test_a_damaged_tape_is_one_error_and_the_repl_survives_it(tmp_path, capsys):
     QueryShell(store).onecmd("state bad 0")
     assert "error:" in capsys.readouterr().out
     store.close()
+
+
+@pytest.mark.parametrize("query", ["tree nope", "causes nope 0", "causes nope --closure"])
+def test_an_unknown_run_id_is_an_error_not_an_empty_result(tmp_path, query):
+    store = _two_parents(tmp_path / "store.db")
+    try:
+        with pytest.raises(QueryError, match="run 'nope' not found"):
+            dispatch(store, query)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "query,expected",
+    [
+        ("tree run-b", "(no branches)"),
+        ("causes run-b 0", "(no causal edges recorded for this step)"),
+        ("causes run-b --closure", "(no responsible edges in the fork-graph closure)"),
+    ],
+)
+def test_a_known_run_with_nothing_recorded_still_answers(tmp_path, query, expected):
+    store = _two_parents(tmp_path / "store.db")
+    try:
+        assert expected in dispatch(store, query)
+    finally:
+        store.close()
+
+
+def test_an_archived_runs_causal_edges_stay_readable(tmp_path):
+    store = _two_parents(tmp_path / "store.db")
+    try:
+        result = FlipRateResult(
+            step_index=0,
+            flip_rate=1.0,
+            ci_lo=0.2,
+            ci_hi=1.0,
+            flips=1,
+            trials=1,
+            responsible=True,
+        )
+        store.save_blame_report("run-b", BlameReport(results=[result], k=1, total_forks=1))
+        store.prune(run_ids=["run-b"])
+
+        assert "method=blame" in dispatch(store, "causes run-b 0")
+        assert "run-b:0" in dispatch(store, "causes run-b --closure")
+        assert "no causal edges" in dispatch(store, "causes run-b 5")
+    finally:
+        store.close()

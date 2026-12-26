@@ -17,9 +17,12 @@ Proves, per the bead's hard invariants:
      BedrockTransport wrote, and its digest() computes normally.
 """
 
+import itertools
+
 import pytest
 
 from tracefork.bedrock_transport import BedrockTransport, prepared_request_to_httpx
+from tracefork.matcher import bedrock_matcher
 from tracefork.nondet import DivergenceError
 from tracefork.synthetic import (
     FakeAWSPreparedRequest,
@@ -266,3 +269,119 @@ def test_register_and_replay_against_real_botocore_emitter():
     assert replay_result is not None
     assert replay_result.content == RESP_BODY
     assert replayer.fully_consumed()
+
+
+# ── status, content type and error type survive record/replay (#71) ─────────
+
+STREAM_EVENT = "before-send.bedrock-runtime.InvokeModelWithResponseStream"
+STREAM_URL = INVOKE_URL + "-with-response-stream"
+EVENT_STREAM = "application/vnd.amazon.eventstream"
+THROTTLE_HEADERS = {"x-amzn-errortype": "ThrottlingException:http://internal.amazon.com/coral/"}
+
+
+def _send(transport: BedrockTransport, request, event: str = EVENT_NAME):
+    emitter = FakeEventEmitter()
+    transport.register(emitter)
+    return first_non_none_response(emitter.emit(event, request=request))
+
+
+def _record_then_reload(sender, requests, event: str = EVENT_NAME):
+    tape = Tape()
+    recorder = BedrockTransport("record", tape, sender=sender)
+    recorded = [_send(recorder, r, event) for r in requests]
+    return recorded, Tape.from_bytes(tape.to_bytes())
+
+
+@pytest.mark.parametrize("event,url", [(EVENT_NAME, INVOKE_URL), (STREAM_EVENT, STREAM_URL)])
+def test_an_error_response_replays_as_the_same_error(event, url):
+    sender = ScriptedBedrockSender(
+        [b'{"message":"slow down"}'], status_code=429, headers=THROTTLE_HEADERS
+    )
+    request = _prepared(_req_body(), url=url)
+    _recorded, tape = _record_then_reload(sender, [request], event)
+
+    replayed = _send(BedrockTransport("replay", tape), request, event)
+
+    assert replayed.status_code == 429
+    assert replayed.headers["content-type"] == "application/json"
+    assert replayed.headers["x-amzn-errortype"] == "ThrottlingException"
+    assert replayed.content == b'{"message":"slow down"}'
+    assert tape.request_methods == ["POST"]
+
+
+def test_a_retried_429_then_200_replays_in_order():
+    sender = ScriptedBedrockSender([b"slow", b"ok"], status_code=[429, 200])
+    request = _prepared(_req_body())
+    _recorded, tape = _record_then_reload(sender, [request, request])
+
+    replayer = BedrockTransport("replay", tape)
+    first, second = _send(replayer, request), _send(replayer, request)
+
+    assert (first.status_code, first.content) == (429, b"slow")
+    assert (second.status_code, second.content) == (200, b"ok")
+
+
+def test_an_event_stream_keeps_its_content_type_and_bytes():
+    frames = b"\x00\x00\x00\x10eventstreambytes"
+    sender = ScriptedBedrockSender([frames], headers={"content-type": EVENT_STREAM})
+    request = _prepared(_req_body(), url=STREAM_URL)
+    _recorded, tape = _record_then_reload(sender, [request], STREAM_EVENT)
+
+    replayed = _send(BedrockTransport("replay", tape), request, STREAM_EVENT)
+
+    assert replayed.headers["content-type"] == EVENT_STREAM
+    assert b"".join(replayed.raw.stream()) == frames
+
+
+def test_the_raw_body_reads_in_pieces_and_reaches_eof():
+    request = _prepared(_req_body())
+    recorded, tape = _record_then_reload(ScriptedBedrockSender([b"0123456789"]), [request])
+    replayed = _send(BedrockTransport("replay", tape), request)
+
+    for response in (recorded[0], replayed):
+        pieces = [response.raw.read(4) for _ in range(4)]
+        assert pieces == [b"0123", b"4567", b"89", b""]
+
+
+def test_a_tape_without_a_recorded_status_replays_as_200():
+    request = _prepared(_req_body())
+    tape = Tape()
+    tape.append_exchange(
+        bedrock_matcher().stored_request(prepared_request_to_httpx(request)), b"old"
+    )
+
+    replayed = _send(BedrockTransport("replay", tape), request)
+
+    assert replayed.status_code == 200
+    assert replayed.headers["content-type"] == "application/json"
+
+
+def test_a_real_botocore_client_sees_the_same_results_on_replay():
+    pytest.importorskip("botocore")
+    from botocore.config import Config
+    from botocore.session import get_session
+
+    def client_with(transport: BedrockTransport):
+        client = get_session().create_client(
+            "bedrock-runtime",
+            region_name="us-east-1",
+            aws_access_key_id="AKIAEXAMPLE",
+            aws_secret_access_key="example",
+            config=Config(retries={"total_max_attempts": 1, "mode": "standard"}),
+        )
+        transport.register(client.meta.events)
+        return client
+
+    def run(client) -> bytes:
+        call = {"modelId": "anthropic.claude-sonnet-4-6", "body": b"{}"}
+        with pytest.raises(client.exceptions.ThrottlingException):
+            client.invoke_model(**call)
+        chunks = client.invoke_model(**call)["body"].iter_chunks(4)
+        return b"".join(itertools.islice(chunks, 10))  # bounded: it once never ended
+
+    tape = Tape()
+    sender = ScriptedBedrockSender(
+        [b'{"message":"slow"}', b"0123456789"], status_code=[429, 200], headers=THROTTLE_HEADERS
+    )
+    assert run(client_with(BedrockTransport("record", tape, sender=sender))) == b"0123456789"
+    assert run(client_with(BedrockTransport("replay", tape))) == b"0123456789"

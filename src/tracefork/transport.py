@@ -201,6 +201,7 @@ class TraceforkTransport(httpx2.BaseTransport):
                 stored_req,
                 stored_resp,
                 request_url=stored_url(str(request.url), self.matcher, self.redactor),
+                request_method=request.method,
                 response_status=inner_resp.status_code,
                 response_content_type=resp_content_type,
             )
@@ -245,6 +246,7 @@ class TraceforkTransport(httpx2.BaseTransport):
                 stored_req,
                 stored_resp,
                 request_url=stored_url(str(request.url), self.matcher, self.redactor),
+                request_method=request.method,
                 response_status=inner_resp.status_code,
                 response_content_type=resp_content_type,
             )
@@ -408,6 +410,7 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
             stored_req,
             stored_resp,
             request_url=stored_url(str(request.url), self.matcher, self.redactor),
+            request_method=request.method,
             response_status=inner_resp.status_code,
             response_content_type=resp_content_type,
             arrival=arrival,

@@ -108,7 +108,8 @@ def session_sibling_chaos_order(
         if len(children) < 2:
             continue
         rng = random.Random(_derive_seed(seed, run_id))
-        shuffled = list(children)
+        # Sorted first, so a seed gives one result whatever the recording order.
+        shuffled = sorted(children)
         rng.shuffle(shuffled)
         result[run_id] = shuffled
     return result

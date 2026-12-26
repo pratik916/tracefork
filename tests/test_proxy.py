@@ -10,12 +10,13 @@ import asyncio
 import json
 
 import httpx2
+import pytest
 from fastapi import FastAPI
 from typer.testing import CliRunner
 
 from tracefork.cli import app as cli_app
 from tracefork.constants import PROXY_BOUNDARY
-from tracefork.matcher import redacting_matcher
+from tracefork.matcher import CanonicalizingMatcher, redacting_matcher
 from tracefork.proxy import build_record_app, build_replay_app
 from tracefork.tape import Tape
 
@@ -26,7 +27,7 @@ runner = CliRunner()
 
 def _client_for(app: FastAPI) -> httpx2.AsyncClient:
     transport = httpx2.ASGITransport(app=app)
-    return httpx2.AsyncClient(transport=transport, base_url="http://proxy-under-test")
+    return httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1")
 
 
 # ── record -> replay round trip ──────────────────────────────────────────────
@@ -247,3 +248,190 @@ def test_cli_proxy_rejects_unknown_matcher(tmp_path):
         ],
     )
     assert result.exit_code != 0
+
+
+# ── method and path are part of the match ───────────────────────────────────
+
+_GEMINI = "/v1beta/models/{}:generateContent"
+
+
+class _EchoUpstream(httpx2.AsyncBaseTransport):
+    """Answers with the method and path it was asked for."""
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=f"{request.method} {request.url.path}".encode())
+
+
+async def _record(tape: Tape, requests, upstream: str = "https://upstream.example", **kwargs):
+    app = build_record_app(tape, upstream, transport=_EchoUpstream(), **kwargs)
+    async with _client_for(app) as client:
+        responses = [await client.request(m, p, content=b) for m, p, b in requests]
+    await app.state.proxy.aclose()
+    return responses
+
+
+async def _replay(tape: Tape, requests, **kwargs):
+    app = build_replay_app(tape, **kwargs)
+    async with _client_for(app) as client:
+        return [await client.request(m, p, content=b) for m, p, b in requests]
+
+
+async def test_replay_rejects_another_method_or_path_with_the_same_body():
+    tape = Tape()
+    flash = ("POST", _GEMINI.format("flash"), b'{"contents":1}')
+    await _record(tape, [flash])
+    assert tape.request_methods == ["POST"]
+
+    other_model = ("POST", _GEMINI.format("pro"), flash[2])
+    other_method = ("PUT", flash[1], flash[2])
+    elsewhere = ("DELETE", "/v1/files/zzz", flash[2])
+    *wrong, right = await _replay(tape, [other_model, other_method, elsewhere, flash])
+
+    assert [r.status_code for r in wrong] == [502, 502, 502]
+    assert "another method or path" in wrong[0].json()["error"]
+    assert right.status_code == 200  # still available after the rejections
+
+
+async def test_empty_body_requests_are_told_apart_by_path():
+    tape = Tape()
+    alpha, beta = ("GET", "/v1/models/alpha", b""), ("GET", "/v1/models/beta", b"")
+    await _record(tape, [alpha, beta])
+
+    replayed = await _replay(tape, [beta, alpha])
+
+    assert [r.content for r in replayed] == [b"GET /v1/models/beta", b"GET /v1/models/alpha"]
+
+
+@pytest.mark.parametrize(
+    "upstream", ["https://gw.example/anthropic", "https://another-host.example"]
+)
+async def test_upstream_host_and_base_path_do_not_affect_replay(upstream):
+    tape = Tape()
+    call = ("POST", "/v1/messages", b"{}")
+    await _record(tape, [call], upstream=upstream)
+
+    (replayed,) = await _replay(tape, [call])
+
+    assert replayed.status_code == 200
+    assert tape.request_urls == ["http://tracefork-proxy/v1/messages"]
+
+
+@pytest.mark.parametrize(
+    "live,status",
+    [
+        ("/v1/messages", 200),
+        ("/messages", 200),  # client base URL already held the /v1 prefix
+        ("/anthropic/v1/messages", 200),
+        ("/", 502),
+        ("/v1/complete", 502),
+        ("/xmessages", 502),
+    ],
+)
+async def test_an_in_process_tape_replays_with_or_without_a_base_prefix(live, status):
+    tape = Tape()
+    tape.append_exchange(
+        b"{}",
+        b'{"id":"r"}',
+        request_url="https://api.anthropic.com/v1/messages",
+        request_method="POST",
+    )
+
+    (replayed,) = await _replay(tape, [("POST", live, b"{}")])
+
+    assert replayed.status_code == status
+
+
+async def test_a_tape_without_method_or_url_still_replays_on_the_body():
+    tape = Tape()
+    tape.append_exchange(b"{}", b'{"id":"old"}')
+
+    (replayed,) = await _replay(tape, [("DELETE", "/anything", b"{}")])
+
+    assert replayed.status_code == 200
+
+
+async def test_match_url_false_ignores_the_path_but_not_the_method():
+    matcher = CanonicalizingMatcher(match_url=False, name="no-url")
+    tape = Tape()
+    await _record(tape, [("POST", "/v1/messages", b"{}")], matcher=matcher)
+
+    other_method, other_path = await _replay(
+        tape, [("PUT", "/v1/messages", b"{}"), ("POST", "/elsewhere", b"{}")], matcher=matcher
+    )
+
+    assert other_path.status_code == 200
+    assert other_method.status_code == 502
+
+
+async def test_a_percent_encoded_path_matches():
+    tape = Tape()
+    call = ("POST", "/model/anthropic.claude-v2%3A1/invoke", b"{}")
+    await _record(tape, [call])
+
+    (replayed,) = await _replay(tape, [call])
+
+    assert replayed.status_code == 200
+
+
+def _replay_cli(tmp_path, monkeypatch, tape: Tape):
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+    path = str(tmp_path / "t.tape.sqlite")
+    tape.save(path)
+    result = runner.invoke(cli_app, ["proxy", "replay", "--tape", path])
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def test_cli_replay_says_what_an_old_tape_cannot_check(tmp_path, monkeypatch):
+    tape = Tape()
+    tape.append_exchange(b"{}", b"{}")
+
+    assert "1 of 1 exchange(s) record no request method or URL" in _replay_cli(
+        tmp_path, monkeypatch, tape
+    )
+
+
+def test_cli_replay_prints_no_note_when_method_and_url_are_recorded(tmp_path, monkeypatch):
+    tape = Tape()
+    tape.append_exchange(b"{}", b"{}", request_method="POST", request_url="http://h/v1")
+
+    assert "record no request method" not in _replay_cli(tmp_path, monkeypatch, tape)
+
+
+async def test_replay_serves_the_recorded_status_and_content_type():
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/limited":
+            return httpx2.Response(429, json={"error": "slow down"})
+        return httpx2.Response(200, content=b"plain", headers={"content-type": "text/plain"})
+
+    tape = Tape()
+    requests = [("POST", "/limited"), ("POST", "/text")]
+    for app, client_app in (
+        (build_record_app(tape, "https://u.example", transport=httpx2.MockTransport(upstream)), 0),
+        (None, 1),
+    ):
+        async with _client_for(app or build_replay_app(tape)) as client:
+            limited, text = [await client.request(m, p, content=b"{}") for m, p in requests]
+        assert limited.status_code == 429, client_app
+        assert text.headers["content-type"].startswith("text/plain")
+
+
+async def test_an_old_proxy_tape_still_replays_a_stream_as_a_stream():
+    tape = Tape()
+    tape.append_exchange(b"{}", b"event: x\ndata: {}\n\n")
+    async with _client_for(build_replay_app(tape)) as client:
+        response = await client.post("/v1/messages", content=b"{}")
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+
+async def test_an_encoded_slash_reaches_the_upstream_still_encoded():
+    seen = []
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.url.raw_path)
+        return httpx2.Response(200, content=b"{}")
+
+    record = build_record_app(Tape(), "https://u.example", transport=httpx2.MockTransport(upstream))
+    async with _client_for(record) as client:
+        await client.post("/model/arn%3Aaws%2Fx/invoke?a=b%2Fc", content=b"{}")
+    assert seen == [b"/model/arn%3Aaws%2Fx/invoke?a=b%2Fc"]

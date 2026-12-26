@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(2885 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(3050 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -30,7 +30,7 @@ live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (2885 tests)
+uv run pytest -q                     # full offline suite (3050 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -198,10 +198,14 @@ The product lives in `src/tracefork/`:
   status and content-type captured at each exchange's capture seam, so a recorded non-2xx
   response replays with the SAME status instead of a hard-coded 200/`application/json`); same
   metadata-only discipline, **never** fed into `digest()`, and pre-v7 tapes upcast to
-  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. **v8** (current,
-  `constants.TAPE_FORMAT_VERSION`) adds `arrival_order` (parallel-indexed to `exchanges`: each
+  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. **v8** adds `arrival_order` (parallel-indexed to `exchanges`: each
   request's arrival ordinal at the async transport or record proxy, `None` when unknown);
-  metadata only, **never** fed into `digest()`, and pre-v8 tapes upcast to `[None]`. It's a JSON
+  metadata only, **never** fed into `digest()`, and pre-v8 tapes upcast to `[None]`. **v9** (current, `constants.TAPE_FORMAT_VERSION`)
+  adds `request_methods` (`""` = unknown) and `response_headers` (allowlisted non-secret
+  headers a replay serves back, today Bedrock's `x-amzn-errortype`); both metadata only,
+  never fed into `digest()`. `append_to_file(path, start)` adds only the new exchanges to an
+  existing tape file in one transaction and raises `TapeChangedError`, writing nothing, if
+  the file holds anything else. It's a JSON
   header + zstd blobs, **not pickle** — no
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
@@ -287,7 +291,8 @@ The product lives in `src/tracefork/`:
   before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
   them), so recovery keeps the redaction marker. `mark_tape` also carries each exchange's
   arrival ordinal into a nullable `arrival` column (added to older files by
-  `_ensure_schema`), so a recovered async fan-out keeps its pairing. Wired
+  `_ensure_schema`, as are `request_method`/`request_url`), so a recovered async fan-out
+  keeps its pairing. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -411,7 +416,9 @@ The product lives in `src/tracefork/`:
   already-shipped read primitives — `report._tape_to_data`, `diff.branch_diff`/
   `diff.tape_diff`, and `store.py`'s `causal_edges_for_run`/`cited_by`/`causal_closure`/
   `list_branches` — formatting their existing return shapes as text. `QueryError` wraps any
-  bad syntax/out-of-range step/unknown verb/unknown id/branch of another run into one clean, printable message,
+  bad syntax/out-of-range step/unknown verb/unknown id/branch of another run into one clean, printable message
+  (a known run with nothing recorded is not an error, and an archived run's causal edges
+  stay readable),
   never a raw `KeyError`/`ValueError`/`IndexError`. Pure string-returning function, no I/O,
   no `cmd`/`typer` import — `repl.py` (below) is the interactive wrapper.
 - `repl.py` — `QueryShell(cmd.Cmd)` is the thin, stdlib-only interactive loop over
@@ -469,7 +476,10 @@ The product lives in `src/tracefork/`:
   `FlipRateResult`/`ShapleyResult`s into a `causal_edges` table (upsert-by-
   replace on `edge_id=f"{run_id}:{step_index}:{method}"`, so a re-blame
   replaces rather than duplicates) instead of letting every blame run be
-  computed and discarded; `causal_edges_for_run`/`cited_by`/`causal_closure`
+  computed and discarded. Shapley rows also keep `necessity_score`/`sufficiency_score`
+  (NULL on blame rows and on rows saved before the columns existed, meaning "not
+  recorded"; an older store is altered on open, a read-only one is read as is).
+  `causal_edges_for_run`/`cited_by`/`causal_closure`
   read them back — `cited_by` derives citing branch ids straight from the
   existing `branches` table, and `causal_closure` BFS-walks
   `branches.parent_run_id` chains (where a branch was promoted to its own
@@ -494,7 +504,13 @@ The product lives in `src/tracefork/`:
   `BEGIN IMMEDIATE` + `self._write_lock` write discipline; `session_tapes`
   BFS-walks the spawn graph reachable from a session's root (deduplicated —
   a run reached via more than one path, e.g. a diamond, appears once);
-  `spawn_children`/`spawn_parent` answer the direct-neighbor queries. A NEW,
+  `spawn_children`/`spawn_parent` answer the direct-neighbor queries ACROSS
+  sessions, so a session consumer uses `session_spawn_children`/
+  `spawn_edges_for_session` instead. Edges and sessions are timestamped on
+  write (oldest first, rowid breaking ties), duplicate edges are stored but
+  each child is reported once, a `spawn_step_index` outside the parent tape
+  raises `ValueError`, and `TapeStore.create_session_with_edges` writes a
+  session and its edges in one transaction. A NEW,
   separate `runtime_checkable` `SessionStore` Protocol (not merged into
   `StorageBackend`, so no third-party `StorageBackend` implementer breaks)
   names this seam; `TapeStore` satisfies both. `stored_digest`/`all_branch_parents`
@@ -574,14 +590,14 @@ The product lives in `src/tracefork/`:
   session (`store.session_tapes`'s BFS) into one cross-tape step order, splicing each spawned
   child's full step range in at its recorded `spawn_edges.spawn_step_index` (falling back to
   "entirely after its parent's own steps" when that column is `None` — a pre-this-bead edge,
-  or any caller that omits it); `cross_tape_causal_edges(store, session_id)` aggregates every
+  or any caller that omits it — or names a step the parent tape does not have); `cross_tape_causal_edges(store, session_id)` aggregates every
   tape's already-persisted `causal_edges` rows in that cross-tape order — zero new execution,
   a read-only view over data the graph store already has. `tracefork session cross-blame
   <session_id>` is the CLI surface.
 - `session_ops.py` — small, directly-testable helpers backing `cli.py`'s `session` sub-app,
   zero engine-module changes: `parse_spawn_spec`/`record_session` batch-parse `--spawn
-  PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one call
-  (looping the existing `create_session`/`add_spawn_edge`); `ensure_run_in_session(db,
+  PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one
+  all-or-nothing transaction (`create_session_with_edges`); `ensure_run_in_session(db,
   session_id, run_id)` is the membership guard `session fork`/`session blame` call before
   delegating, unmodified, to the top-level `fork`/`blame` command functions (Typer's
   `@app.command()` returns the callback unmodified, so this is in-process composition, not a
@@ -600,7 +616,7 @@ The product lives in `src/tracefork/`:
   session divergence --agents-manifest <path.json>` is the CLI surface.
 - `session_cost.py` — `plan_session_fork(store, session_id, target_run_id, k=, model=,
   cost_per_fork_usd=)` prices a minimal-recompute fork: BFS's `target_run_id`'s transitive
-  spawn descendants (`_spawn_descendants`, over `store.spawn_children`) as the conservative
+  spawn descendants (`_spawn_descendants`, over `store.session_spawn_children`) as the conservative
   "recompute set" (any fork is assumed to potentially invalidate its ENTIRE spawn subtree,
   since `spawn_edges` has no per-step parent/child association yet), prices it and the naive
   "recompute everything in the session" baseline via `blame.py`'s existing
@@ -623,7 +639,7 @@ The product lives in `src/tracefork/`:
   is the offline CLI static-generator for a multi-agent session fork-board
   (`web/session_report.html`): one lane per `store.session_tapes()`-ordered run_id, reusing
   `report.py`'s `_tape_to_data`/`_safe_json` verbatim (zero edits to `report.py`) plus each
-  lane's `spawn_parent`/`spawn_children`. A run_id present in the optional `agent_map` (the
+  lane's `spawn_parent`/`spawn_children` as recorded in that session. A run_id present in the optional `agent_map` (the
   same resolved-callable shape `session_replay.resolve_agent_manifest` produces) gets a real,
   freshly-computed `replay.ReplayVerifier` receipt; one absent renders the neutral
   `replay={}` empty state, never a fabricated status. `tracefork session board <session_id>`
@@ -859,7 +875,10 @@ The product lives in `src/tracefork/`:
   names in all five groups (nothing when unset) and exits 1 on a missing or broken name.
 - `report.py` / `server.py` / `web/report.html` — the single-file, dependency-free
   four-panel UI; `report.py` injects tape JSON (HTML-escaped against `</script>`
-  breakout), `server.py` is FastAPI same-origin (no CORS, binds 127.0.0.1).
+  breakout), `server.py` is FastAPI same-origin (no CORS, binds 127.0.0.1), behind
+  `local_guard.py`'s `LocalGuard`: a pure-ASGI check that answers 403 to a non-loopback
+  `Host` (DNS rebinding) and to a state-changing request with a foreign `Origin`. Tests
+  get a loopback `TestClient` base URL from `tests/conftest.py`.
   `server.py` also exposes an additive `GET /api/session/{session_id}`
   (`store.py`'s `sessions`/`spawn_edges`, mirroring `get_run`'s
   404-on-`KeyError` pattern) — explicitly out of scope for `report.html`'s
@@ -896,14 +915,21 @@ The product lives in `src/tracefork/`:
   panel; `cost_profile` (see `cost_profile.py`) renders a per-model/per-tool cost dashboard
   panel; `causal_closure` renders "external anchor" entries — responsible edges reachable via
   fork-promotion lineage that may belong to OTHER run_ids — distinguished from this run's own
-  blame rows via `run_id`. `cli.py`'s `report` command populates all of these when loaded via
-  `run_id` (still empty on the `--tape` path, the same documented scope limit); `server.py`'s
-  `GET /api/run/{id}` populates `causal_edges`/`shapley`/`branch_details`/`cost_profile`/
-  `causal_closure` the same way. `generate_report` additionally takes
+  blame rows via `run_id`. `report.py`'s `_run_report_fields(store, run_id, tape)` is the one
+  builder of every store-derived field (including `blame`/`shapley`, derived from
+  `causal_edges`); `cli.py`'s `report <run_id>` and `server.py`'s `GET /api/run/{id}` both use
+  it, so add a new field there, never in one caller. `--blame-report`/`--shapley-report` replace
+  their method's stored results. The `--tape` path has only the cost profile. The values
+  end up in shareable files and SQLite does not enforce column types, so escape them.
+  `generate_report` additionally takes
   `branch_details_cap_bytes` (default `DEFAULT_BRANCH_DETAILS_CAP_BYTES` = 256 KiB; `report
   --branch-details-cap-bytes`) and `compression_step_threshold` (default
   `DEFAULT_COMPRESSION_STEP_THRESHOLD` = 50 steps, at or above which the tape data is gzip-embedded).
   `web/report.html` also ships a Timeline scrubber (play/pause + a tick-per-exchange slider).
+  **Ids in URLs.** Run and branch ids are free text: `web/report.html` builds run URLs with
+  `_runApiUrl`, redirects quote the id, and the `/api/run` and `/api/branch` routes use
+  `{...:path}` because `%2F` is decoded before routing (`/related` is registered before the
+  bare branch route).
   `server.py` additionally exposes: click-to-fork endpoints `POST /api/run/{id}/fork
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
@@ -926,6 +952,10 @@ The product lives in `src/tracefork/`:
   into the Timeline through `EventSource`, closed on `done`, `error`, Stop and `pagehide`;
   Resume reconnects from the last `seq`. Observation only. Its state lives in `_tail`, never
   as new `DATA` keys.
+  **Keyboard shortcuts.** The document-level listener (`TF.keys`, and `_boardKeydown` in
+  `session_report.html`) ignores typing targets, `defaultPrevented` or composing events,
+  Ctrl/Meta/Alt chords (Alt/AltGr-typed `[`/`]` excepted) and Space on a button or summary.
+  A widget with its own keys calls `preventDefault` and ignores browser chords.
   **Workbench shell (`<!-- TF:shell -->` in `web/report.html`).** The page is a
   three-region layout: a collapsible left rail (`#rail-left`, Timeline), a fixed
   center panel (`#detail-panel`, Exchange Detail), and a collapsible right rail
@@ -1020,13 +1050,23 @@ The product lives in `src/tracefork/`:
   Record forwards to a real (or, in tests, injected-fake) upstream and tees request+response
   bytes into a `Tape`, streaming SSE chunk-by-chunk while forwarding; replay serves recorded
   bytes with **no upstream**, matching each request to its recorded exchange by
-  `matcher.py`'s existing `RequestMatcher` fingerprint (an unrecorded request, or a real
-  body change, is a hard HTTP 502). Identical requests are served in recorded arrival order
+  `matcher.py`'s existing `RequestMatcher` fingerprint and then by method and
+  percent-decoded path, where the tape recorded them (never the host; an in-process tape's
+  path may differ by a leading prefix; `match_url=False` skips the path; the query string is
+  not checked under body-only matchers). Another method or path, an unrecorded request, or a
+  real body change is a hard HTTP 502. With `tape_path=`, record mode appends each exchange
+  to the file as it completes (`Tape.append_to_file`), and `cli.py` saves on SIGINT/SIGTERM
+  (SIGTERM is re-raised after the save), writing to a new sibling file if the tape was
+  changed by someone else. Both apps run `local_guard.LocalGuard` on `Host`
+  (`--allow-host` adds names). Identical requests are served in recorded arrival order
   (separate connections can still arrive differently; completion order is not reproduced).
   Reuses `tape.py`/`matcher.py` unchanged — no in-process
   `NondetSource` exists on this path, so a proxy-recorded tape (`Tape.boundary =
   constants.PROXY_BOUNDARY`) sits outside the full single-process determinism boundary; see
   the module docstring and README → Localhost record/replay proxy.
+- `bedrock_transport.py` — `BedrockTransport`, the botocore `before-send` record/replay
+  seam (positional walk). Records and replays status, content type and `x-amzn-errortype`
+  (botocore takes the exception class from it); the response body object reaches a real EOF.
 - `adapters/` — opt-in framework adapters (`bind()` routes a framework's LLM client
   through the *existing* `TraceforkTransport`/`NondetSource`; `on_step()` maps a
   framework callback/event to a neutral `Step`/`StepDAG` overlay — observer-only,
