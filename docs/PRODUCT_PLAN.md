@@ -4,8 +4,9 @@
 tracefork are checked against this repo; claims about other products are sourced and dated, and
 the market moves fast, so re-verify them before relying on them externally.*
 
-**Walkthrough video:** [`docs/video/tracefork-walkthrough.mp4`](video/tracefork-walkthrough.mp4)
-(7:14, subtitles in [`tracefork-walkthrough.srt`](video/tracefork-walkthrough.srt)). Part 1 records
+**Walkthrough video:** [`tracefork-walkthrough.mp4`](https://github.com/pratik916/tracefork/releases/download/v1.0.0/tracefork-walkthrough.mp4)
+(7:14, 23 MB, subtitles in [`tracefork-walkthrough.srt`](https://github.com/pratik916/tracefork/releases/download/v1.0.0/tracefork-walkthrough.srt)), attached
+to the v1.0.0 GitHub Release to keep the binary out of git history. Part 1 records
 the real `tracefork serve` UI and real CLI output; Part 2 is clearly labelled mock UI for the
 platform described below.
 
@@ -137,9 +138,8 @@ Ordered by the build sequence in §5. Each item names what exists and what's mis
    framework adapters depend on internal attribute names that change between releases.
 6. **Storage scale.** Agent traces are tens of KB to MB per run, so retention has to be tiered
    (full tapes for N days, metadata longer, sampled or failing tapes indefinitely).
-7. **Test environment.** On uv 0.8.4, five `test_pyproject_packaging.py` tests fail because they
-   pass `--clear` to `uv build`, a flag that version lacks (1629 passed, 7 skipped locally). It's
-   environmental, but worth pinning a minimum uv version.
+7. **Test environment.** The packaging tests need uv 0.9.6 or newer (see `CONTRIBUTING.md`). Older
+   versions skip them with a reason, and CI fails if they are skipped.
 
 **Market**
 - **Replay and fork are no longer unique** (see §6). Several open-source projects shipped
