@@ -424,7 +424,7 @@ def fork(
     allowed_host: list[str] = typer.Option(  # noqa: B008
         [],
         "--allowed-host",
-        help="Hostname a ConfinementSpec permits socket.connect to (repeatable)",
+        help="Hostname or IP a ConfinementSpec permits connecting to (repeatable)",
     ),
 ) -> None:
     """Fork a run at a step with a mutated response, record the new branch."""
@@ -531,7 +531,7 @@ def coalition_fork(
     allowed_host: list[str] = typer.Option(  # noqa: B008
         [],
         "--allowed-host",
-        help="Hostname a ConfinementSpec permits socket.connect to (repeatable)",
+        help="Hostname or IP a ConfinementSpec permits connecting to (repeatable)",
     ),
 ) -> None:
     """Fork a run at a SET of steps forced jointly, record the new branch.
@@ -3279,7 +3279,7 @@ def session_fork(
     allowed_host: list[str] = typer.Option(  # noqa: B008
         [],
         "--allowed-host",
-        help="Hostname a ConfinementSpec permits socket.connect to (repeatable)",
+        help="Hostname or IP a ConfinementSpec permits connecting to (repeatable)",
     ),
 ) -> None:
     """Fork RUN_ID within SESSION_ID, guarding session membership first.

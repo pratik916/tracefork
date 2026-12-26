@@ -96,21 +96,37 @@ The product lives in `src/tracefork/`:
   real API call. Wired into `Recorder`/`AsyncRecorder` via `boundary_guard=` (tri-state:
   explicit wins over `TraceforkConfig.boundary_guard`, both default `False`). A second,
   independently opt-in `confinement: ConfinementSpec | None = None` parameter
-  additionally patches `builtins.open` (reject write-mode opens resolving outside
-  `writable_roots`; reads always allowed) and `socket.socket.connect` (reject hosts
-  outside `allowed_hosts`, raised before any DNS/TCP attempt) for the guard's active
-  window, restored symmetrically on exit; `confinement=None` (the default) leaves both
-  completely unpatched. `ConfinementViolationError` subclasses `BoundaryViolationError`.
+  limits filesystem changes to `writable_roots` (reads always allowed) and egress to
+  `allowed_hosts` for the guard's active window. The seam is a `sys.addaudithook` hook,
+  not patched names, so `pathlib`, `io.open`, `os.open`, captured references,
+  remove/rename/mkdir/link/truncate/chmod (by path or descriptor), AF_UNIX `bind` and
+  `sqlite3.connect` are all covered, reverse lookups are checked, and launching a process
+  raises. The hook cannot be removed: it is installed once, only on the first confined
+  entry, is inert with no active confinement, and entry fails closed if an earlier hook
+  vetoes it. What the hook cannot see is patched and restored on exit:
+  `socket.socket.connect`, `os.open` (the audit event omits `dir_fd`), `socket.getaddrinfo`
+  (a declared name permits only the addresses the resolver returned for it),
+  `sqlite3.connect` (the event omits `uri`), `_posixsubprocess.fork_exec`
+  (`multiprocessing` 'spawn'/'forkserver' raise no event), subinterpreter create/run
+  functions and `sys.dont_write_bytecode`;
+  `confinement=None` (the default) installs and patches none of this.
+  Every patched function (the guard's own thread/process/random/clock ones too) calls the
+  original once nothing is active, so a module that kept one (`from time import sleep`)
+  is not guarded after exit.
+  `ConfinementViolationError` subclasses `BoundaryViolationError`.
   Capabilities are declared as data (`ConfinementSpec`, a frozen dataclass) and verified
   independently at this boundary rather than derived from the agent's own tool-call
-  args (the confused-deputy hole); this is a fixed local allowlist, not a full OS
-  sandbox — Landlock/Seatbelt-grade backends are an explicit future tier.
+  args (the confused-deputy hole). It is not an OS sandbox (`ctypes`, C extensions,
+  `mkfifo`/`mknod`, SQLite `ATTACH`/`VACUUM INTO`, writes through earlier-opened
+  descriptors, earlier-started workers and DNS trust are outside it; see the module
+  docstring) — Landlock/Seatbelt-grade backends are an explicit future
+  tier.
   `ForkEngine.fork()`/`fork_coalition()` (`fork.py`) take a matching `confinement=`
   kwarg that forces the guard active for the re-executed agent even when
   `boundary_guard=False`, confining a fork's tail-record phase to a declared
   writable/network surface. Since tracefork-bge.72, `ConfinementViolationError` additionally
-  sets optional structured keyword attributes at both its raise sites (`_guarded_open`/
-  `_guarded_socket_connect`) — `violation_kind` (`"write"`/`"connect"`), `attempted`, and
+  sets optional structured keyword attributes at both its raise sites (`_Confinement._deny_write`/
+  `_Confinement._deny_host`) — `violation_kind` (`"write"`/`"connect"`), `attempted`, and
   whichever of `declared_writable_roots`/`declared_allowed_hosts` applies — so
   `confinement_diagnostics.py` can build a typed diagnostic straight off the exception
   rather than parsing `str(error)`; all default to `None`, so the pre-bge.72

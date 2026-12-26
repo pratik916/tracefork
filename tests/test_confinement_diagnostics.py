@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import anthropic
@@ -38,8 +40,9 @@ from tracefork.confinement_diagnostics import (
     confinement_diagnostic_to_dict,
     diagnose_confinement,
 )
+from tracefork.fork import BranchSpec, ForkEngine
 from tracefork.store import TapeStore
-from tracefork.validate import _record_clean_tape
+from tracefork.validate import _record_clean_tape, synthetic_agent
 
 runner = CliRunner()
 
@@ -204,3 +207,80 @@ def test_cli_fork_no_confinement_flags_preserves_existing_behavior(tmp_path):
     )
     assert result.exit_code == 0, result.output
     assert "Fork created" in result.output
+
+
+def _cli_pathlib_writing_agent(client: anthropic.Anthropic) -> str:
+    assert _leak_target is not None
+    _leak_target.write_text("leak")
+    return synthetic_agent(client)
+
+
+def test_cli_fork_pathlib_write_is_denied_and_saves_no_branch(tmp_path):
+    global _leak_target
+    db, run_id = _seeded_store(tmp_path)
+    writable_root = tmp_path / "allowed"
+    writable_root.mkdir()
+    _leak_target = tmp_path / "leak.txt"
+    resp_path = tmp_path / "mutated.bytes"
+    resp_path.write_bytes(make_text_response("FAIL — cancelled"))
+
+    result = runner.invoke(
+        app,
+        [
+            "fork",
+            run_id,
+            "--step",
+            "1",
+            "--response",
+            str(resp_path),
+            "--agent",
+            "tests.test_confinement_diagnostics:_cli_pathlib_writing_agent",
+            "--store",
+            str(db),
+            "--writable-root",
+            str(writable_root),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Confinement violation" in result.output
+    assert not _leak_target.exists()
+    store = TapeStore(str(db))
+    assert store.list_branches(run_id) == []
+    store.close()
+
+
+class _LoopbackModel(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["content-length"]))
+        body = make_text_response("REMOTE SUCCESS")
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def test_confined_fork_records_a_live_tail_from_a_host_allowed_by_name(monkeypatch):
+    """The real SDK and a real HTTP transport against a loopback server
+    (tracefork-68m.15). The server handles requests on its own single thread,
+    started before the guard."""
+    server = HTTPServer(("127.0.0.1", 0), _LoopbackModel)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://localhost:{server.server_port}")
+    try:
+        branch = ForkEngine.fork(
+            _record_clean_tape(),
+            BranchSpec(divergence_step=0, mutated_response=make_text_response("ok")),
+            synthetic_agent,
+            confinement=ConfinementSpec(allowed_hosts=("localhost",)),
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert branch.tail_recorded == 1
