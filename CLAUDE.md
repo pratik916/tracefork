@@ -982,8 +982,9 @@ The product lives in `src/tracefork/`:
   `langchain.py` (`ChatOpenAI`/`ChatAnthropic` + a tape-backed LangGraph
   checkpointer), `openai_agents.py` (defensive client-attribute injection +
   `agents.set_default_openai_client()` + a `TracingProcessor`),
-  `crewai.py` (LiteLLM's `client_session`/`aclient_session` — CrewAI's actual httpx
-  chokepoint — + a `crewai_event_bus` listener), `autogen.py` (defensive
+  `crewai.py` (LiteLLM's `client_session`/`aclient_session`, flushing LiteLLM's cached
+  clients at bind; only LiteLLM's OpenAI/Azure paths read them, and CrewAI's native providers
+  bypass LiteLLM unless the `LLM` has `is_litellm=True` — + a `crewai_event_bus` listener), `autogen.py` (defensive
   client-attribute injection + an `InterventionHandler` message-level seam), and
   `adk.py` (Google ADK: candidate-path injection into the `google-genai`
   `BaseApiClient`'s private `_httpx_client`/`_async_httpx_client` — reached

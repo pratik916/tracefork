@@ -13,7 +13,14 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   module itself (or a duck-typed stand-in exposing ``completion``/
   ``acompletion`` — used only to confirm the target looks like litellm before
   mutating it — plus assignable ``client_session``/``aclient_session``
-  attributes); ``bind`` never imports ``litellm`` itself.
+  attributes); ``bind`` never imports ``litellm`` itself. It also flushes
+  litellm's client cache, so a client built before ``bind`` is not reused.
+
+  **Limits.** Only calls that go through litellm are captured. CrewAI 1.x sends
+  ``LLM(model="gpt-4o")`` through its own native provider class, which ``bind``
+  does not touch, so it reaches the live API even in replay: construct the LLM
+  with ``is_litellm=True``. Within litellm, only the OpenAI and Azure paths read
+  ``client_session``/``aclient_session``; other providers are not captured.
 * **``on_step`` / ``make_event_listener``** turn ``crewai_event_bus`` events
   (crew/agent/task/tool/LLM-call boundaries) into neutral ``Step``s. The event
   bus is OBSERVER-ONLY here — it feeds the step-DAG, never a second capture
@@ -25,11 +32,11 @@ structure, not a verified tree) and does not handle error events. Start and end
 events are paired by ``_EventPairer``; ``TraceforkCrewEventCore`` and its
 ``on_step`` dict dispatch take explicit ``id``/``parent_id`` events instead.
 
-``crewai`` is OPTIONAL (the ``crewai`` extra, which pulls in ``litellm``
-transitively). Nothing here imports it at module load: the availability guard
-and ``make_event_listener`` are the only places a real import happens, so
-``import tracefork`` and the whole offline test suite run with it NOT
-installed.
+``crewai`` is OPTIONAL, and on its own does not install ``litellm``; tracefork's
+``crewai`` extra asks for ``crewai[litellm]``. Nothing here imports it at module
+load: the availability guard and ``make_event_listener`` are the only places a
+real import happens, so ``import tracefork`` and the whole offline test suite run
+with it NOT installed.
 """
 
 from __future__ import annotations
@@ -379,6 +386,11 @@ class CrewAIAdapter(BaseFrameworkAdapter):
 
         injected: list[str] = []
         if looks_like_litellm:
+            # litellm caches its provider clients under a key that ignores
+            # client_session: one built before this bind would keep being used.
+            cache = getattr(target, "in_memory_llm_clients_cache", None)
+            if cache is not None:
+                cache.flush_cache()
             target.client_session = sync_client
             target.aclient_session = async_client
             injected = ["client_session", "aclient_session"]

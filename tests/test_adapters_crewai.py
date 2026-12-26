@@ -9,6 +9,9 @@ and the availability guards — is driven here with synthetic objects (``bind``
 never imports ``litellm`` or ``crewai`` at all; it is duck-typed).
 """
 
+import asyncio
+import json
+import socket
 import types
 import uuid
 
@@ -50,6 +53,22 @@ def test_bind_injects_client_session_attrs():
         assert litellm.aclient_session is result.http_async_client
         assert result.notes == ""
         assert isinstance(result.transport, TraceforkTransport)
+    finally:
+        adapter.teardown()
+
+
+def test_bind_flushes_litellms_cached_clients():
+    """litellm caches provider clients under a key that ignores client_session, so
+    one built before bind would keep being used, live, during replay."""
+    flushed = []
+    litellm = _fake_litellm_module()
+    litellm.in_memory_llm_clients_cache = types.SimpleNamespace(
+        flush_cache=lambda: flushed.append(True)
+    )
+    adapter = CrewAIAdapter()
+    adapter.bind(litellm, Tape(), mode="replay", patch_uuid=False)
+    try:
+        assert flushed == [True]
     finally:
         adapter.teardown()
 
@@ -328,3 +347,159 @@ def test_real_listener_records_llm_and_tool_outputs():
             if future is not None:
                 future.result(timeout=10)
     assert [(s.kind, s.outputs) for s in listener.dag] == [("llm", "yo"), ("tool", "OUT")]
+
+
+# ── real litellm through bind (sockets refused) ──────────────────────────────
+
+
+def _completion(text):
+    return json.dumps(
+        {
+            "id": "c",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": text},
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    ).encode()
+
+
+class _AnyRequestMatcher:
+    """Matches any request, for runs whose body the framework composes itself."""
+
+    name = "any"
+
+    def stored_request(self, request):
+        return request.content
+
+    def stored_fingerprint(self, request_bytes):
+        return "x"
+
+    def live_fingerprint(self, request):
+        return "x"
+
+
+@pytest.fixture
+def real_litellm(monkeypatch):
+    """The real litellm with telemetry off, no sockets, and its globals restored."""
+    for name, value in (
+        # importing litellm otherwise fetches a price map from GitHub
+        ("LITELLM_LOCAL_MODEL_COST_MAP", "True"),
+        ("CREWAI_DISABLE_TELEMETRY", "true"),
+        ("CREWAI_TRACING_ENABLED", "false"),
+        ("OTEL_SDK_DISABLED", "true"),
+        ("OPENAI_API_KEY", "placeholder"),
+    ):
+        monkeypatch.setenv(name, value)
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    attempts = []
+
+    def refuse(*args, **kwargs):
+        attempts.append(args)
+        raise OSError("network is blocked in this test")
+
+    connect = socket.socket.connect
+
+    def guarded_connect(sock, address):
+        if sock.family == socket.AF_UNIX:  # asyncio's own self-pipe
+            return connect(sock, address)
+        return refuse(address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    litellm = pytest.importorskip("litellm")
+    monkeypatch.setattr(litellm, "client_session", None)
+    monkeypatch.setattr(litellm, "aclient_session", None)
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield litellm
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    assert attempts == []
+
+
+def _upstream_sessions(litellm, text):
+    """Point litellm at an in-process upstream that answers ``text``."""
+    import httpx
+
+    def handle(request):
+        return httpx.Response(
+            200, content=_completion(text), headers={"content-type": "application/json"}
+        )
+
+    litellm.client_session = httpx.Client(transport=httpx.MockTransport(handle))
+    litellm.aclient_session = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+@pytest.mark.parametrize("used_before_bind", [False, True], ids=["fresh", "used-before-bind"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_real_litellm_records_and_replays_through_bind(real_litellm, is_async, used_before_bind):
+    pytest.importorskip("crewai")
+    from crewai import LLM
+
+    async def session():
+        llm = LLM(model="gpt-4o", is_litellm=True)
+
+        async def ask():
+            return await llm.acall("hi") if is_async else llm.call("hi")
+
+        tape = Tape()
+        _upstream_sessions(real_litellm, "from the tape")
+        adapter = CrewAIAdapter()
+        adapter.bind(real_litellm, tape, mode="record", patch_uuid=False)
+        assert await ask() == "from the tape"
+        adapter.teardown()
+
+        real_litellm.client_session = real_litellm.aclient_session = None
+        real_litellm.in_memory_llm_clients_cache.flush_cache()
+        if used_before_bind:
+            _upstream_sessions(real_litellm, "live")
+            assert await ask() == "live"
+
+        result = adapter.bind(real_litellm, tape, mode="replay", patch_uuid=False)
+        try:
+            assert await ask() == "from the tape"
+            transport = result.async_transport if is_async else result.transport
+            assert transport.matched == 1
+        finally:
+            adapter.teardown()
+
+    asyncio.run(session())
+
+
+def test_real_crew_replays_and_every_step_has_outputs(real_litellm):
+    pytest.importorskip("crewai")
+    from crewai import LLM, Agent, Crew, Task
+    from crewai.events import crewai_event_bus
+
+    tape = Tape()
+    for _ in range(2):
+        tape.append_exchange(b"x", _completion("Final Answer: tape says hi"))
+    adapter = CrewAIAdapter()
+    with crewai_event_bus.scoped_handlers():
+        listener = make_event_listener()
+        result = adapter.bind(
+            real_litellm, tape, mode="replay", patch_uuid=False, matcher=_AnyRequestMatcher()
+        )
+        try:
+            agent = Agent(
+                role="r", goal="g", backstory="b", llm=LLM(model="gpt-4o", is_litellm=True)
+            )
+            tasks = [
+                Task(description=name, expected_output="x", agent=agent) for name in ("d1", "d2")
+            ]
+            assert str(Crew(agents=[agent], tasks=tasks).kickoff()) == "tape says hi"
+            crewai_event_bus.flush()
+        finally:
+            adapter.teardown()
+    assert result.transport.matched == 2
+    steps = list(listener.dag)
+    assert sorted(s.kind for s in steps) == ["agent", "agent", "crew", "llm", "llm", "task", "task"]
+    assert [s.kind for s in steps if s.outputs is None] == []

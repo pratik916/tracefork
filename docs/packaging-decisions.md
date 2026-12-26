@@ -117,8 +117,8 @@ frameworks = ["langchain-core>=1.4", "langchain-openai>=1.3", "langchain-anthrop
 # exception). Each cap is a hint, NOT a guard — CI-against-latest is the guard.
 # TODO(caps): test newest major each release and widen.
 openai-agents = ["openai-agents>=0.10,<1"]   # 0.x pre-stable API
-autogen       = ["autogen-core>=0.7,<1", "autogen-ext>=0.7,<1"]  # experimental rewrite
-crewai        = ["crewai>=1.0,<2"]           # hooks LiteLLM private client_session
+autogen       = ["autogen-core>=0.7,<1", "autogen-ext[openai]>=0.7,<1"]  # experimental rewrite
+crewai        = ["crewai[litellm]>=1.0,<2"]  # hooks LiteLLM client_session
 adk           = ["google-adk>=2.3,<3"]       # stable but fast-major + internal coupling
 
 # curated convenience extra — self-referential, deliberately EXCLUDES the

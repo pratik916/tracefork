@@ -8,6 +8,7 @@ bound httpx2 transport, the neutral intervention core, the event dispatch, and
 the availability guards — is driven here with synthetic objects.
 """
 
+import socket
 import uuid
 
 import pytest
@@ -21,7 +22,7 @@ from tracefork.adapters.autogen import (
 )
 from tracefork.nondet import DivergenceError, ReplayNondet
 from tracefork.tape import Tape
-from tracefork.transport import TraceforkTransport
+from tracefork.transport import AsyncTraceforkTransport, TraceforkTransport
 
 # ── fake model client (mimics OpenAIChatCompletionClient's client shape) ────────
 
@@ -220,3 +221,59 @@ async def test_intervention_handler_forwards_to_core_with_real_autogen():
     result = await handler.on_send("hi", **kwargs)  # pragma: no cover
     assert result == "hi"  # pragma: no cover
     assert len(handler.dag) == 1  # pragma: no cover
+
+
+async def test_real_openai_client_replays_a_tape_through_bind(monkeypatch):
+    pytest.importorskip("autogen_ext.models.openai")
+    import httpx
+    from autogen_core.models import UserMessage
+    from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+    body = {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "from the tape"},
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+    def client(**kwargs):
+        return OpenAIChatCompletionClient(
+            model="gpt-4o", api_key="placeholder", max_retries=0, **kwargs
+        )
+
+    async def ask(c):
+        return (await c.create([UserMessage(content="hi", source="u")])).content
+
+    attempts = []
+
+    def refuse(*args, **kwargs):
+        attempts.append(args)
+        raise OSError("network is blocked in this test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    # Recorded with the transport itself: the adapter's record bind is not used here.
+    tape = Tape()
+    upstream = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    recording = AsyncTraceforkTransport("record", tape, upstream, response_cls=httpx.Response)
+    assert await ask(client(http_client=httpx.AsyncClient(transport=recording))) == "from the tape"
+
+    target = client()
+    adapter = AutoGenAdapter()
+    result = adapter.bind(target, tape, mode="replay", patch_uuid=False)
+    try:
+        assert result.injected_fields
+        assert await ask(target) == "from the tape"
+        assert result.async_transport.matched == 1
+        assert attempts == []
+    finally:
+        adapter.teardown()
