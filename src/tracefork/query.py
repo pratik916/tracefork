@@ -24,7 +24,8 @@ Grammar (one verb per line):
   closure of responsible edges (``store.causal_closure``).
 * ``tree <run_id>`` — ``run_id``'s direct branches (``store.list_branches``).
 
-`QueryError` wraps bad syntax, an out-of-range step, an unknown verb, or a
+`QueryError` wraps bad syntax, an out-of-range step, an unknown verb, a branch
+of another run (`diff.DiffInputError`), or a
 `KeyError` from `store.load_tape`/`load_branch` (the existing not-found
 convention) re-raised with the same message rather than propagated raw.
 
@@ -36,10 +37,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .diff import branch_diff, tape_diff
+from .diff import DiffInputError, branch_diff, require_branch_of, tape_diff
 from .errors import TraceforkError
 from .report import _tape_to_data
 from .store import ForkPointDriftError
+from .tape import CorruptTapeError
 
 if TYPE_CHECKING:
     from .diff import RangeDiff, StepDiff
@@ -122,13 +124,17 @@ def format_diff(store: TapeStore, id_a: str, id_b: str, *, step: int | None = No
             tape_b = store.load_tape(id_b)
         except KeyError as exc:
             raise QueryError(str(exc)) from exc
-        step_diffs = (tape_diff(tape_a, tape_b, step),)
+        try:
+            step_diffs = (tape_diff(tape_a, tape_b, step),)
+        except DiffInputError as exc:
+            raise QueryError(str(exc)) from exc
         heading = f"diff {id_a} {id_b} --step {step}"
     else:
         try:
             parent_tape = store.load_tape(id_a)
             branch_row = store.load_branch(id_b)
-        except (KeyError, ForkPointDriftError) as exc:
+            require_branch_of(branch_row, id_a)
+        except (KeyError, ForkPointDriftError, DiffInputError) as exc:
             raise QueryError(str(exc)) from exc
         range_diff: RangeDiff = branch_diff(
             parent_tape,
@@ -193,6 +199,15 @@ def format_tree(store: TapeStore, run_id: str) -> str:
 
 
 def dispatch(store: TapeStore, line: str) -> str:
+    """Run one query-language ``line`` (see `_route`). A damaged tape is a
+    `QueryError` too, so one bad row does not end a REPL session."""
+    try:
+        return _route(store, line)
+    except CorruptTapeError as exc:
+        raise QueryError(f"a tape this query needs is damaged: {exc}") from exc
+
+
+def _route(store: TapeStore, line: str) -> str:
     """Parse one query-language ``line`` and route it to the matching
     ``format_*`` function above.
 

@@ -20,16 +20,21 @@ an unset variable (`None`) round-trip distinctly from an empty-string value,
 the replayed call asks for the SAME variable the tape recorded (a stronger
 check than clock/uuid/random need, since only `get_env` and `read_file` take
 an argument), and POSIX environment values structurally cannot contain a NUL
-byte, so the encoding is lossless and collision-free.
+byte, so the encoding is lossless and collision-free. A name or value that is not UTF-8
+(Python holds those bytes as lone surrogates, which cannot be hashed or saved
+as text) is stored as ``"2\0"`` plus a JSON ``[name, value]`` pair instead;
+every UTF-8 draw keeps the form above, byte for byte.
 
 `read_file(path)` virtualizes reading a small file mid-run — config/state an
-agent reads, not bulk blobs. `RecordingNondet` pre-checks
-`os.path.getsize(path)` against a `max_read_file_bytes` cap
-(`DEFAULT_MAX_READ_FILE_BYTES`, 256 KiB, overridable via the constructor)
-*before* touching the file at all: over cap raises `ReadFileTooLargeError`
-and appends nothing to `draws` — no partial/truncated draw ever lands on the
-tape; fail loud, never silently truncate. Within cap, it reads the real
-bytes and logs a JSON envelope (`path`, `size`, `sha256`, `content_b64`,
+agent reads, not bulk blobs. `RecordingNondet` opens the path without
+blocking and checks the open descriptor: anything but a regular file (a FIFO,
+device or socket) raises `ReadFileNotRegularError`, and a file over the
+`max_read_file_bytes` cap (`DEFAULT_MAX_READ_FILE_BYTES`, 256 KiB,
+overridable via the constructor) raises `ReadFileTooLargeError`. The read
+itself is bounded to one byte past the cap, so a stale reported size cannot
+get round it. Every refusal appends nothing to `draws` — no partial or
+truncated draw ever lands on the tape. Within the cap, it
+logs a JSON envelope (`path`, `size`, `sha256`, `content_b64`,
 `sort_keys=True`) so `ReplayNondet.read_file` can additionally assert the
 replayed call's `path` matches the recorded one (a stronger check than
 clock/uuid/random allow) before returning the exact decoded bytes, touching
@@ -93,6 +98,7 @@ import hashlib
 import json
 import os
 import random
+import stat
 import sys
 import uuid
 from collections.abc import Callable, Mapping
@@ -104,6 +110,7 @@ from .errors import TraceforkError
 __all__ = [
     "DEFAULT_MAX_READ_FILE_BYTES",
     "DivergenceError",
+    "ReadFileNotRegularError",
     "ReadFileTooLargeError",
     "find_divergence",
     "NondetSource",
@@ -137,6 +144,37 @@ class ReadFileTooLargeError(RuntimeError, TraceforkError):
     """Raised by `RecordingNondet.read_file` when the target file exceeds
     `max_read_file_bytes` -- raised BEFORE any read or draw append, so no
     partial/truncated draw ever lands on the tape."""
+
+
+class ReadFileNotRegularError(RuntimeError, TraceforkError):
+    """Raised by `RecordingNondet.read_file` for a FIFO, device or socket, which
+    has no size to check and may never end."""
+
+
+def _pack_env(name: str, value: str | None) -> str:
+    """The stored form of an env draw. A non-UTF-8 name or value (POSIX bytes that
+    Python holds as lone surrogates) cannot be hashed or saved as text, so it
+    uses flag "2" and JSON, which escapes them losslessly."""
+    packed = f"{'0' if value is None else '1'}\0{name}\0{value or ''}"
+    try:
+        packed.encode()
+    except UnicodeEncodeError:
+        return "2\0" + json.dumps([name, value])
+    return packed
+
+
+def _unpack_env(packed: str) -> tuple[str, str | None]:
+    flag, rest = packed.split("\0", 1)
+    if flag == "2":
+        name, value = json.loads(rest)
+        return name, value
+    name, value = rest.split("\0", 1)
+    return name, value if flag == "1" else None
+
+
+def _open_nonblocking(path: str, flags: int) -> int:
+    # Opening a FIFO without O_NONBLOCK waits for a writer. No effect on a file.
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
 
 
 def find_divergence(exc: BaseException | None) -> DivergenceError | None:
@@ -213,30 +251,37 @@ class RecordingNondet:
         # `name` alongside lets ReplayNondet assert it's replaying the SAME
         # variable the tape recorded. POSIX env values can't contain a NUL
         # byte, so this is lossless and collision-free.
-        flag = "1" if v is not None else "0"
         # Redaction (if wired) only ever transforms the STORED value half --
         # never `flag`/`name`, so the round-trip/name-assertion properties
         # above are untouched. The value returned to the live caller (below)
         # is always the real one; only what lands in `draws` is redacted.
-        stored_value = v if v is not None else ""
+        stored_value = v
         if v is not None and self._redact_fn is not None:
-            stored_value = self._redact_fn(stored_value.encode()).decode("utf-8")
-        self.draws.append(("env", f"{flag}\0{name}\0{stored_value}"))
+            raw = v.encode("utf-8", "surrogateescape")
+            stored_value = self._redact_fn(raw).decode("utf-8", "surrogateescape")
+        self.draws.append(("env", _pack_env(name, stored_value)))
         return v
 
     def read_file(self, path: str) -> bytes:
         # Pre-check the size BEFORE any read or draw append -- a file over
         # cap raises immediately, with no partial/truncated draw ever landing
         # on the tape.
-        size = os.path.getsize(path)
-        if size > self._max_read_file_bytes:
+        cap = self._max_read_file_bytes
+        with open(path, "rb", opener=_open_nonblocking) as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ReadFileNotRegularError(f"read_file: {path!r} is not a regular file")
+            size = info.st_size
+            data = b""
+            if size <= cap:
+                # The reported size can be stale (a growing file) or 0 (/proc).
+                data = f.read(cap + 1)
+                size = len(data)
+        if size > cap:
             raise ReadFileTooLargeError(
-                f"read_file: {path!r} is {size} bytes, exceeding the "
-                f"{self._max_read_file_bytes}-byte cap -- refusing to record "
-                "a partial/truncated draw"
+                f"read_file: {path!r} is at least {size} bytes, exceeding the "
+                f"{cap}-byte cap -- refusing to record a partial/truncated draw"
             )
-        with open(path, "rb") as f:
-            data = f.read()
         # Redaction (if wired) only ever transforms the STORED envelope --
         # size/sha256/content_b64 are recomputed over the redacted bytes so
         # the envelope stays internally self-consistent (sha256 always
@@ -299,13 +344,13 @@ class ReplayNondet:
 
     def get_env(self, name: str, default: str | None = None) -> str | None:
         packed = self._next("env")
-        flag, rec_name, value = packed.split("\0", 2)
+        rec_name, value = _unpack_env(packed)
         if rec_name != name:
             raise DivergenceError(
                 f"draw #{self._i - 1}: replay asked for env var {name!r}, "
                 f"tape recorded {rec_name!r}"
             )
-        return value if flag == "1" else None
+        return value
 
     def read_file(self, path: str) -> bytes:
         packed = self._next("read_file")

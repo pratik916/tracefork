@@ -31,7 +31,7 @@ For context when assessing impact, here's how tracefork is actually built:
   pickle.** `Tape.to_bytes()` (`src/tracefork/tape.py`) serializes to a magic marker, a
   `uint16` format version, a plain-JSON header (agent name, draws, exchange hash pairs,
   blob-hash order), then each unique request/response blob zstd-compressed and
-  content-addressed by sha256 (`_encode_v7`, `src/tracefork/tape.py`). There is no
+  content-addressed by sha256 (`_encode_v8`, `src/tracefork/tape.py`). There is no
   base64 in the current format (earlier releases
   used a JSON + base64 encoding; `from_bytes` still reads it for backward compatibility, but
   nothing produced today writes it). Because none of this is pickle or any other
@@ -106,6 +106,13 @@ the extent described here:
 - **No guaranteed bit-exact replay from an untrusted tape.** A tape someone else recorded
   reflects whatever the recorder chose not to redact; nothing about loading it is unsafe, but
   don't assume its content is what you'd have recorded yourself.
+- **Blob hashes detect damage, not forgery.** Every load path (`Tape.load`, `Tape.from_bytes`,
+  and so the store and `bundle-import`) checks each decompressed request, response and tool blob
+  against the sha256 it is stored under and raises `CorruptTapeError` on a mismatch. That catches
+  corruption and casual edits. It does not stop someone who recomputes the hashes, and it does
+  not cover draws, exchange order, response status or other metadata, or the rows of an
+  unfinished checkpoint. Only a digest you keep elsewhere does (`replay --check`, a branch's
+  `parent_tape_digest`, an eval's `tape_digest`). `bundle-export` copies rows without checking.
 - **Decompression is not size-capped.** `Tape.from_bytes`/`Tape.load` decompress each blob via
   `zstandard.ZstdDecompressor().decompress(...)` (`src/tracefork/tape.py`) with no
   `max_output_size` argument. A maliciously crafted small tape or bundle could decompress to a

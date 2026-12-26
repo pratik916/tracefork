@@ -281,3 +281,173 @@ def test_bundle_import_cli_reports_drift_cleanly(tmp_path):
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)
     assert "drifted" in result.output
+
+
+# ── export never overwrites or half-writes an existing output ────────────────
+
+
+def _cli_export(source, run_id, output):
+    return CliRunner().invoke(
+        app, ["bundle-export", run_id, "--store", str(source), "-o", str(output)]
+    )
+
+
+def _assert_refused(tmp_path, output) -> None:
+    before = output.read_bytes()
+    result = _cli_export(tmp_path / "store.db", "run-a", output)
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert str(output) in result.output
+    assert output.read_bytes() == before
+
+
+def _sql(db_path, statement: str) -> None:
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(statement)
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_export_refuses_a_store_with_the_same_run_id_and_other_content(tmp_path):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    victim = tmp_path / "victim.db"
+    store = TapeStore(str(victim))
+    store.save_tape(_tape("victim"), run_id="run-a")
+    digest = store.load_tape("run-a").digest()
+    store.close()
+
+    _assert_refused(tmp_path, victim)
+
+    store = TapeStore(str(victim))
+    try:
+        assert store.load_tape("run-a").digest() == digest
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("case", ["other-run", "no-rows", "text-file"])
+def test_export_refuses_unrelated_existing_files(tmp_path, case):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    output = tmp_path / "output.db"
+    if case == "text-file":
+        output.write_text("important notes, not a database\n" * 200)
+    else:
+        store = TapeStore(str(output))
+        if case == "other-run":
+            store.save_tape(_tape("other"), run_id="other")
+        store.close()
+
+    _assert_refused(tmp_path, output)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO tapes VALUES('extra', 'a', x'00', '')",
+        "DELETE FROM branches WHERE mutation_desc='mutation two'",
+        "UPDATE branches SET confinement_tier='x'",
+        "INSERT INTO sessions VALUES('s', 'run-a', '')",
+        "INSERT INTO causal_edges(edge_id, run_id, step_index, method, created_at) "
+        "VALUES('e', 'run-a', 0, 'blame', '')",
+    ],
+    ids=["superset", "missing-branch", "branch-metadata", "session", "causal-edge"],
+)
+def test_export_refuses_a_bundle_that_is_not_exactly_this_one(tmp_path, statement):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    output = tmp_path / "bundle.db"
+    assert _cli_export(tmp_path / "store.db", "run-a", output).exit_code == 0
+    _sql(output, statement)
+
+    _assert_refused(tmp_path, output)
+
+
+def test_repeating_an_identical_export_is_a_no_op(tmp_path):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    output = tmp_path / "bundle.db"
+    assert _cli_export(tmp_path / "store.db", "run-a", output).exit_code == 0
+    before = output.read_bytes()
+
+    again = _cli_export(tmp_path / "store.db", "run-a", output)
+    target = TapeStore(str(tmp_path / "target.db"))
+    import_bundle(target, str(output))
+    target.close()
+    after_import = _cli_export(tmp_path / "store.db", "run-a", output)
+
+    assert again.exit_code == 0, again.output
+    assert after_import.exit_code == 0, after_import.output
+    assert output.read_bytes() == before
+
+
+def test_export_leaves_only_the_bundle_file(tmp_path):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    assert _cli_export(tmp_path / "store.db", "run-a", out_dir / "b.db").exit_code == 0
+
+    assert [p.name for p in out_dir.iterdir()] == ["b.db"]
+
+
+def test_export_fills_a_zero_byte_output_and_keeps_its_mode(tmp_path):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    output = tmp_path / "bundle.db"
+    output.touch()
+    output.chmod(0o600)
+
+    assert _cli_export(tmp_path / "store.db", "run-a", output).exit_code == 0
+
+    assert output.stat().st_size > 0
+    assert output.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
+def test_export_refuses_a_leftover_sqlite_sidecar(tmp_path, suffix):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    output = tmp_path / "bundle.db"
+    sidecar = tmp_path / f"bundle.db{suffix}"
+    sidecar.write_bytes(b"leftover")
+
+    result = _cli_export(tmp_path / "store.db", "run-a", output)
+
+    assert result.exit_code == 1, result.output
+    assert not output.exists()
+    assert sidecar.read_bytes() == b"leftover"
+
+
+@pytest.mark.parametrize("case", ["directory", "missing-parent"])
+def test_export_to_an_unwritable_path_exits_one_without_a_traceback(tmp_path, case):
+    _seeded_store_with_branches(tmp_path)[0].close()
+    output = tmp_path if case == "directory" else tmp_path / "no" / "such" / "b.db"
+
+    result = _cli_export(tmp_path / "store.db", "run-a", output)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert str(output) in result.output
+    assert not (tmp_path / "no").exists()
+
+
+@pytest.mark.parametrize("zero_byte", [False, True], ids=["missing", "zero-byte"])
+def test_failed_export_leaves_no_partial_file(tmp_path, monkeypatch, zero_byte):
+    store, run_id, _ = _seeded_store_with_branches(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    output = out_dir / "bundle.db"
+    if zero_byte:
+        output.touch()
+
+    def boom(self, row):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(TapeStore, "install_raw_branch_row", boom)
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            export_bundle(store, run_id, str(output))
+    finally:
+        store.close()
+
+    assert [(p.name, p.stat().st_size) for p in out_dir.iterdir()] == (
+        [("bundle.db", 0)] if zero_byte else []
+    )

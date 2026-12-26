@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(2604 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(2885 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -30,7 +30,7 @@ live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (2604 tests)
+uv run pytest -q                     # full offline suite (2885 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -75,10 +75,12 @@ The product lives in `src/tracefork/`:
   `from uuid import uuid4` under those packages, and restores safely out of order. `get_env(name,
   default=None)` logs a NUL-joined `"{flag}\0{name}\0{value}"` string so an unset variable
   round-trips distinctly from `""` and `ReplayNondet.get_env` can assert the replayed call
-  names the SAME variable the tape recorded. `read_file(path)` pre-checks
-  `os.path.getsize` against a `max_read_file_bytes` cap (`DEFAULT_MAX_READ_FILE_BYTES`, 256
-  KiB) *before* touching the file — over-cap raises `ReadFileTooLargeError` with no
-  partial/truncated draw ever landing on the tape — then logs a JSON envelope
+  names the SAME variable the tape recorded. `read_file(path)` opens without
+  blocking and checks the descriptor: a FIFO, device or socket raises
+  `ReadFileNotRegularError`; over `max_read_file_bytes` (`DEFAULT_MAX_READ_FILE_BYTES`, 256
+  KiB) raises `ReadFileTooLargeError`, with the read itself bounded to one byte past the cap;
+  neither appends a draw. A non-UTF-8 env name or value is stored as `"2\0"` + JSON; UTF-8
+  env draws are unchanged. It then logs a JSON envelope
   (`path`/`size`/`sha256`/`content_b64`) so `ReplayNondet.read_file` can assert the same path
   and return the exact bytes with zero filesystem access on replay. Both `get_env` and
   `read_file` route the bytes about to be STORED (never what's handed back to the live
@@ -207,7 +209,12 @@ The product lives in `src/tracefork/`:
   `append_exchange` stores every request URL through `bare_url` (no userinfo, query or
   fragment); capture seams pass it through `redact.stored_url` first, which also runs the
   redactor's `request_filters` (`Redactor.apply_url`) for secrets in the path. Tapes
-  recorded earlier are not rewritten.
+  recorded earlier are not rewritten. Every decoder and `Tape.load` check each blob against its sha256 key
+  (`CorruptTapeError`, a `ValueError`; other decode failures of stored bytes raise it too,
+  `sqlite3` errors stay raw). The check catches damage, not someone who recomputes hashes,
+  and does not cover draws, order or metadata. `save` replaces the tables inside one
+  transaction and `load` reads one snapshot, so a failed save keeps the old tape. zstd
+  contexts are per thread (a shared one crashes the interpreter).
 - `tapequery.py` — `state_at(tape, n)`/`slice(tape, start, end)`: read-only views over
   `Tape.exchanges` only (not `tool_exchanges`/`async_batches`/`draws` — an honest, documented
   scope boundary, mirroring `checkpoint.py`'s precedent), decoding each exchange's
@@ -270,7 +277,11 @@ The product lives in `src/tracefork/`:
   in flight, never the already-recorded prefix. `recover_checkpoint(path)` returns
   `(tape, was_finalized)`: a mid-crash recovery is an honest linear prefix with
   `was_finalized=False`; a clean `finalize(tape)` writes the complete tape (draws
-  included) via `Tape.save` and flips `was_finalized=True`. Scoped to exchanges
+  included) in `Tape.save`'s layout and flips `was_finalized=True`, in one transaction.
+  A path holds one run: an unfinished recording with exchanges is refused
+  (`CheckpointInUseError`), a finalized or empty one is reset (its finished tape tables stay
+  until the new run finalizes), and a writer superseded on the same path raises on its next
+  write (a `writer` token in `checkpoint_meta`). Scoped to exchanges
   only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
   `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
   before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
@@ -343,8 +354,8 @@ The product lives in `src/tracefork/`:
   (every step from the first match onward matches, ruling out a coincidental single-step
   collision that immediately reverts). Raises `ValueError` for branches with different
   `divergence_step`s (no well-defined shared alignment) rather than silently comparing
-  misaligned offsets. `tracefork converge <branch_a> <branch_b>` is the CLI surface (exit 0
-  iff stable).
+  misaligned offsets (`diff.DiffInputError`). `tracefork converge <branch_a> <branch_b>` is
+  the CLI surface (exit 0 iff stable; both branches must share one parent run).
 - `diff.py` — generalized point-to-point / fork-branch diff, purely a
   sequence-of-steps orchestration layer on top of `divergence.py`'s existing
   single-step structural-diff primitive (`diff_json`/`diff_request_bytes`/
@@ -359,36 +370,48 @@ The product lives in `src/tracefork/`:
   shorter than the parent's tail) reports via `MISSING`, never a crash. CLI:
   `tracefork diff <parent_run_id> <branch_id>` (branch mode) or
   `<run_id_a> <run_id_b> --step N` (tape mode).
+  `DiffInputError` (a `TraceforkError` and `ValueError`) means the comparison is undefined: a
+  step outside both sides, a branch of another run, or misaligned siblings. The CLI and
+  `query` catch only that class, so programming errors still surface.
+  `require_branch_of(branch_row, run_id)` is the one ownership check (direct parent only, not
+  an ancestor; a promoted branch is a run under its `branch_id`), used by `diff`,
+  `conflicts`, `settlement-diff`, `converge` and `query diff`.
 - `effects.py` — `extract_effects(tape)` normalizes two independent "tool call" shapes
-  already on any tape — Anthropic `tool_use` content blocks in `Tape.exchanges` and
-  JSON-RPC `tools/call` frames in `Tape.tool_exchanges` — into one `Effect(source, index,
+  already on any tape — calls the model requested in `Tape.exchanges` and JSON-RPC
+  `tools/call` frames in `Tape.tool_exchanges` — into one `Effect(source, index,
   tool_name, resource)` shape, via a pluggable per-tool-name `EFFECT_EXTRACTOR_REGISTRY`/
   `register_effect_extractor()` (a plain dict, deliberately not `plugins.py`'s heavier
   entry-point `Registry`) falling back to a small key-probe (`path`/`file_path`/`url`/...)
-  then a canonical-JSON stringification. `diff_effects(tape_a, tape_b)` flags every
-  `(tool_name, resource)` pair touched by both sides as an `EffectOverlap` — a read-only
-  reviewer-sanity signal, no merge/apply logic. Needs no step-range slicing: pass a branch's
-  `delta_tape` directly (mirrors `diff.py`'s `Tape`-in-`Tape`-out contract). `tracefork
-  conflicts <parent> <branch_a> <branch_b>` is the CLI surface (exit 1 iff an overlap found).
+  then a canonical-JSON stringification. `recorded_tool_uses(tape)` reads Anthropic, OpenAI
+  Chat/Responses, Gemini and Bedrock responses, plain or streamed, splitting bodies with
+  `pricing._objects` (its `on_skip` reports dropped parts), and returns `(ToolUse,
+  UnreadableResponse)` tuples. A stream with no finish marker, a skipped part, or a call
+  whose arguments are not a JSON object is unreadable; partial arguments are never guessed;
+  error-status exchanges are skipped; provider-run tools are not reported.
+  `diff_effects(tape_a, tape_b)` flags every `(tool_name, resource)` pair touched by both
+  sides as an `EffectOverlap` and carries `unreadable_a`/`unreadable_b`/`inconclusive`. It
+  needs no step-range slicing: pass a branch's `delta_tape` directly. `tracefork conflicts
+  <parent> <branch_a> <branch_b>` is the CLI surface (exit 1 on overlap, 3 if none but
+  something was unreadable, else 0).
 - `settlement.py` — `branch_settlement_diff(parent_tape, branch, *, divergence_step=,
-  branch_digest=)` decodes a winning fork's post-divergence `delta_tape.tool_exchanges`
-  JSON-RPC frames into `SettlementOp`s (`tool_name`/`arguments`/`result`/`step_index`), then
-  `to_settlement_json()` renders them as an in-toto-Statement-shaped, digest-keyed
-  (`parent_tape_digest`+`branch_digest`) dict for an EXTERNAL apply/settlement layer to
-  consume — TraceFork itself never applies/settles anything, this is export-only. Takes
-  either a live `fork.Branch` or a store-reloaded plain `Tape` (mirrors `diff.py`'s
-  dual-input contract). Decodes frames inline rather than reusing `effects.py`'s `Effect`
-  shape on purpose: `Effect.resource` collapses arguments to one comparable string for
-  conflict-detection, while a `SettlementOp` needs the full `arguments`/`result` — same
-  underlying frames, two different shapes for two different jobs. `tracefork settlement-diff
-  <run_id> <branch_id>` is the CLI surface (always exits 0, an export not a gate).
+  branch_digest=)` turns a fork's post-divergence tail into two separate lists: `ops`
+  (`SettlementOp`, decoded from `delta_tape.tool_exchanges` JSON-RPC frames;
+  `result_recorded` is `False` with no `result`) and `requested_calls` (`RequestedCall`, from
+  `effects.recorded_tool_uses` — a request, never evidence of execution; `ForkEngine` records
+  no frames, so this is the usual case). A frame absorbs one matching request (same name and
+  arguments, or a `NativeToolSeam` `args`/`kwargs` frame carrying the same values).
+  `to_settlement_json()` renders them, plus `unreadable_responses`, as an
+  in-toto-Statement-shaped, digest-keyed (`parent_tape_digest`+`branch_digest`) dict for an
+  EXTERNAL apply/settlement layer — TraceFork itself never applies/settles anything. Takes
+  either a live `fork.Branch` or a store-reloaded plain `Tape`. `tracefork settlement-diff
+  <run_id> <branch_id>` is the CLI surface (exits 0 once exported, an export not a gate).
 - `query.py` — a small query-language layer (`state <run_id> <step>` / `diff <a> <b>
   [--step N]` / `causes <run_id> <step|--closure>` / `tree <run_id>`) adding ZERO new engine
   logic: `dispatch(store, line)` parses one line and calls straight through to
   already-shipped read primitives — `report._tape_to_data`, `diff.branch_diff`/
   `diff.tape_diff`, and `store.py`'s `causal_edges_for_run`/`cited_by`/`causal_closure`/
   `list_branches` — formatting their existing return shapes as text. `QueryError` wraps any
-  bad syntax/out-of-range step/unknown verb/unknown id into one clean, printable message,
+  bad syntax/out-of-range step/unknown verb/unknown id/branch of another run into one clean, printable message,
   never a raw `KeyError`/`ValueError`/`IndexError`. Pure string-returning function, no I/O,
   no `cmd`/`typer` import — `repl.py` (below) is the interactive wrapper.
 - `repl.py` — `QueryShell(cmd.Cmd)` is the thin, stdlib-only interactive loop over
@@ -429,12 +452,19 @@ The product lives in `src/tracefork/`:
   and deleted from the live `tapes` table — the order the live `branches` ->
   `tapes` foreign key requires — all inside one `BEGIN IMMEDIATE`/
   `_write_lock` transaction. `dry_run=True` computes the candidate set with
-  zero writes. Archived rows are never deleted by anything; `vacuum()` (surfaced as
+  zero writes: dry and real runs share one planning step inside the transaction. A tape that
+  belongs to a session (root or either end of a spawn edge) is never pruned, so a session can't
+  silently lose members; `PruneReport.skipped` (run_id -> reason, also unknown or
+  already-archived explicit ids) reports it, and no command deletes a session. The archive
+  tables have no primary key: a re-imported and re-pruned id keeps every distinct version
+  (compared on every stored column but `archived_at`, never `Tape.digest()`), and an older
+  keyed schema is rebuilt inside `prune()`'s write transaction, not on open. Archived rows are
+  never deleted by anything; `vacuum()` (surfaced as
   `tracefork prune --vacuum`, mutually exclusive with `--dry-run`) only compacts the free pages
   the live-table deletes left behind and returns `(size_before, size_after)`. `StorageBackend` is
   deliberately NOT extended with `prune` (kept `TapeStore`-only for now); the
   `tracefork prune` CLI command always exits 0 (a maintenance op, not a gate) except
-  for the `--dry-run`/`--vacuum` conflict, which exits 1.
+  for the `--dry-run`/`--vacuum` conflict and a missing or unreadable store, which exit 1.
   `save_blame_report`/`save_shapley_report` persist `blame.py`'s
   `FlipRateResult`/`ShapleyResult`s into a `causal_edges` table (upsert-by-
   replace on `edge_id=f"{run_id}:{step_index}:{method}"`, so a re-blame
@@ -479,9 +509,9 @@ The product lives in `src/tracefork/`:
   (write) are four more small `TapeStore`-only helpers, for `bundle.py`'s
   byte-for-byte export: the read pair returns a stored row's raw BLOB column
   exactly as stored (zero `Tape.from_bytes`/`to_bytes` decode-reencode); the
-  write pair is a plain `INSERT OR REPLACE` with no CAS guard, deliberately
-  not general-purpose (unlike `save_tape`/`save_branch`) — safe only because
-  `export_bundle` always points it at a fresh bundle file, never a live store.
+  write pair is a plain `INSERT` with no digest check, deliberately not
+  general-purpose (unlike `save_tape`/`save_branch`): `export_bundle` only
+  points it at a fresh bundle file, never a live store.
   The `branches` table also carries `fork.py`'s content-addressed
   `branch_digest` (a column + index; Branch/store-level metadata only, never
   fed into `Tape.digest()`), migrated onto a pre-existing `store.db` via a
@@ -533,7 +563,8 @@ The product lives in `src/tracefork/`:
   on), and flags the latest point as a `RegressionFlag` when its z-score against that step's
   own prior history (population mean/stdev, stdlib `statistics`) clears the threshold —
   skipped for too-little history or zero-variance history. `tracefork corpus-blame` is the
-  CLI surface (a diagnostic, always exits 0); `corpus_report_to_dict()`
+  CLI surface (a diagnostic: exits 0 whatever it finds, 1 for a missing or unreadable store);
+  `corpus_report_to_dict()`
   is the JSON view shared by `--output` and `server.py`'s `GET /api/corpus` (the `/runs` panel).
 - `cross_tape_blame.py` — deliberately NOT a joint cross-tape coalition-execution engine
   (that needs `fork.py`'s `CoalitionForkTransport` to relax its single-linear-causal-ordering
@@ -605,7 +636,10 @@ The product lives in `src/tracefork/`:
   format. `export_bundle(store, run_id, output_path)` copies `run_id` and its
   DIRECT branches (every column) byte-for-byte via `store.py`'s four raw-row
   helpers above — never a `Tape` decode/re-encode round trip, so the bundle's
-  bytes are identical to the source store's, not merely digest-equal.
+  bytes are identical to the source store's, not merely digest-equal. It never
+  overwrites: the output must be missing, zero bytes, or a database already holding exactly
+  these rows (left untouched), else `TapeConflictError`; it builds in a temporary directory
+  beside the output and renames into place, so a failure leaves no partial file.
   `import_bundle(target, bundle_path)` goes the other way through the
   EXISTING CAS-guarded `save_tape`/`save_branch` write path (never a raw
   `INSERT`), preserving each branch's id via `save_branch`'s new `branch_id=`
@@ -1075,6 +1109,12 @@ The product lives in `src/tracefork/`:
   clean-tree test and negative control are both in `tests/required_test_ids.txt`.
   Two known calls the scan does not see: `adapters/base.py`'s aliased `_uuid_module.uuid4()`
   step-id fallback, and `basis.py`'s `subprocess.run` (best-effort git SHA lookup).
+- `cli.py`'s storage errors: `_exit_on_storage_error` turns a damaged, truncated, foreign,
+  missing or unreadable tape or store into one line and exit 1, and leaves programming
+  errors their traceback. Commands open a store only through `_open_store_or_exit`, which
+  never creates one unless `create=True` (`bundle-import`; `serve` skips the check for a
+  missing path) and probes an existing file read-only first. `_StorageErrorGroup` covers
+  damage met later, only for errors raised inside `tape.py`/`store.py`.
 - `cli.py` — Typer entry point for all top-level commands: `replay`/`verify`/`fork`/
   `coalition-fork`/`diff`/`converge`/`conflicts`/`settlement-diff`/`report`/`receipt`/
   `release-receipt`/`serve`/`blame`/`tournament`/`validate`/`bench`/`export`/`ingest`/

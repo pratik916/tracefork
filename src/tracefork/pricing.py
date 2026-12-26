@@ -23,7 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -221,10 +221,11 @@ _USAGE_FIELDS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 
-def _objects(body: bytes) -> Iterator[Any]:
+def _objects(body: bytes, *, on_skip: Callable[[str], None] | None = None) -> Iterator[Any]:
     """The JSON objects in a response body: one document, a JSON array, AWS
     event-stream frames, or SSE ``data:`` lines. Unreadable parts are skipped,
-    so a truncated stream yields whatever arrived."""
+    so a truncated stream yields whatever arrived; `on_skip` is told why each
+    time one is."""
     try:
         document = json.loads(body)
     except (ValueError, RecursionError):
@@ -242,6 +243,8 @@ def _objects(body: bytes) -> Iterator[Any]:
                 if isinstance(event, dict) and isinstance(event.get("bytes"), str):
                     event = json.loads(base64.b64decode(event["bytes"]))
             except Exception:
+                if on_skip is not None:
+                    on_skip("unreadable event-stream frame")
                 return
             yield event
         return
@@ -249,9 +252,12 @@ def _objects(body: bytes) -> Iterator[Any]:
     # Not str.splitlines: it also breaks on U+2028 and U+0085, which JSON may hold.
     for line in re.split(rb"\r\n|\r|\n", body):
         if line.startswith(b"data:"):
+            data = line[len(b"data:") :]
             try:
-                yield json.loads(line[len(b"data:") :].decode(errors="replace"))
+                yield json.loads(data.decode(errors="replace"))
             except (ValueError, RecursionError):
+                if on_skip is not None and data.strip() not in (b"", b"[DONE]"):
+                    on_skip("unreadable stream data line")
                 continue
 
 

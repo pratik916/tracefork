@@ -1,49 +1,38 @@
-"""Settlement-adjacent diff export: a winning fork's tool-call side effects,
-rendered as a portable, framework-agnostic artifact for an external
-apply/settlement layer to consume.
+"""Settlement-adjacent diff export: the tool calls in a winning fork's
+post-divergence tail, rendered as a portable, framework-agnostic artifact for an
+external apply/settlement layer to consume.
 
-`fork.py`'s tail-record phase re-runs `agent_fn` fresh against a `delta_tape`
-that starts EMPTY (`Tape(boundary=..., agent_name=...)`, `tool_exchanges`
-defaulting to `[]`). If that tail-record `agent_fn` wires a `tools.py`
-`ToolTransport`/`ToolForkTransport`/`NativeToolSeam` onto that same
-`delta_tape`, every entry in `delta_tape.tool_exchanges` (a `list[tuple[bytes,
-bytes]]` of JSON-RPC request/response frame pairs, see `tape.py`) is, without
-further step-slicing, exactly this winning branch's own implied real-world
-side effects -- tool calls the parent tape never made.
+Two kinds of evidence are kept apart, because only one says a call ran:
 
-This module decodes those frames into `SettlementOp`s and renders them as
-`to_settlement_json`: an in-toto-Statement-shaped dict (`kind` +
-subject-by-digest + predicate) any external system's own apply/settlement
-layer can read and choose to act on for real. **TraceFork itself never
-applies/settles anything** -- this is export-only: a fork produces an
-analytic Branch/delta-tape, and there is no settlement/apply layer.
+* `ops` -- `tools/call` JSON-RPC frame pairs in `delta_tape.tool_exchanges`,
+  present when the tail-record `agent_fn` wired a `tools.py` `ToolTransport`/
+  `ToolForkTransport`/`NativeToolSeam` onto `delta_tape`. Each has the
+  recorded result (or `result_recorded: false`).
+* `requested_calls` -- tool calls the model asked for in `delta_tape.exchanges`
+  (`effects.recorded_tool_uses`) with no matching frame. `ForkEngine` records no
+  tool frames itself, so this is the usual case. A request is not evidence of
+  execution, and the list may name calls the agent never ran.
 
-Decoding is done INLINE here (`json.loads` on the request frame's
-`params.name`/`params.arguments`, `tools.py`'s own `decode_result` on the
-response frame) rather than through `effects.py`'s `extract_effects`. That
-module already landed (tracefork-bge.46) but its `Effect` shape resolves a
-tool's arguments down to one comparable `resource` STRING for cross-branch
-conflict-detection -- it deliberately never preserves the full `arguments`
-dict or the call's `result`, which is exactly what a `SettlementOp` needs to
-export. The two modules therefore normalize the SAME underlying
-`tools/call` JSON-RPC frames for two different shapes on purpose, not as
-duplicated logic pending a merge.
+`unreadable_responses` names the steps whose requests may be missing. None of
+this claims to be every real-world side effect of the branch.
+
+`to_settlement_json` renders an in-toto-Statement-shaped dict (`kind` +
+subject-by-digest + predicate). **TraceFork itself never applies/settles
+anything** -- this is export-only.
+
+Frames are decoded here rather than through `effects.py`'s `Effect` shape, which
+reduces arguments to one `resource` string and drops the result; an op needs
+both.
 
 `branch_settlement_diff(parent_tape, branch, *, divergence_step=None,
-branch_digest="")` follows `diff.py`'s dual-input contract: `branch` is
-either a live `fork.Branch` (its `.delta_tape`/`.divergence_step`/
-`.branch_digest` read directly) or a plain, store-reloaded `Tape` (a
-`ValueError` unless `divergence_step` is also passed; `branch_digest` may
-optionally be supplied too, since a bare `Tape` carries neither -- ignored
-when `branch` is a live `Branch`, whose own `.branch_digest` always wins).
-Either way this never touches a store or a run_id -- just `Tape` objects,
-ints, and strings.
+branch_digest="")` follows `diff.py`'s dual-input contract: `branch` is either a
+live `fork.Branch` (its `.delta_tape`/`.divergence_step`/`.branch_digest` read
+directly) or a plain, store-reloaded `Tape` (`divergence_step` then required;
+`branch_digest` optional). It never touches a store or a run_id -- checking that
+the branch belongs to `parent_tape` is the caller's job
+(`diff.require_branch_of`).
 
-Purely additive, read-only, offline/$0: only reads
-`delta_tape.tool_exchanges` and calls `parent_tape.digest()` /
-`Tape.digest()` methods that already exist. Zero-diff over
-`tape.py`/`fork.py`/`store.py`/`diff.py`/`effects.py` -- no new fields, no
-`digest()` changes, no existing caller touched.
+Read-only, offline/$0: only reads `delta_tape` and calls `parent_tape.digest()`.
 """
 
 from __future__ import annotations
@@ -52,6 +41,7 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .effects import ToolUse, UnreadableResponse, recorded_tool_uses
 from .tape import Tape
 from .tools import decode_result
 
@@ -60,6 +50,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SETTLEMENT_DIFF_KIND",
+    "RequestedCall",
     "SettlementDiff",
     "SettlementOp",
     "branch_settlement_diff",
@@ -91,6 +82,20 @@ class SettlementOp:
     arguments: dict[str, Any]
     result: Any
     step_index: int
+    #: `False` when the response frame has no `result` (e.g. a JSON-RPC error).
+    result_recorded: bool = True
+
+
+@dataclass(frozen=True)
+class RequestedCall:
+    """A tool call the model asked for in the branch tail, with no recorded
+    tool frame: not evidence that anything ran. `exchange_step` is the absolute
+    exchange step, as `diff.branch_diff` numbers it."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+    tool_use_id: str
+    exchange_step: int
 
 
 @dataclass(frozen=True)
@@ -102,12 +107,17 @@ class SettlementDiff:
     in-toto-Statement `subject` `to_settlement_json` renders. An empty
     `ops` tuple (no tool exchanges at all, or none that decoded as a
     `tools/call` frame) is a normal, valid diff, never an error.
+    `requested_calls` holds calls that have no frame, and
+    `unreadable_responses` (keyed by absolute exchange step) the responses
+    whose calls may be missing from it.
     """
 
     parent_tape_digest: str
     branch_digest: str
     divergence_step: int
     ops: tuple[SettlementOp, ...] = field(default_factory=tuple)
+    requested_calls: tuple[RequestedCall, ...] = ()
+    unreadable_responses: tuple[UnreadableResponse, ...] = ()
 
 
 def _decode_tool_frame(
@@ -133,12 +143,67 @@ def _decode_tool_frame(
     if not isinstance(arguments, dict):
         arguments = {}
     try:
-        result = decode_result(response_frame)
+        response = json.loads(response_frame)
     except (ValueError, UnicodeDecodeError):
-        result = None
+        response = None
+    recorded = isinstance(response, dict) and "result" in response
     return SettlementOp(
-        tool_name=tool_name, arguments=arguments, result=result, step_index=step_index
+        tool_name=tool_name,
+        arguments=arguments,
+        result=decode_result(response_frame) if recorded else None,
+        step_index=step_index,
+        result_recorded=recorded,
     )
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True)
+
+
+_EXACT, _IN_ORDER, _ANY_ORDER = 0, 1, 2
+
+
+def _match_rank(op: SettlementOp, use: ToolUse) -> int | None:
+    """How well a frame records the call `use` requested, lower is better:
+    equal arguments, or a `NativeToolSeam` frame (`{"args", "kwargs"}`) holding
+    the requested values, positional ones in the request's key order or not.
+    `None` is no match: a renamed tool (e.g. an `mcp__server__` prefix) is
+    therefore listed in both places."""
+    if op.tool_name != use.tool_name:
+        return None
+    if _canonical(op.arguments) == _canonical(use.arguments):
+        return _EXACT
+    args, kwargs = op.arguments.get("args"), op.arguments.get("kwargs")
+    if set(op.arguments) != {"args", "kwargs"}:
+        return None
+    if not isinstance(args, list) or not isinstance(kwargs, dict):
+        return None
+    rest = dict(use.arguments)
+    for key, value in kwargs.items():
+        if key not in rest or _canonical(rest.pop(key)) != _canonical(value):
+            return None
+    wanted, given = list(map(_canonical, rest.values())), list(map(_canonical, args))
+    if wanted == given:
+        return _IN_ORDER
+    return _ANY_ORDER if sorted(wanted) == sorted(given) else None
+
+
+def _without_recorded(ops: tuple[SettlementOp, ...], uses: tuple[ToolUse, ...]) -> list[ToolUse]:
+    """`uses` minus the ones a frame records; one frame accounts for at most one
+    request, best matches first. A frame that fits several different requests
+    equally loosely accounts for none, so nothing is dropped on a guess."""
+    pending, unmatched = list(uses), list(ops)
+    for rank in (_EXACT, _IN_ORDER, _ANY_ORDER):
+        still_unmatched = []
+        for op in unmatched:
+            fits = [i for i, use in enumerate(pending) if _match_rank(op, use) == rank]
+            distinct = {_canonical(pending[i].arguments) for i in fits}
+            if not fits or (rank == _ANY_ORDER and len(distinct) > 1):
+                still_unmatched.append(op)
+            else:
+                del pending[fits[0]]
+        unmatched = still_unmatched
+    return pending
 
 
 def branch_settlement_diff(
@@ -189,11 +254,19 @@ def branch_settlement_diff(
         if (op := _decode_tool_frame(request_frame, response_frame, i)) is not None
     )
 
+    uses, unreadable = recorded_tool_uses(delta_tape)
     return SettlementDiff(
         parent_tape_digest=parent_tape.digest(),
         branch_digest=resolved_branch_digest,
         divergence_step=d_step,
         ops=ops,
+        requested_calls=tuple(
+            RequestedCall(u.tool_name, u.arguments, u.tool_use_id, d_step + u.exchange_index)
+            for u in _without_recorded(ops, uses)
+        ),
+        unreadable_responses=tuple(
+            UnreadableResponse(d_step + u.exchange_index, u.reason) for u in unreadable
+        ),
     )
 
 
@@ -201,7 +274,8 @@ def to_settlement_json(diff: SettlementDiff) -> dict[str, Any]:
     """Render `diff` as a JSON-safe, in-toto-Statement-shaped dict: `kind`
     (`SETTLEMENT_DIFF_KIND`), a digest-keyed `subject` (`parent_tape_digest`
     + `branch_digest`), and a `predicate` carrying the fork's
-    `divergence_step` plus its ordered `ops` list. Every field round-trips
+    `divergence_step`, its ordered `ops`, the `requested_calls` that have no
+    recorded result, and any `unreadable_responses`. Every field round-trips
     losslessly through `json.dumps`/`json.loads` -- `arguments`/`result`
     are already JSON-safe (they came from `json.loads`-ing a recorded
     frame), so no further conversion is needed.
@@ -220,8 +294,23 @@ def to_settlement_json(diff: SettlementDiff) -> dict[str, Any]:
                     "arguments": op.arguments,
                     "result": op.result,
                     "step_index": op.step_index,
+                    "result_recorded": op.result_recorded,
                 }
                 for op in diff.ops
+            ],
+            "requested_calls": [
+                {
+                    "tool_name": call.tool_name,
+                    "arguments": call.arguments,
+                    "tool_use_id": call.tool_use_id,
+                    "exchange_step": call.exchange_step,
+                    "result_recorded": False,
+                }
+                for call in diff.requested_calls
+            ],
+            "unreadable_responses": [
+                {"exchange_step": u.exchange_index, "reason": u.reason}
+                for u in diff.unreadable_responses
             ],
         },
     }

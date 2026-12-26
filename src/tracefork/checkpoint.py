@@ -16,6 +16,14 @@ that never completed. ``recover_checkpoint`` returns that prefix alongside a
 ``was_finalized`` flag; a recovered-but-not-finalized tape is explicitly marked
 incomplete rather than silently treated as a clean, complete recording.
 
+**One run per file.** A path holding the exchanges of a recording that did not
+finish is refused (``CheckpointInUseError``) rather than mixed with a new run or
+overwritten; recover it first, or use another path. A finalized file, or one with
+no exchanges, is reset. The finished tape itself stays until the new run
+finalizes, so after a crash ``recover_checkpoint`` returns the new run while
+``Tape.load`` still returns the last completed one. A writer that another writer
+has replaced on the same path raises on its next write.
+
 The tape's ``provenance`` (matcher and redaction markers) and
 ``content_redacted`` flag are stored too (``mark_tape``), so a recovered tape is
 still refused by fork without its redactor, or shown as forensic-only.
@@ -25,7 +33,7 @@ still refused by fork without its redactor, or shown as forensic-only.
 boundary: a crash-recovered tape has an accurate exchange prefix but no draw log,
 so it is best used as forensic evidence of "how far did recording get" rather than
 a bit-exact-replayable artifact in its own right. A clean ``finalize()`` (normal,
-non-crash exit) writes the *complete* tape — draws included — via ``Tape.save``,
+non-crash exit) writes the *complete* tape — draws included — as ``Tape.save`` does,
 so a finalized checkpoint is exactly as replayable as any other saved tape.
 
 Usage::
@@ -47,6 +55,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 from typing import Any
 
@@ -56,6 +65,7 @@ from .tape import Tape, open_sqlite
 
 __all__ = [
     "CHECKPOINT_DIRS_ENV",
+    "CheckpointInUseError",
     "CheckpointPathNotAllowedError",
     "parse_checkpoint_dirs_env",
     "resolve_confined_checkpoint_path",
@@ -153,6 +163,10 @@ def resolve_confined_checkpoint_path(path: str, allowed_dirs: list[str]) -> str:
     )
 
 
+class CheckpointInUseError(RuntimeError, TraceforkError):
+    """The checkpoint path holds another run's unrecovered exchanges."""
+
+
 class CheckpointWriter:
     """Durably appends recorded exchanges to ``path`` one at a time.
 
@@ -162,10 +176,12 @@ class CheckpointWriter:
     record branch) proceeds, not just before the recording session ends.
 
     ``finalize(tape)`` is the clean-exit path: it writes the complete tape
-    (draws included) via ``Tape.save`` into the same file — under separate
-    table names, so it does not disturb the incremental log already written —
-    and marks the checkpoint ``was_finalized``. Call it once, after the
-    recording session completes normally.
+    (draws included) into the same file, in ``Tape.save``'s layout — under
+    separate table names, so it does not disturb the incremental log already
+    written — and marks the checkpoint ``was_finalized``, both in one
+    transaction. Call it once, after the recording session completes normally.
+
+    Raises ``CheckpointInUseError`` for a path holding an unfinished recording.
     """
 
     def __init__(
@@ -180,40 +196,65 @@ class CheckpointWriter:
         self._marked: tuple[dict[str, str], bool] | None = None
         # The next exchange's arrival ordinal, stashed by `mark_tape`.
         self._arrival: int | None = None
+        self._token = secrets.token_hex(8)
         con = open_sqlite(path)
         try:
             _ensure_schema(con)
-            # A reused path: a later run's arrivals sort after the earlier ones.
-            (last,) = con.execute("SELECT MAX(arrival) FROM checkpoint_exchanges").fetchone()
-            self._arrival_base: int = 0 if last is None else last + 1
             con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                "INSERT OR IGNORE INTO checkpoint_meta (key, value) VALUES ('agent_name', ?)",
-                (agent_name,),
-            )
-            con.execute(
-                "INSERT OR IGNORE INTO checkpoint_meta (key, value) VALUES ('boundary', ?)",
-                (boundary,),
-            )
-            con.execute(
-                "INSERT OR IGNORE INTO checkpoint_meta (key, value) VALUES ('was_finalized', '0')"
-            )
-            # Sticky: a reused path may still hold earlier redacted rows.
-            verb = "REPLACE" if content_redacted else "IGNORE"
-            con.execute(
-                f"INSERT OR {verb} INTO checkpoint_meta (key, value) "
-                "VALUES ('content_redacted', ?)",
-                (str(int(content_redacted)),),
+            meta = dict(con.execute("SELECT key, value FROM checkpoint_meta").fetchall())
+            (held,) = con.execute("SELECT COUNT(*) FROM checkpoint_exchanges").fetchone()
+            extra = 0
+            if meta.get("was_finalized") == "1" and "writer" not in meta:
+                # Before `writer` existed, a crashed run could add its rows to an
+                # already finalized file, and recovery never returned them.
+                has_tape = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+                ).fetchone()
+                count = "SELECT COUNT(*) FROM events WHERE kind = 'exchange'"
+                saved = con.execute(count).fetchone()[0] if has_tape else 0
+                extra = held - saved
+            if extra > 0:
+                raise CheckpointInUseError(
+                    f"checkpoint {path!r} holds {extra} exchange(s) from a later recording that "
+                    "did not finish, after the finished one; copy the file somewhere safe and "
+                    "use another path"
+                )
+            if held and meta.get("was_finalized") != "1":
+                raise CheckpointInUseError(
+                    f"checkpoint {path!r} holds {held} exchange(s) from a recording that did not "
+                    "finish; save them with recover_checkpoint() and delete the file, or use "
+                    "another path"
+                )
+            # `seq` is AUTOINCREMENT, so a live tail's position stays valid.
+            con.execute("DELETE FROM checkpoint_exchanges")
+            con.execute("DELETE FROM checkpoint_meta")
+            con.executemany(
+                "INSERT INTO checkpoint_meta (key, value) VALUES (?, ?)",
+                [
+                    ("agent_name", agent_name),
+                    ("boundary", boundary),
+                    ("was_finalized", "0"),
+                    ("content_redacted", str(int(content_redacted))),
+                    ("writer", self._token),
+                ],
             )
             con.execute("COMMIT")
         finally:
             con.close()
 
+    def _begin(self, con: sqlite3.Connection) -> None:
+        """Take the write lock and check that no later writer took the path over."""
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT value FROM checkpoint_meta WHERE key = 'writer'").fetchone()
+        if row is None or row[0] != self._token:
+            raise CheckpointInUseError(
+                f"checkpoint {self.path!r} was taken over by another recording"
+            )
+
     def mark_tape(self, tape: Tape) -> None:
         """Persist `tape`'s provenance and `content_redacted` so a recovered
         tape keeps them. The transports call this before `append_exchange` when
-        that is their `on_exchange` hook. Markers only accumulate: a reused path
-        may still hold earlier redacted rows.
+        that is their `on_exchange` hook. Markers only accumulate.
 
         Also stashes the just-appended exchange's arrival ordinal, keeping
         `append_exchange`'s two-argument hook signature."""
@@ -223,7 +264,7 @@ class CheckpointWriter:
             return
         con = open_sqlite(self.path)
         try:
-            con.execute("BEGIN IMMEDIATE")
+            self._begin(con)
             row = con.execute(
                 "SELECT value FROM checkpoint_meta WHERE key = 'provenance'"
             ).fetchone()
@@ -247,14 +288,10 @@ class CheckpointWriter:
         ``on_exchange`` hook to ``TraceforkTransport``/``AsyncTraceforkTransport``."""
         con = open_sqlite(self.path)
         try:
-            con.execute("BEGIN IMMEDIATE")
+            self._begin(con)
             con.execute(
                 "INSERT INTO checkpoint_exchanges (req, resp, arrival) VALUES (?, ?, ?)",
-                (
-                    request_body,
-                    response_body,
-                    None if self._arrival is None else self._arrival_base + self._arrival,
-                ),
+                (request_body, response_body, self._arrival),
             )
             self._arrival = None
             con.execute("COMMIT")
@@ -262,14 +299,13 @@ class CheckpointWriter:
             con.close()
 
     def finalize(self, tape: Tape) -> None:
-        """Write the complete ``tape`` (draws + exchanges + tool exchanges) via
-        ``Tape.save`` and mark this checkpoint ``was_finalized``. Call once, on
+        """Write the complete ``tape`` (draws + exchanges + tool exchanges) and
+        mark this checkpoint ``was_finalized``. Call once, on
         clean completion of the recording session this writer was backing."""
-        tape.save(self.path)
         con = open_sqlite(self.path)
         try:
-            _ensure_schema(con)
-            con.execute("BEGIN IMMEDIATE")
+            self._begin(con)
+            tape._write_tables(con)
             con.execute(
                 "INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES ('was_finalized', '1')"
             )
@@ -341,6 +377,7 @@ def recover_checkpoint(path: str) -> tuple[Tape, bool]:
     con = open_sqlite(path)
     try:
         _ensure_schema(con)
+        con.execute("BEGIN")  # one snapshot of the flag and the rows
         meta = dict(con.execute("SELECT key, value FROM checkpoint_meta").fetchall())
         was_finalized = meta.get("was_finalized") == "1"
         if was_finalized:

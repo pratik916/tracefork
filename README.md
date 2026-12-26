@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (2604 tests, $0)
+uv run pytest -q                       # full offline suite (2885 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -112,6 +112,12 @@ Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tourname
 (`ancestors`/`descendants`/`siblings`), and `session` (`create`, `spawn`, `show`, `board`, `cost`,
 `divergence`, `record`, `replay`, `fork`, `blame`, `cross-blame`, `chaos`, `serve`).
 Run `--help` on any command for details.
+
+`diff`, `conflicts` and `settlement-diff` refuse a branch that was forked from another run.
+`conflicts` reads plain and streamed tool calls, and exits 3 (not PASS) when it finds no overlap
+but could not read a response. `settlement-diff` lists calls the model asked for under
+`requested_calls`, apart from the `ops` that have a recorded tool frame: a request is not
+evidence that anything was executed.
 
 With `serve`, the `/runs` page also shows corpus-wide blame and can watch a recording in progress
 (`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`
@@ -246,7 +252,9 @@ contract between them.
   matches. A replay transport has no inner transport, so an unrecorded request is a hard
   error, never a silent network call.
 - **`tape.py`** — content-addressed (sha256) blobs + an ordered event log, persistable to
-  SQLite, with a hash-chain `digest()` fingerprint.
+  SQLite, with a hash-chain `digest()` fingerprint. Loading checks every blob against its
+  sha256, which catches damage and casual edits to request and response bodies, not an edit
+  that also recomputes the hashes.
 - **`nondet.py`** — `NondetSource` is the only way the agent gets time/ids/random;
   `RecordingNondet` logs draws, `ReplayNondet` serves them back, `DriftingNondet` is the
   negative control that must keep failing.
@@ -436,7 +444,7 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Trust receipt** (`tracefork receipt`) — an in-toto-shaped, JSON-safe evidence document +
   Shields.io badge, with absent evidence marked explicitly rather than defaulted to "verified."
 - **Prune / retention** (`tracefork prune`) — soft-archive-only tape retention (never a hard
-  delete).
+  delete; tapes that belong to a session are skipped and listed).
 - **Plugin API** — a `Registry` + entry-point loader for custom matchers/oracles/providers/
   serializers/adapters; nothing loads without explicit opt-in (for the CLI, naming entry points
   in `TRACEFORK_ALLOW_PLUGINS`). See
@@ -459,14 +467,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                2604 offline tests ($0, no key)
+tests/                2885 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 2604 offline tests
+uv run pytest -q                       # all 2885 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

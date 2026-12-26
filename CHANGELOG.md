@@ -44,6 +44,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Loading a tape verifies every blob against its sha256 and raises `CorruptTapeError`. This
+  detects corruption and casual edits, not someone who recomputes the hashes.
+- A failed `Tape.save` leaves the previous tape intact, and readers never see a partial one.
+  Loading tapes from several threads no longer crashes the interpreter.
+- A checkpoint path holding an unfinished recording is refused (`CheckpointInUseError`) instead
+  of mixing two runs.
+- `prune` skips runs that belong to a session and says so, instead of failing. Pruning a
+  re-imported run works, and every distinct archived version is kept (older stores are migrated
+  on the next prune).
+- `bundle-export` no longer writes into an existing file unless it already holds exactly that
+  bundle, so re-exporting to the same path after adding branches is refused.
+- `settlement-diff` lists the tool calls a forked branch requested under `requested_calls`,
+  marked as having no recorded result.
+- `conflicts` reads streamed and non-Anthropic tool calls, and exits 3 instead of printing PASS
+  when a response could not be fully read.
+- `diff`, `conflicts`, `settlement-diff`, `converge` and `query diff` refuse a branch forked from
+  another run; `diff --step` outside both tapes is an error instead of "identical".
+- Damaged, foreign, missing or unreadable tape and store files print one line and exit 1, and
+  read commands no longer create a missing store. `corpus-blame` and `prune` now exit 1 for one.
+- `read_file` draws refuse non-regular files and bound the read itself; non-UTF-8 environment
+  values can be saved and replayed.
 - Framework adapters no longer let a replay reach a live provider unnoticed. A replay `bind`
   that cannot take over the target's client raises `BindError` or `RuntimeError` instead of
   leaving a note. That covers wrapped models, LangChain models built with their own client, the

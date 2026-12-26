@@ -106,3 +106,10 @@ tests.test_cli_redacted::test_session_fork_refuses_an_assumed_redactor
 tests.test_cli_redacted::test_replay_check_fails_a_content_redacted_fixture
 tests.test_fork_endpoint::test_fork_409_for_an_unresolvable_matcher
 tests.test_redact::test_bedrock_stores_the_redacted_response_and_returns_the_raw_one
+
+# Damaged files: a tampered blob is rejected, a failed save keeps the previous
+# tape, and an unrecovered checkpoint is never reused.
+tests.test_tape_integrity::test_tampered_store_rows_are_rejected_and_fail_fsck
+tests.test_tape_integrity::test_importing_a_tampered_bundle_writes_nothing
+tests.test_tape_integrity::test_a_failed_save_leaves_the_previous_tape
+tests.test_checkpoint::test_reusing_an_unrecovered_checkpoint_path_is_refused
