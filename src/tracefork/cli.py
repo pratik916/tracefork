@@ -2269,6 +2269,10 @@ def prune(
     --older-than-days OR named by a repeatable --run-id; passing neither
     matches nothing. --dry-run previews the candidate set with zero writes.
 
+    A tape that belongs to a session is never archived (the session would lose
+    it, and no command deletes a session); it is listed as skipped with its
+    session ids, as is a --run-id that is unknown or already archived.
+
     --vacuum reclaims the disk space this soft-archiving otherwise leaves
     behind: SQLite frees a deleted row's pages *inside* the file for reuse
     but never shrinks the file itself without a real VACUUM. It runs
@@ -2308,7 +2312,8 @@ def prune(
     typer.echo(f"\n  tracefork {label}")
     typer.echo(f"  {'─' * 50}")
     if not report.tapes_archived:
-        typer.echo("  no candidates matched (nothing archived)")
+        none = "nothing archived"
+        typer.echo(f"  {none}" if report.skipped else f"  no candidates matched ({none})")
     else:
         for rid in report.tapes_archived:
             typer.echo(f"    {rid}")
@@ -2317,6 +2322,10 @@ def prune(
             f"\n  {verb} {len(report.tapes_archived)} tape(s), "
             f"{len(report.branches_archived)} branch(es)"
         )
+    if report.skipped:
+        typer.echo(f"\n  skipped {len(report.skipped)} run(s):")
+        for rid, why in report.skipped.items():
+            typer.echo(f"    {rid}: {why}")
     if vacuum_sizes is not None:
         before, after = vacuum_sizes
         reclaimed = max(before - after, 0)

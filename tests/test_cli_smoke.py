@@ -27,6 +27,7 @@ from pathlib import Path
 
 import anthropic
 import httpx2
+import pytest
 import uvicorn as uvicorn_module
 from typer.testing import CliRunner
 
@@ -1074,3 +1075,36 @@ def test_cli_replay_hands_a_nondet_agent_its_recorded_draws(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
+def test_cli_prune_names_skipped_session_members(tmp_path, dry_run):
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    for rid in ("root", "child", "old"):
+        tape = Tape(agent_name=rid)
+        tape.append_exchange(rid.encode(), rid.encode())
+        store.save_tape(tape, run_id=rid, created_at="2020-01-01")
+    sid = store.create_session(root_run_id="root")
+    store.add_spawn_edge(session_id=sid, parent_run_id="root", child_run_id="child")
+    store.close()
+    args = ["prune", "--older-than-days", "1", "--store", str(db)]
+
+    result = runner.invoke(app, args + (["--dry-run"] if dry_run else []))
+
+    assert result.exit_code == 0, result.output
+    assert "skipped 2 run(s):" in result.output
+    assert f"root: member of session {sid}" in result.output
+    assert f"child: member of session {sid}" in result.output
+    assert ("would archive" if dry_run else "Archived") + " 1 tape(s)" in result.output
+
+
+def test_cli_prune_says_why_an_explicit_run_id_was_not_archived(tmp_path):
+    db, _ = _seeded_store(tmp_path)
+
+    result = runner.invoke(app, ["prune", "--run-id", "typo", "--store", str(db)])
+
+    assert result.exit_code == 0, result.output
+    assert "typo: not found" in result.output
+    assert "nothing archived" in result.output
+    assert "no candidates matched" not in result.output

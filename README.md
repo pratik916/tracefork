@@ -436,7 +436,7 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Trust receipt** (`tracefork receipt`) — an in-toto-shaped, JSON-safe evidence document +
   Shields.io badge, with absent evidence marked explicitly rather than defaulted to "verified."
 - **Prune / retention** (`tracefork prune`) — soft-archive-only tape retention (never a hard
-  delete).
+  delete; tapes that belong to a session are skipped and listed).
 - **Plugin API** — a `Registry` + entry-point loader for custom matchers/oracles/providers/
   serializers/adapters; nothing loads without explicit opt-in (for the CLI, naming entry points
   in `TRACEFORK_ALLOW_PLUGINS`). See

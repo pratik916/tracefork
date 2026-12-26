@@ -429,7 +429,14 @@ The product lives in `src/tracefork/`:
   and deleted from the live `tapes` table — the order the live `branches` ->
   `tapes` foreign key requires — all inside one `BEGIN IMMEDIATE`/
   `_write_lock` transaction. `dry_run=True` computes the candidate set with
-  zero writes. Archived rows are never deleted by anything; `vacuum()` (surfaced as
+  zero writes: dry and real runs share one planning step inside the transaction. A tape that
+  belongs to a session (root or either end of a spawn edge) is never pruned, so a session can't
+  silently lose members; `PruneReport.skipped` (run_id -> reason, also unknown or
+  already-archived explicit ids) reports it, and no command deletes a session. The archive
+  tables have no primary key: a re-imported and re-pruned id keeps every distinct version
+  (compared on every stored column but `archived_at`, never `Tape.digest()`), and an older
+  keyed schema is rebuilt inside `prune()`'s write transaction, not on open. Archived rows are
+  never deleted by anything; `vacuum()` (surfaced as
   `tracefork prune --vacuum`, mutually exclusive with `--dry-run`) only compacts the free pages
   the live-table deletes left behind and returns `(size_before, size_after)`. `StorageBackend` is
   deliberately NOT extended with `prune` (kept `TapeStore`-only for now); the
