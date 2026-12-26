@@ -183,9 +183,11 @@ class RecordProxy:
             # Only reached if the stream above ran to completion (not on a
             # client disconnect / cancellation) — a partial capture is never
             # written to the tape.
+            if not tape.exchanges:
+                tape.provenance.setdefault("matcher_name", matcher.name)
             tape.append_exchange(
                 matcher.stored_request(client_req),
-                stored_response(tape, b"".join(chunks), matcher),
+                stored_response(tape, b"".join(chunks), matcher, content_type=content_type),
             )
 
         return StreamingResponse(body_iterator(), status_code=status_code, media_type=content_type)

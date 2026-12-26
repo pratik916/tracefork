@@ -378,7 +378,13 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   `module:function`) names the redactor explicitly, with the same environment. `fork`,
   `coalition-fork` and click-to-fork save new exchanges, so they never assume one:
   the CLI needs `--matcher`, and click-to-fork answers 409. A content-redacted tape is
-  never reported as a passing replay.
+  never reported as a passing replay. An AWS event stream that does not fully decode is
+  stored as `REDACTED`. **Limits:** filters see one stored body at a time, so a secret split
+  across several streaming delta events is **not** caught (streamed model output usually
+  splits a long key this way). Redacted tapes carry a marker; a tape written before the
+  marker is treated as redacted only if it shows the `REDACTED` placeholder (which can also
+  refuse a plain tape that mentions that word; naming `--matcher` gets past it), so one
+  where nothing happened to be replaced forks as unredacted.
 - **OTel / OpenInference interop** (`interop.py`) — export a run as a `gen_ai.*` trace or
   OpenInference dataset; ingest an external trace's step structure (blame-by-re-execution, not
   bit-exact replay).

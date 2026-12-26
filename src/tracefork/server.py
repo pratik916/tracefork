@@ -29,6 +29,7 @@ from .interop import locate_span_step, locate_trace
 from .live import tail_checkpoint
 from .matcher import RequestMatcher
 from .nondet import find_divergence
+from .redact import shows_redaction
 from .replay import ProvenanceMismatchError, matcher_for_tape
 from .report import _runs_template_path, _tape_to_data, _template_path
 from .store import ForkPointDriftError, TapeStore
@@ -191,11 +192,12 @@ def _fork_matcher(tape: Tape) -> RequestMatcher | None:
         matcher, assumed = matcher_for_tape(tape)
     except ProvenanceMismatchError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    if assumed:
+    if assumed or (getattr(matcher, "redactor", None) is None and shows_redaction(tape)):
         raise HTTPException(
             status_code=409,
             detail=(
-                "tape was recorded with a redactor, which click-to-fork cannot be told; "
+                "tape was recorded with a redactor (or shows the REDACTED placeholder), "
+                "which click-to-fork cannot be told; "
                 "fork it with `tracefork fork --matcher module:fn`"
             ),
         )

@@ -244,7 +244,18 @@ def _exit_on_divergence(exc: BaseException) -> None:
 def _fork_matcher_or_exit(tape: Tape, spec: str | None) -> RequestMatcher | None:
     """`_matcher_or_exit` for a command that persists new exchanges: an assumed
     redactor may be weaker than the recording's own, so it is refused."""
+    from tracefork.redact import shows_redaction
+
     matcher, assumed = _matcher_or_exit(tape, spec)
+    if not assumed and getattr(matcher, "redactor", None) is None and shows_redaction(tape):
+        _err(
+            "tape shows redaction (a redaction marker, or the REDACTED placeholder on a tape "
+            "too old to carry one), and a fork saves new exchanges. Name the redactor: "
+            "--matcher module:fn, or --matcher tracefork.redact:safe_defaults. If the tape was "
+            "recorded with redactor= on a bare transport, fn must return "
+            "RedactingMatcher(IDENTITY_MATCHER, redactor, name='identity')"
+        )
+        raise typer.Exit(1)
     if assumed:
         _err(
             "tape was recorded with a redactor, whose rules are never stored on a tape. A fork "

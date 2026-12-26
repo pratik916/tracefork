@@ -282,7 +282,12 @@ class BedrockTransport:
         url = str(httpx_req.url)
         self.tape.append_exchange(
             self.matcher.stored_request(httpx_req),
-            stored_response(self.tape, body, self.matcher),
+            stored_response(
+                self.tape,
+                body,
+                self.matcher,
+                content_type=response.headers.get("content-type", ""),
+            ),
             request_url=stored_url(url, self.matcher),
         )
         return _make_response(

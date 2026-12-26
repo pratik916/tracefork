@@ -227,7 +227,9 @@ The product lives in `src/tracefork/`:
   `was_finalized=False`; a clean `finalize(tape)` writes the complete tape (draws
   included) via `Tape.save` and flips `was_finalized=True`. Scoped to exchanges
   only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
-  `content_redacted` marker is stored at open time, so recovery keeps it. Wired
+  `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
+  before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
+  them), so recovery keeps the redaction marker. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -272,7 +274,12 @@ The product lives in `src/tracefork/`:
   tapes inherit the parent's `content_redacted`.
   `redact.stored_response` is that step at every LLM capture seam (transports, Bedrock,
   record proxy, forks); `Redactor.apply_response` filters Bedrock event streams frame by
-  frame, including the base64 `bytes` field.
+  frame, including the base64 `bytes` field, and stores `REDACTED` for a stream that does not
+  fully decode (`eventstream.py` handles every AWS header type and rejects duplicates).
+  `stored_response` also calls `mark_capture`, which sets `provenance["redacted"]` (never in
+  `digest()`) and `content_redacted`; `tools.py` marks its own captures, and `mark_derived`
+  carries the markers onto fork deltas and eval cases. A new capture or derivation seam must
+  call one of them. Limit: a secret split across streaming delta events is not caught.
 - `convergence.py` — `find_reconvergence(delta_tape_a, divergence_step_a, delta_tape_b,
   divergence_step_b)` checks whether two SAME-`divergence_step` sibling branches (e.g. two of
   `blame.rank`'s k trials, or two `tournament` variants) end up byte-identical again, reusing
@@ -981,7 +988,9 @@ The product lives in `src/tracefork/`:
   a tape takes `--matcher` (a registered name, or `pkg.mod:attr` naming a `Redactor`,
   `RequestMatcher` or zero-argument factory). `fork`/`coalition-fork`/`blame`/`tournament`
   refuse content-redacted tapes. `fork`/`coalition-fork` persist new exchanges, so they also
-  refuse an assumed redactor (`--matcher` must name it); `blame`/`tournament` persist only
+  refuse an assumed redactor (`--matcher` must name it), and, like click-to-fork, any tape
+  `redact.shows_redaction` flags unless the matcher carries a redactor (tapes too old to have a
+  marker or `matcher_name` are flagged by the `REDACTED` placeholder); `blame`/`tournament` persist only
   scores, and under an assumed redactor run a $0 replay check before any spend.
   `replay`/`verify`, `replay --check`, `session replay`/`divergence` report a
   content-redacted tape that matched as forensic only and exit 1. `replay`/`fork`/`coalition-fork` all

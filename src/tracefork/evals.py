@@ -60,6 +60,7 @@ from .errors import TraceforkError
 from .field_oracle import FieldDiffOracle
 from .matcher import get_matcher, registered_matchers
 from .nondet import find_divergence
+from .redact import mark_derived
 from .tape import Tape, bare_url
 from .transport import TraceforkTransport
 
@@ -388,11 +389,8 @@ def _minimise_tape(tape: Tape) -> Tape:
     other metadata are left out."""
     kept = _prefix_tape(tape, len(tape.exchanges))
     kept.agent_name = ""
-    kept.content_redacted = tape.content_redacted
     kept.request_urls = [bare_url(url) for url in kept.request_urls]
-    matcher = tape.provenance.get("matcher_name")
-    if matcher:
-        kept.provenance = {"matcher_name": matcher}
+    mark_derived(kept, tape)
     return kept
 
 

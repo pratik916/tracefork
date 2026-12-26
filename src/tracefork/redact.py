@@ -35,6 +35,17 @@ user PII. Redaction here is:
   ``Tape.content_redacted = True`` — forensic-only, not a guaranteed
   bit-exact-replayable artifact. See the README's Redaction section.
 
+A redacting capture also leaves `provenance["redacted"]` on the tape (never part
+of `Tape.digest()`), and derived tapes inherit it, so fork and click-to-fork
+refuse to assume a redactor. `shows_redaction` is the fallback for tapes written
+before that marker existed.
+
+**Limits.** Filters see one stored body at a time. A secret split across several
+streaming delta events (SSE or AWS event stream) is not contiguous in any of
+them and is stored; so is a secret in an encoding no filter knows. A tape written
+before the marker, where nothing happened to be replaced, cannot be told apart
+from an unredacted one.
+
 Redactor callback contract: ``(bytes) -> bytes | None``. A callback may return
 the bytes unchanged, a mutated copy, or ``None``. ``None`` means "this value
 should not survive onto the tape"; it is replaced with the fixed ``REDACTED``
@@ -57,7 +68,14 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx2
 
-from .eventstream import EventStreamError, decode_messages, encode_message
+from .eventstream import (
+    BYTES_TYPE,
+    EventStreamError,
+    TypedHeader,
+    decode_messages,
+    encode_message,
+    has_valid_prelude,
+)
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .tape import Tape, bare_url, sha256_hex
 
@@ -76,6 +94,10 @@ __all__ = [
     "with_content_redaction",
     "stored_url",
     "stored_response",
+    "mark_capture",
+    "mark_derived",
+    "shows_redaction",
+    "REDACTION_PROVENANCE_KEY",
 ]
 
 
@@ -83,6 +105,11 @@ RedactorFn = Callable[[bytes], bytes | None]
 
 REDACTED = b"REDACTED"
 REDACTED_STR = "REDACTED"
+
+#: `Tape.provenance` key set to "true" on any tape a redactor wrote to.
+REDACTION_PROVENANCE_KEY = "redacted"
+
+_EVENTSTREAM_CONTENT_TYPE = "application/vnd.amazon.eventstream"
 
 # Safe-default secret env vars scrubbed wherever their literal value appears in
 # recorded bytes (request or response). Extend via `secret_env_vars=` on
@@ -288,6 +315,10 @@ class RedactingMatcher:
     def redactor(self) -> Redactor:
         return self._redactor
 
+    @property
+    def inner(self) -> RequestMatcher:
+        return self._inner
+
     def _transform(self, request: httpx2.Request) -> bytes:
         data = self._inner.stored_request(request)
         data = _redact_canonical_headers(data, self._redactor.redact_headers)
@@ -337,32 +368,37 @@ class Redactor:
         are redacted identically on both sides of the record/replay boundary."""
         return RedactingMatcher(inner or IDENTITY_MATCHER, self)
 
-    def apply_response(self, resp_body: bytes) -> bytes:
+    def apply_response(self, resp_body: bytes, content_type: str = "") -> bytes:
         """Run `response_filters` over a response body about to be stored.
 
-        A binary AWS event stream (Bedrock streaming) is filtered frame by frame,
-        including the base64 `bytes` field that carries the model's JSON, and
-        re-framed so it still decodes. A content-redacting filter replaces the
-        whole stream, as it does SSE."""
-        if not self.content_redacted:
-            try:
-                messages = decode_messages(resp_body)
-            except (EventStreamError, struct.error, UnicodeDecodeError):
-                messages = []
-            if messages:
-                frames = [
-                    encode_message(
-                        {k: self._filter_text(v) for k, v in m.headers.items()},
-                        self._filter_event(m.payload),
-                    )
-                    for m in messages
-                ]
-                clean = all(
-                    (m.headers, m.payload) == (n.headers, n.payload)
-                    for m, n in zip(messages, decode_messages(b"".join(frames)), strict=True)
+        A binary AWS event stream (Bedrock streaming), recognised by its content
+        type or its prelude, is filtered frame by frame, including the base64
+        `bytes` field that carries the model's JSON, and re-framed so it still
+        decodes. One that does not decode completely is stored as `REDACTED`:
+        the plain byte filter cannot see inside its frames. A content-redacting
+        filter replaces the whole stream, as it does SSE."""
+        is_stream = bool(resp_body) and (
+            _EVENTSTREAM_CONTENT_TYPE in content_type.lower() or has_valid_prelude(resp_body)
+        )
+        if not (is_stream and self.response_filters) or self.content_redacted:
+            return self._filter_response(resp_body)
+        try:
+            messages = decode_messages(resp_body)
+            frames = [
+                encode_message(
+                    {k: self._filter_header(v) for k, v in m.headers.items()},
+                    self._filter_event(m.payload),
                 )
-                return resp_body if clean else b"".join(frames)
-        return self._filter_response(resp_body)
+                for m in messages
+            ]
+            stored = decode_messages(b"".join(frames))
+        except (EventStreamError, struct.error, UnicodeDecodeError, ValueError):
+            return REDACTED
+        clean = all(
+            (m.headers, m.payload) == (n.headers, n.payload)
+            for m, n in zip(messages, stored, strict=True)
+        )
+        return resp_body if clean else b"".join(frames)
 
     def _filter_response(self, data: bytes) -> bytes:
         for fn in self.response_filters:
@@ -370,17 +406,26 @@ class Redactor:
             data = REDACTED if result is None else result
         return data
 
-    def _filter_text(self, text: str) -> str:
-        return self._filter_response(text.encode()).decode("utf-8", "replace")
+    def _filter_header(self, value: str | TypedHeader) -> str | TypedHeader:
+        if isinstance(value, str):
+            return self._filter_response(value.encode()).decode("utf-8", "replace")
+        if value.type_tag == BYTES_TYPE:
+            return TypedHeader(BYTES_TYPE, self._filter_response(value.value))
+        return value
 
     def _filter_event(self, payload: bytes) -> bytes:
         """One event-stream payload: the model's base64 JSON first, then the
-        payload itself."""
+        payload itself. A `bytes` field that is not base64 cannot be inspected,
+        so the payload is replaced."""
         try:
             obj = json.loads(payload)
-            inner = base64.b64decode(obj["bytes"], validate=True)
+            encoded = obj["bytes"]
         except (ValueError, KeyError, TypeError):
             return self._filter_response(payload)
+        try:
+            inner = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            return REDACTED
         scrubbed = self._filter_response(inner)
         if scrubbed != inner:
             obj["bytes"] = base64.b64encode(scrubbed).decode()
@@ -459,17 +504,75 @@ def _capture_redactor(matcher: RequestMatcher, redactor: Redactor | None) -> Red
     return redactor
 
 
+def _redactors(matcher: RequestMatcher, redactor: Redactor | None) -> list[Redactor]:
+    """Every redactor that touches a capture, including nested matcher ones."""
+    found = [redactor] if redactor else []
+    while isinstance(matcher, RedactingMatcher):
+        found.append(matcher.redactor)
+        matcher = matcher.inner
+    return found
+
+
+def mark_capture(tape: Tape, matcher: RequestMatcher, redactor: Redactor | None = None) -> None:
+    """Record on `tape` how the capture about to be appended was made. Call
+    before appending: a non-identity matcher's name is only claimed for a tape's
+    first exchange, so appending to an older nameless tape leaves it nameless
+    (and so still covered by `shows_redaction`)."""
+    redactors = _redactors(matcher, redactor)
+    if redactors:
+        tape.provenance[REDACTION_PROVENANCE_KEY] = "true"
+        tape.content_redacted |= any(r.content_redacted for r in redactors)
+    if isinstance(matcher, RedactingMatcher):
+        tape.provenance["matcher_name"] = matcher.name
+    elif not tape.exchanges and matcher.name != IDENTITY_MATCHER.name:
+        tape.provenance.setdefault("matcher_name", matcher.name)
+
+
+def shows_redaction(tape: Tape) -> bool:
+    """True when `tape` was written with a redactor. A tape that predates the
+    marker (no `matcher_name` either) is judged by evidence: the placeholder
+    in anything it stored."""
+    if (
+        tape.content_redacted
+        or REDACTION_PROVENANCE_KEY in tape.provenance
+        or tape.provenance.get("matcher_name") == "redacted"
+    ):
+        return True
+    if "matcher_name" in tape.provenance:
+        return False
+    return (
+        any(REDACTED in blob for pair in tape.exchanges for blob in pair)
+        or any(REDACTED in blob for pair in tape.tool_exchanges for blob in pair)
+        or any(REDACTED_STR in text for text in (*tape.request_urls, *(v for _, v in tape.draws)))
+    )
+
+
+def mark_derived(target: Tape, source: Tape, matcher: RequestMatcher | None = None) -> None:
+    """Carry `source`'s redaction and matcher markers onto a tape derived from it
+    (a fork delta, an eval case), plus those of a redacting `matcher` that will
+    write to it."""
+    if "matcher_name" in source.provenance:
+        target.provenance["matcher_name"] = source.provenance["matcher_name"]
+    if shows_redaction(source):
+        target.provenance[REDACTION_PROVENANCE_KEY] = "true"
+    target.content_redacted |= source.content_redacted
+    if isinstance(matcher, RedactingMatcher):
+        mark_capture(target, matcher)
+
+
 def stored_response(
-    tape: Tape, body: bytes, matcher: RequestMatcher, redactor: Redactor | None = None
+    tape: Tape,
+    body: bytes,
+    matcher: RequestMatcher,
+    redactor: Redactor | None = None,
+    *,
+    content_type: str = "",
 ) -> bytes:
-    """The response body a capture seam may put on `tape`. Marks the tape
-    content-redacted when the redactor is."""
+    """The response body a capture seam may put on `tape`; also marks the tape
+    (`mark_capture`)."""
+    mark_capture(tape, matcher, redactor)
     redactor = _capture_redactor(matcher, redactor)
-    if redactor is None:
-        return body
-    if redactor.content_redacted:
-        tape.content_redacted = True
-    return redactor.apply_response(body)
+    return redactor.apply_response(body, content_type) if redactor else body
 
 
 def stored_url(url: str, matcher: RequestMatcher, redactor: Redactor | None = None) -> str:
