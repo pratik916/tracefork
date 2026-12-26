@@ -110,6 +110,9 @@ The product lives in `src/tracefork/`:
   (`multiprocessing` 'spawn'/'forkserver' raise no event), subinterpreter create/run
   functions and `sys.dont_write_bytecode`;
   `confinement=None` (the default) installs and patches none of this.
+  Every patched function (the guard's own thread/process/random/clock ones too) calls the
+  original once nothing is active, so a module that kept one (`from time import sleep`)
+  is not guarded after exit.
   `ConfinementViolationError` subclasses `BoundaryViolationError`.
   Capabilities are declared as data (`ConfinementSpec`, a frozen dataclass) and verified
   independently at this boundary rather than derived from the agent's own tool-call

@@ -122,6 +122,9 @@ addresses of a declared name), `sqlite3.connect` (its audit event omits
 or run code in a subinterpreter (hooks are per interpreter, and only 3.12
 audits creation), and `sys.dont_write_bytecode` (a lazy import would otherwise
 be denied while writing its `.pyc`).
+A module first imported during a window may keep one of the patched functions
+(`from time import sleep`); once no guard is active (for the confinement ones,
+no confinement) it just calls the original.
 
 **Writes.** Denied outside `writable_roots`: `open()` by any route in a
 writing mode or with `O_WRONLY`/`O_RDWR`/`O_CREAT`/`O_TRUNC`; remove, rmdir,
@@ -352,6 +355,16 @@ def _guarded_subinterpreter(*_a: Any, **_kw: Any) -> NoReturn:
     )
 
 
+def _while_active(active: list[Any], guarded: Any, original: Any) -> Any:
+    """`guarded` while `active` is non-empty, else `original`: a module may keep
+    a patched name (`from time import sleep`) long after the guard exited."""
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return (guarded if active else original)(*args, **kwargs)
+
+    return wrapper
+
+
 def _find_launchers() -> tuple[tuple[Any, str, Any], ...]:
     """`(module, name, replacement)` for each way out of this interpreter that no
     audit event covers. Which modules exist depends on platform and version."""
@@ -528,11 +541,7 @@ class _Confinement:
                 self.check_path(op, target)
             if is_uri:
                 return
-            # Without the flag SQLite opens `raw` as a filename. Skip it only if
-            # no directory exists to create it in (SQLite collapses ".." first).
-            parents = (_os_module.path.dirname(p) for p in (raw, _os_module.path.normpath(raw)))
-            if not any(_os_module.path.isdir(parent or ".") for parent in parents):
-                return
+            # Without the flag SQLite opens `raw` as a filename.
         if raw not in ("", ":memory:"):
             self.check_path(op, raw)
 
@@ -558,10 +567,14 @@ class _Confinement:
         if getattr(sock, "family", None) != getattr(_socket_module, "AF_UNIX", None):
             return
         # A leading NUL is Linux's abstract namespace: no file is created.
-        if isinstance(address, (str, bytes, bytearray)):
-            raw = _os_module.fsdecode(bytes(address) if isinstance(address, bytearray) else address)
-            if raw and not raw.startswith("\0"):
-                self.check_path("socket.bind()", raw, follow=False)
+        if not isinstance(address, str):  # bind() takes any buffer
+            try:
+                address = bytes(memoryview(address))
+            except (TypeError, ValueError, BufferError):
+                self._deny_write("socket.bind()", repr(address))
+        raw = _os_module.fsdecode(address)
+        if raw and not raw.startswith("\0"):
+            self.check_path("socket.bind()", raw, follow=False)
 
     def check_address(self, op: str, sock: Any, address: Any) -> None:
         if isinstance(address, tuple):
@@ -624,6 +637,9 @@ class _Confinement:
         elif event in _PROCESS_EVENTS:
             _deny_process(event)
 
+
+# Guards currently entered (see `_while_active`).
+_active_guards: list[BoundaryGuard] = []
 
 _active_confinements: list[_Confinement] = []
 _audit_hook_seen = False
@@ -855,11 +871,15 @@ class BoundaryGuard:
                 "on the tape (see nondet.py)."
             )
 
-        _threading_module.Thread.start = _guarded_thread_start  # type: ignore[method-assign]
-        _subprocess_module.Popen.__init__ = _guarded_popen_init  # type: ignore[method-assign]
-        _random_module.random = _guarded_random
-        _time_module.monotonic = _guarded_monotonic
-        _time_module.sleep = _guarded_sleep
+        _threading_module.Thread.start = _while_active(  # type: ignore[method-assign]
+            _active_guards, _guarded_thread_start, self._orig_thread_start
+        )
+        _subprocess_module.Popen.__init__ = _while_active(  # type: ignore[method-assign]
+            _active_guards, _guarded_popen_init, self._orig_popen_init
+        )
+        _random_module.random = _while_active(_active_guards, _guarded_random, self._orig_random)
+        _time_module.monotonic = _while_active(_active_guards, _guarded_monotonic, orig_monotonic)
+        _time_module.sleep = _while_active(_active_guards, _guarded_sleep, self._orig_sleep)
 
         if self._confined is not None:
             confined = self._confined
@@ -871,25 +891,31 @@ class BoundaryGuard:
                 path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
             ) -> int:
                 # The "open" audit event omits dir_fd, so make the path absolute.
-                if dir_fd is not None and _is_write_flags(flags):
+                if _active_confinements and dir_fd is not None and _is_write_flags(flags):
                     raw = _os_module.fsdecode(path)
                     if not _os_module.path.isabs(raw):
                         try:
                             path = _os_module.path.join(_fd_path(dir_fd), raw)
                         except OSError:
-                            confined._deny_write("os.open()", raw)
+                            _active_confinements[-1]._deny_write("os.open()", raw)
                     dir_fd = None
                 return int(orig_os_open(path, flags, mode, dir_fd=dir_fd))
 
             def _guarded_getaddrinfo(host: Any, *a: Any, **kw: Any) -> Any:
                 # Checked here too, so a replaced resolver is never consulted.
-                confined.check_lookup("socket.getaddrinfo()", host)
+                # Whichever confinements are live, not this guard's own: the
+                # caller may hold this from an earlier window.
+                active = tuple(_active_confinements)
+                for live in active:
+                    live.check_lookup("socket.getaddrinfo()", host)
                 infos = orig_getaddrinfo(host, *a, **kw)
-                confined.note_resolution(host, infos)
+                for live in active:
+                    live.note_resolution(host, infos)
                 return infos
 
             def _guarded_socket_connect(sock: Any, address: Any) -> Any:
-                confined.check_address("socket.connect()", sock, address)
+                for live in tuple(_active_confinements):
+                    live.check_address("socket.connect()", sock, address)
                 return orig_connect(sock, address)
 
             orig_sqlite_connect = _sqlite3_module.connect
@@ -907,7 +933,10 @@ class BoundaryGuard:
             replacements = [
                 (_sqlite3_module, "connect", _guarded_sqlite_connect),
                 (_sqlite3_module.dbapi2, "connect", _guarded_sqlite_connect),
-                *_LAUNCHERS,
+                *(
+                    (m, n, _while_active(_active_confinements, deny, getattr(m, n)))
+                    for m, n, deny in _LAUNCHERS
+                ),
             ]
             self._orig_replaced = [(m, n, getattr(m, n)) for m, n, _ in replacements]
             for module, name, replacement in replacements:
@@ -920,10 +949,12 @@ class BoundaryGuard:
             sys.dont_write_bytecode = True
             _active_confinements.append(confined)
 
+        _active_guards.append(self)
         self._active = True
         return self
 
     def __exit__(self, *args: object) -> None:
+        _active_guards.remove(self)
         _threading_module.Thread.start = self._orig_thread_start  # type: ignore[method-assign]
         _subprocess_module.Popen.__init__ = self._orig_popen_init  # type: ignore[method-assign]
         _random_module.random = self._orig_random

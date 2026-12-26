@@ -4,6 +4,7 @@ cases below (the same violating agent must NOT raise without the flag)."""
 
 from __future__ import annotations
 
+import array
 import asyncio
 import builtins
 import contextlib
@@ -34,6 +35,7 @@ from tracefork.boundary_guard import (
     ConfinementSpec,
     ConfinementViolationError,
     _Confinement,
+    _sqlite_uri_target,
 )
 from tracefork.config import TraceforkConfig
 
@@ -814,7 +816,8 @@ async def test_confinement_applies_to_asyncio_connections_by_ip(listener, declar
         ("os.remove", ("ROOT/f", -1), None),
         ("sqlite3.connect", ("OUT/db",), ConfinementViolationError),
         ("sqlite3.connect", (":memory:",), None),
-        ("sqlite3.connect", ("file:OUT/db?mode=ro",), None),
+        # No `uri` flag reaches the hook, so the name itself is checked too.
+        ("sqlite3.connect", ("file:OUT/db?mode=ro",), ConfinementViolationError),
         ("socket.connect", (None, ("10.0.0.1", 80)), ConfinementViolationError),
         ("socket.connect", (None, ("::ffff:192.0.2.1", 80)), None),
         ("socket.connect", (None, "/run/other.sock"), ConfinementViolationError),
@@ -1020,7 +1023,17 @@ def test_confinement_allows_metadata_on_a_root_declared_through_a_symlink(box):
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX")
-def test_confinement_checks_af_unix_bind(monkeypatch):
+@pytest.mark.parametrize(
+    "as_address",
+    [
+        pytest.param(str, id="str"),
+        pytest.param(str.encode, id="bytes"),
+        pytest.param(lambda s: bytearray(s.encode()), id="bytearray"),
+        pytest.param(lambda s: memoryview(s.encode()), id="memoryview"),
+        pytest.param(lambda s: array.array("b", s.encode()), id="array"),
+    ],
+)
+def test_confinement_checks_af_unix_bind(monkeypatch, as_address):
     # A short base: AF_UNIX paths are limited to about 100 bytes.
     with tempfile.TemporaryDirectory(dir="/tmp") as name:
         base = Path(name).resolve()
@@ -1032,10 +1045,93 @@ def test_confinement_checks_af_unix_bind(monkeypatch):
             socket.socket(socket.AF_UNIX) as inside,
             BoundaryGuard(confinement=spec),
         ):
-            inside.bind("r/s")
+            inside.bind(as_address("r/s"))
             with pytest.raises(ConfinementViolationError):
-                outside.bind("s")
+                outside.bind(as_address("s"))
         assert not (base / "s").exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX")
+def test_confinement_denies_an_af_unix_bind_address_it_cannot_read():
+    confinement = _Confinement(ConfinementSpec())
+    with socket.socket(socket.AF_UNIX) as sock, pytest.raises(ConfinementViolationError):
+        confinement.audit("socket.bind", (sock, 5))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param(lambda p: os.utime(p, (1, 1)), id="utime"),
+        pytest.param(lambda p: os.chmod(p, 0), id="chmod"),
+    ],
+)
+def test_confinement_denies_metadata_changes_through_a_link_that_leaves_a_root(box, operation):
+    link = box.root / "link"
+    os.symlink(box.victim, link)
+    before = box.victim.stat()
+    _assert_write_denied(box, lambda b: operation(link))
+    after = box.victim.stat()
+    assert (after.st_mode, after.st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
+
+
+# ── References taken during the window ───────────────────────────────────────
+
+
+def _window_references() -> dict[str, object]:
+    """What a module first imported now would hold after `from x import y`."""
+    found: dict[str, object] = {
+        "os.open": os.open,
+        "getaddrinfo": socket.getaddrinfo,
+        "sleep": time.sleep,
+        "monotonic": time.monotonic,
+        "random": random.random,
+    }
+    for module_name in ("_posixsubprocess", "_interpreters", "_xxsubinterpreters"):
+        with contextlib.suppress(ImportError):
+            module = importlib.import_module(module_name)
+            for name in ("fork_exec", "create"):
+                if hasattr(module, name):
+                    found[f"{module_name}.{name}"] = getattr(module, name)
+    return found
+
+
+@pytest.mark.parametrize(
+    "confinement",
+    [pytest.param(None, id="unconfined"), pytest.param(ConfinementSpec(), id="confined")],
+)
+def test_references_taken_during_the_window_are_inert_after_exit(box, confinement):
+    with BoundaryGuard(confinement=confinement):
+        held = _window_references()
+    held["getaddrinfo"]("127.0.0.1", 80)
+    held["sleep"](0)
+    held["monotonic"]()
+    held["random"]()
+    os.close(held["os.open"](box.new, _CREATE))
+    for name, function in held.items():
+        if name.startswith("_"):
+            # Called with no arguments, the real function rejects the call.
+            try:
+                made = function()
+            except TypeError:
+                continue
+            importlib.import_module(name.split(".")[0]).destroy(made)
+
+
+def test_references_taken_in_an_earlier_window_obey_the_current_one(box):
+    with BoundaryGuard(confinement=ConfinementSpec(allowed_hosts=("other.example",))):
+        held = _window_references()
+    spec = ConfinementSpec(writable_roots=(str(box.root),), allowed_hosts=("localhost",))
+    with BoundaryGuard(confinement=spec):
+        infos = held["getaddrinfo"]("localhost", 80, type=socket.SOCK_STREAM)
+        with socket.socket(infos[0][0], socket.SOCK_DGRAM) as sock:
+            sock.connect(infos[0][4])  # the resolution counts for this window
+        with pytest.raises(BoundaryViolationError):
+            held["sleep"](0)
+        if os.name == "posix":
+            with pytest.raises(ConfinementViolationError):
+                held["os.open"]("new", _CREATE, dir_fd=box.outside_fd)
+    assert not box.new.exists()
 
 
 # ── SQLite URIs, parsed as SQLite parses them ────────────────────────────────
@@ -1070,6 +1166,25 @@ def test_confinement_checks_the_literal_filename_without_uri(box, monkeypatch, c
     _assert_write_denied(box, lambda b: connect("file:x?mode=ro"))
 
 
+@pytest.mark.parametrize(
+    "database",
+    ["file:/x\ty?mode=ro", "file:/x\ny?mode=ro", "file:/x\x7f?mode=ro", "file:/x?mode=ro%00"],
+)
+def test_sqlite_uri_with_a_control_character_cannot_be_judged(database):
+    with pytest.raises(ValueError, match="control character"):
+        _sqlite_uri_target(database)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+def test_confinement_checks_the_literal_filename_through_a_symlink(box, monkeypatch):
+    (box.outside / "sub").mkdir()
+    os.symlink(box.outside / "empty", box.root / "l")
+    monkeypatch.chdir(box.root)
+    # No directory by either the kernel's or `normpath`'s reading, but SQLite
+    # drops "file:a/..", follows `l`, and lands in outside/sub.
+    _assert_write_denied(box, lambda b: sqlite3.connect("file:a/../l/../sub/db?mode=ro"))
+
+
 def test_confinement_allows_read_only_and_memory_sqlite_uris(box, monkeypatch):
     sqlite3.connect(box.outside / "data.db").close()
     monkeypatch.chdir(box.outside)
@@ -1079,9 +1194,9 @@ def test_confinement_allows_read_only_and_memory_sqlite_uris(box, monkeypatch):
         sqlite3.connect("file:data.db?mode=ro", uri=True).close()
         sqlite3.dbapi2.connect("file:data.db?mode=ro", uri=True).close()
         sqlite3.connect(f"file://localhost{box.outside}/data.db?mode=ro", uri=True).close()
-        # Without the flag this names a file under a directory that does not exist.
-        with contextlib.suppress(sqlite3.OperationalError):
-            sqlite3.Connection(f"file:{box.outside}/data.db?mode=ro").close()
+        # Without the flag this is a filename, here one outside every root.
+        with pytest.raises(ConfinementViolationError):
+            sqlite3.Connection(f"file:{box.outside}/data.db?mode=ro")
     assert box.snapshot() == before
 
 
