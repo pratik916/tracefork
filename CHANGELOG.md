@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The packaging tests now skip with a clear reason, instead of failing, when uv is missing
+  or older than 0.9.6 (#47).
+
 ## [1.0.0] - 2026-09-04
 
 See [`docs/stability.md`](docs/stability.md) for what this project's SemVer promise

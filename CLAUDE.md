@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1641 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(1650 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1641 tests)
+uv run pytest -q                     # full offline suite (1650 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -972,7 +972,8 @@ JUnit report against `tests/required_test_ids.txt` (a curated
 classname::name manifest of this repo's most safety-critical tests — the
 negative control, `Tape.digest()`/round-trip tests, bench's
 `unexpected_failures` regression, the `ReplayCertificate` negative control,
-checkpoint/bundle round-trips, and the Hypothesis property tests) and hard-
+checkpoint/bundle round-trips, the Hypothesis property tests, and the real
+`uv build` packaging tests) and hard-
 fails (exit 1) if any required id is absent or present-but-skipped, so a
 narrowed `-k` selection or a silent skip can no longer pass CI/e2e green on a
 bare 0 exit code alone. Pure stdlib `xml.etree.ElementTree` parsing of a

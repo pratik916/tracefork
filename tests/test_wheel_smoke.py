@@ -10,6 +10,7 @@ reverted).
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 
 import pytest
@@ -109,10 +110,7 @@ def test_main_fails_loud_when_wheel_path_does_not_exist(tmp_path, capsys):
 # --- full end-to-end smoke: the actual point of this script ----------------
 
 
-@pytest.mark.skipif(
-    subprocess.run(["which", "uv"], capture_output=True).returncode != 0,
-    reason="uv not on PATH",
-)
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv not on PATH")
 def test_run_smoke_end_to_end_against_a_freshly_built_wheel(tmp_path):
     """Builds a real wheel, installs it into a real clean venv, and asserts
     the whole pipeline (import outside the repo + web assets present +
