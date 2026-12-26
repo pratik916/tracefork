@@ -1008,14 +1008,21 @@ async function confirmFork(i) {
 // no further UI change needed then.
 let _scrubberTimer = null;
 
-function tickPosition(ex, i, n) {
-  const timestamps = DATA ? DATA.exchanges.map(e => e && e.timestamp) : [];
-  const hasTimestamps = timestamps.length > 0 && timestamps.every(t => typeof t === 'number');
-  if (hasTimestamps) {
-    const lo = Math.min(...timestamps), hi = Math.max(...timestamps);
-    if (hi > lo) return (ex.timestamp - lo) / (hi - lo);
-  }
+function tickPosition(ex, i, n, range) {
+  if (range) return (ex.timestamp - range.lo) / (range.hi - range.lo);
   return n <= 1 ? 0 : i / (n - 1);
+}
+
+// Computed once per render, not per tick: null unless every exchange has a
+// numeric timestamp and they span a non-zero interval.
+function _timestampRange(exchanges) {
+  let lo = Infinity, hi = -Infinity;
+  for (const e of exchanges) {
+    if (!e || typeof e.timestamp !== 'number') return null;
+    lo = Math.min(lo, e.timestamp);
+    hi = Math.max(hi, e.timestamp);
+  }
+  return hi > lo ? { lo, hi } : null;
 }
 
 function renderScrubber(data) {
@@ -1045,8 +1052,9 @@ function renderScrubber(data) {
 
 function _scrubberTicksHtml(data) {
   const n = data.exchanges.length;
+  const range = _timestampRange(data.exchanges);
   return data.exchanges.map((ex, i) => {
-    const pct = (tickPosition(ex, i, n) * 100).toFixed(2);
+    const pct = (tickPosition(ex, i, n, range) * 100).toFixed(2);
     return `<div class="scrubber-tick" data-i="${i}" style="left:${pct}%" onclick="selectExchange(${i})" title="exchange ${i}"></div>`;
   }).join('');
 }
@@ -1630,7 +1638,7 @@ function toggleShortcutsOverlay(show) {
 // stopping closes this page's stream and never touches the recording agent.
 // EventSource reconnects by itself with its original URL (replaying rows), so
 // it is closed on `done` and on `error`; Resume reconnects from the last seq.
-const _tail = { path: null, source: null, lastSeq: 0, opened: false };
+const _tail = { path: null, source: null, lastSeq: 0, opened: false, refresh: false };
 
 function liveTailPath() {
   if (window.__TRACEFORK_DATA__ || window.__TRACEFORK_DATA_GZIP_B64__) return null;
@@ -1680,6 +1688,7 @@ function _connectLiveTail() {
     _liveTailPlaceholder('no exchanges to show');
     return;
   }
+  _tail.opened = false;
   _setLiveTail('watching', 'Stop watching');
   _liveTailPlaceholder('waiting for the first exchange…');
   const url = window.__TRACEFORK_SERVER_URL__;
@@ -1713,12 +1722,23 @@ function _onLiveExchange(frame) {
     const slider = document.getElementById('scrubber-slider');
     slider.max = String(i);
     slider.disabled = false;
-    document.getElementById('scrubber-ticks').innerHTML = _scrubberTicksHtml(DATA);
-    updateScrubberPosition(_selected);
     _syncDetailNav();
+    _refreshTicksSoon();
   }
   document.getElementById('live-tail-count').textContent = `${i + 1} exchange(s)`;
   if (atBottom) panel.scrollTop = panel.scrollHeight;
+}
+
+// A tick refresh rebuilds every tick, so do one per frame, not one per row:
+// opening a long recording delivers its rows in a burst.
+function _refreshTicksSoon() {
+  if (_tail.refresh) return;
+  _tail.refresh = true;
+  requestAnimationFrame(() => {
+    _tail.refresh = false;
+    document.getElementById('scrubber-ticks').innerHTML = _scrubberTicksHtml(DATA);
+    updateScrubberPosition(_selected);
+  });
 }
 
 // The open detail view's "i / N" and "next" go stale as rows arrive; patch

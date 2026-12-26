@@ -44,6 +44,9 @@ class EventSource {
   close() { this.closed = true; }
   emit(name, data) { this.on[name]({ data: JSON.stringify(data) }); }
 }
+const frames = [];
+const requestAnimationFrame = (fn) => { frames.push(fn); };
+const flushFrames = () => { while (frames.length) frames.shift()(); };
 let DATA = null, _selected = -1, _scrubberTimer = null, _detailRequest = 0;
 const selections = [];
 const renderForkTree = () => {}, renderCostProfile = () => {};
@@ -74,6 +77,7 @@ def _app_source() -> str:
         "_timelineRowHtml",
         "shapleyQuadrantHtml",
         "tickPosition",
+        "_timestampRange",
         "renderScrubber",
         "_scrubberTicksHtml",
         "updateScrubberPosition",
@@ -204,6 +208,47 @@ out = [before, src().url.split('since_seq=')[1], src() !== first, rows()];
 """,
     )
     assert out == [[True, status, "Resume"], "2", True, ["p1", "p2"]]
+
+
+def test_failed_resume_names_the_likely_causes(tmp_path):
+    out = _run(
+        tmp_path,
+        f"""{_START}
+        src().emit('open'); src().emit('exchange', row(1)); src().emit('error');
+        const first = el('live-tail-status').textContent;
+        toggleLiveTail(); src().emit('error');
+        out = [first, el('live-tail-status').textContent];""",
+    )
+    assert out[0] == "connection lost"
+    assert "--allow-checkpoint-dir" in out[1]
+
+
+def test_a_burst_of_rows_refreshes_the_ticks_once(tmp_path):
+    out = _run(
+        tmp_path,
+        f"""{_START}
+        src().emit('open');
+        for (let s = 1; s <= 50; s++) src().emit('exchange', row(s));
+        const pending = frames.length;
+        flushFrames();
+        const ticks = () => (el('scrubber-ticks').innerHTML.match(/scrubber-tick"/g) || []).length;
+        const burst = ticks();
+        src().emit('exchange', row(51)); flushFrames();
+        out = {{ pending, burst, after: ticks(), max: el('scrubber-slider').max }};""",
+    )
+    assert out == {"pending": 1, "burst": 50, "after": 51, "max": "50"}
+
+
+def test_tick_positions_use_timestamps_only_when_all_are_numeric(tmp_path):
+    out = _run(
+        tmp_path,
+        """const html = (ts) =>
+          _scrubberTicksHtml({ exchanges: ts.map(t => ({ timestamp: t })) });
+        const left = (ts) => [...html(ts)
+          .matchAll(/left:([0-9.]+)%/g)].map(m => Number(m[1]));
+        out = [left([10, 11, 20]), left([10, null, 20]), left([5, 5, 5]), left([7])];""",
+    )
+    assert out == [[0, 10, 100], [0, 50, 100], [0, 50, 100], [0]]
 
 
 def test_hostile_strings_never_reach_the_markup_raw(tmp_path):
