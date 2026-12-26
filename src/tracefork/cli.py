@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from tracefork.boundary_guard import ConfinementViolationError
     from tracefork.convergence import ConvergenceResult
     from tracefork.diff import StepDiff
-    from tracefork.effects import Effect
+    from tracefork.effects import Effect, UnreadableResponse
     from tracefork.locate import TapeHit
     from tracefork.matcher import RequestMatcher
     from tracefork.replay import VerificationResult
@@ -419,14 +419,24 @@ def _confinement_violation_from(exc: BaseException) -> ConfinementViolationError
     return None
 
 
-def _load_branch_or_exit(db: TapeStore, branch_id: str, store_path: str) -> dict[str, Any]:
+def _load_branch_or_exit(
+    db: TapeStore, branch_id: str, store_path: str, parent_run_id: str | None = None
+) -> dict[str, Any]:
     """Load a branch by `branch_id` from an open `TapeStore`, or print an
     actionable stderr message and exit 1 instead of a raw `KeyError` (or
-    `ForkPointDriftError`)."""
+    `ForkPointDriftError`). With `parent_run_id`, also exit 1 if the branch
+    was forked from another run."""
+    from tracefork.diff import DiffInputError, require_branch_of
     from tracefork.store import ForkPointDriftError
 
     try:
-        return db.load_branch(branch_id)
+        branch_row = db.load_branch(branch_id)
+        if parent_run_id is not None:
+            require_branch_of(branch_row, parent_run_id)
+        return branch_row
+    except DiffInputError as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
     except KeyError as exc:
         _err(f"branch {branch_id!r} not found in {store_path!r}")
         raise typer.Exit(1) from exc
@@ -964,7 +974,7 @@ def diff(
     """Structural diff: a branch against its parent (default), or two tapes at
     one step (--step). Reuses `divergence.py`'s structural-diff primitive,
     walked over a range of steps -- see `diff.py`."""
-    from tracefork.diff import branch_diff, tape_diff
+    from tracefork.diff import DiffInputError, branch_diff, tape_diff
     from tracefork.store import TapeStore
 
     db = TapeStore(str(store))
@@ -976,7 +986,7 @@ def diff(
             heading = f"tracefork diff {id_a} {id_b} --step {step}"
         else:
             parent_tape = _load_run_or_exit(db, id_a, str(store))
-            branch_row = _load_branch_or_exit(db, id_b, str(store))
+            branch_row = _load_branch_or_exit(db, id_b, str(store), id_a)
             range_diff = branch_diff(
                 parent_tape,
                 branch_row["delta_tape"],
@@ -984,6 +994,9 @@ def diff(
             )
             step_diffs = range_diff.steps
             heading = f"tracefork diff {id_a} {id_b}"
+    except DiffInputError as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
     finally:
         db.close()
 
@@ -1030,12 +1043,13 @@ def converge(
     producing byte-identical continuations again? Reuses `fork.py`'s
     per-exchange fingerprint -- see `convergence.py`."""
     from tracefork.convergence import find_reconvergence
+    from tracefork.diff import DiffInputError
     from tracefork.store import TapeStore
 
     db = TapeStore(str(store))
     try:
         branch_a = _load_branch_or_exit(db, branch_id_a, str(store))
-        branch_b = _load_branch_or_exit(db, branch_id_b, str(store))
+        branch_b = _load_branch_or_exit(db, branch_id_b, str(store), branch_a["parent_run_id"])
         result = find_reconvergence(
             branch_a["delta_tape"],
             branch_a["divergence_step"],
@@ -1043,6 +1057,9 @@ def converge(
             branch_b["divergence_step"],
         )
         heading = f"tracefork converge {branch_id_a} {branch_id_b}"
+    except DiffInputError as exc:
+        _err(str(exc))
+        raise typer.Exit(1) from exc
     finally:
         db.close()
 
@@ -1088,19 +1105,35 @@ def conflicts(
     the same (tool_name, resource)? Loads both branches' `delta_tape`s via
     `TapeStore.load_branch` (mirrors `diff`'s branch-mode loading) and reports
     every overlap found by `effects.diff_effects` -- read-only, no merge/apply
-    logic. Exits 1 iff a conflict is found, else 0.
+    logic. Exits 1 if a conflict is found, 3 (inconclusive) if none is found but
+    a recorded response could not be read, else 0.
     """
     from tracefork.effects import diff_effects
     from tracefork.store import TapeStore
 
     db = TapeStore(str(store))
     try:
-        branch_a = _load_branch_or_exit(db, branch_id_a, str(store))
-        branch_b = _load_branch_or_exit(db, branch_id_b, str(store))
+        branch_a = _load_branch_or_exit(db, branch_id_a, str(store), parent_run_id)
+        branch_b = _load_branch_or_exit(db, branch_id_b, str(store), parent_run_id)
     finally:
         db.close()
 
     report = diff_effects(branch_a["delta_tape"], branch_b["delta_tape"])
+
+    def _unreadable(
+        items: tuple[UnreadableResponse, ...], branch_row: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "exchange_step": branch_row["divergence_step"] + u.exchange_index,
+                "reason": u.reason,
+            }
+            for u in items
+        ]
+
+    unreadable_a = _unreadable(report.unreadable_a, branch_a)
+    unreadable_b = _unreadable(report.unreadable_b, branch_b)
+    n_unreadable = len(unreadable_a) + len(unreadable_b)
 
     heading = f"tracefork conflicts {parent_run_id} {branch_id_a} {branch_id_b}"
     typer.echo(f"\n  {heading}")
@@ -1111,8 +1144,18 @@ def conflicts(
         typer.echo(f"\n  [FAIL] {len(report.overlaps)} overlapping tool effect(s):")
         for o in report.overlaps:
             typer.echo(f"    {o.tool_name}({o.resource!r})")
+    elif report.inconclusive:
+        typer.echo(
+            f"\n  [UNKNOWN] no overlap found, but {n_unreadable} response(s) could not be read"
+        )
     else:
         typer.echo("\n  [PASS] no overlapping tool effects")
+    if n_unreadable:
+        if report.overlaps:
+            typer.echo(f"\n  {n_unreadable} response(s) could not be read:")
+        for branch_id, items in ((branch_id_a, unreadable_a), (branch_id_b, unreadable_b)):
+            for u in items:
+                typer.echo(f"    branch {branch_id} step {u['exchange_step']}: {u['reason']}")
     typer.echo("")
 
     if output is not None:
@@ -1145,6 +1188,9 @@ def conflicts(
                         for o in report.overlaps
                     ],
                     "has_conflict": report.has_conflict,
+                    "unreadable_a": unreadable_a,
+                    "unreadable_b": unreadable_b,
+                    "inconclusive": report.inconclusive,
                 },
                 indent=2,
             ),
@@ -1152,7 +1198,7 @@ def conflicts(
         )
         typer.echo(f"  Report saved to {output}\n")
 
-    raise typer.Exit(1 if report.has_conflict else 0)
+    raise typer.Exit(1 if report.has_conflict else 3 if report.inconclusive else 0)
 
 
 @app.command(name="settlement-diff")
@@ -1166,17 +1212,17 @@ def settlement_diff(
         None, "--output", "-o", help="Optional JSON output path (prints to stdout if omitted)"
     ),
 ) -> None:
-    """Export a winning fork's post-divergence tool-call side effects as a
+    """Export the tool calls in a winning fork's post-divergence tail as a
     portable, framework-agnostic settlement-diff artifact.
 
     Loads the parent tape + branch via `TapeStore.load_tape`/`load_branch`
-    (mirrors `diff`'s and `conflicts`' branch-mode loading), decodes
-    `delta_tape.tool_exchanges` via `settlement.branch_settlement_diff`, and
-    writes/prints `settlement.to_settlement_json`'s in-toto-Statement-shaped
-    output. Read-only export -- TraceFork never applies/settles anything
-    itself; this is for an external apply/settlement layer to consume.
-    Always exits 0 (like `bundle-export`/`receipt`), not a pass/fail gate
-    like `diff`/`conflicts`.
+    (mirrors `diff`'s and `conflicts`' branch-mode loading) and writes/prints
+    `settlement.to_settlement_json`'s in-toto-Statement-shaped output: `ops`
+    (recorded tool frames) and `requested_calls` (calls the model asked for,
+    with no recorded result -- not evidence that anything was executed).
+    Read-only export -- TraceFork never applies/settles anything itself.
+    Exits 0 once exported (like `bundle-export`/`receipt`), not a pass/fail
+    gate like `diff`/`conflicts`; the artifact lists any unreadable response.
     """
     import json as _json
 
@@ -1186,7 +1232,7 @@ def settlement_diff(
     db = TapeStore(str(store))
     try:
         parent_tape = _load_run_or_exit(db, run_id, str(store))
-        branch_row = _load_branch_or_exit(db, branch_id, str(store))
+        branch_row = _load_branch_or_exit(db, branch_id, str(store), run_id)
     finally:
         db.close()
 
@@ -1203,6 +1249,9 @@ def settlement_diff(
     typer.echo(f"\n  {heading}")
     typer.echo(f"  {'─' * 60}")
     typer.echo(f"  ops  {len(diff.ops)}")
+    typer.echo(f"  requested {len(diff.requested_calls)} (no recorded result)")
+    if diff.unreadable_responses:
+        typer.echo(f"  unreadable {len(diff.unreadable_responses)}")
 
     if output is not None:
         output.write_text(text, encoding="utf-8")

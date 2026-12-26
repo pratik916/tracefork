@@ -28,16 +28,43 @@ applied to the whole missing exchange side.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .divergence import MISSING, FieldDiff, _json_or_b64, diff_request_bytes
+from .errors import TraceforkError
 from .tape import Tape
 
 if TYPE_CHECKING:
     from .fork import Branch
 
-__all__ = ["MISSING", "FieldDiff", "StepDiff", "RangeDiff", "branch_diff", "tape_diff"]
+__all__ = [
+    "MISSING",
+    "DiffInputError",
+    "FieldDiff",
+    "StepDiff",
+    "RangeDiff",
+    "branch_diff",
+    "require_branch_of",
+    "tape_diff",
+]
+
+
+class DiffInputError(TraceforkError, ValueError):
+    """The caller asked for a comparison that is not defined: a step outside
+    both sides, a branch of another run, or misaligned sibling branches."""
+
+
+def require_branch_of(branch_row: Mapping[str, Any], run_id: str) -> None:
+    """Raise `DiffInputError` unless `branch_row` (as `TapeStore.load_branch`
+    returns it) was forked directly from `run_id`. An ancestor is not enough:
+    the branch's step numbers and digests are relative to its direct parent."""
+    if branch_row["parent_run_id"] != run_id:
+        raise DiffInputError(
+            f"branch {branch_row['branch_id']!r} was forked from run "
+            f"{branch_row['parent_run_id']!r}, not {run_id!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -106,9 +133,16 @@ def tape_diff(tape_a: Tape, tape_b: Tape, step: int) -> StepDiff:
 
     No parent/child relationship is assumed — this is a plain same-step
     comparison between any two tapes (e.g. two separately recorded runs of
-    "the same" agent). A `step` out of range on either tape diffs that side
-    against the `MISSING` sentinel rather than raising.
+    "the same" agent). A `step` out of range on one tape diffs that side
+    against the `MISSING` sentinel; out of range on both (including a negative
+    step) raises `DiffInputError`, since two absent exchanges are not
+    "identical".
     """
+    n_a, n_b = len(tape_a.exchanges), len(tape_b.exchanges)
+    if not 0 <= step < max(n_a, n_b):
+        raise DiffInputError(
+            f"step {step} is out of range for both tapes ({n_a} and {n_b} exchange(s) recorded)"
+        )
     req_a, resp_a = tape_a.exchange(step) if 0 <= step < len(tape_a.exchanges) else (None, None)
     req_b, resp_b = tape_b.exchange(step) if 0 <= step < len(tape_b.exchanges) else (None, None)
     return _step_diff(step, req_a, resp_a, req_b, resp_b)
@@ -153,12 +187,16 @@ def branch_diff(
 
     start = d_step if from_step is None else from_step
     if start < d_step:
-        raise ValueError(f"from_step {start} is before the branch's divergence_step {d_step}")
+        raise DiffInputError(f"from_step {start} is before the branch's divergence_step {d_step}")
 
     n_parent = len(parent_tape.exchanges)
     n_delta = len(delta_tape.exchanges)
     # Last absolute step index present on either side of the comparison.
     last_step = max(n_parent, d_step + n_delta) - 1
+    if start > last_step:
+        raise DiffInputError(
+            f"from_step {start} is out of range: the last step on either side is {last_step}"
+        )
 
     steps: list[StepDiff] = []
     for abs_step in range(start, last_step + 1):

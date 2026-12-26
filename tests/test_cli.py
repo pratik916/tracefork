@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from tracefork.cli import app
@@ -1026,3 +1027,157 @@ def test_validate_regressions_flags_a_class_without_a_baseline():
     for old in ({}, {"top1_precision_by_class": {}, "negative_control_max_flip": 0.0}):
         regressions = _validate_regressions(new, old, VALIDATE_CHECK_TOLERANCE)
         assert regressions == ["wrong_tool_args: no committed baseline"]
+
+
+# ── branch ownership, step range and unreadable responses ───────────────────
+
+
+def _lineage_store(path: Path) -> None:
+    """runA -> a1 (step 1), a0 (step 0); runB -> b1; a1 promoted -> a2."""
+    from tracefork.wire import make_tool_use_response
+
+    store = TapeStore(str(path))
+    for run_id in ("runA", "runB"):
+        tape = Tape()
+        for i in range(3):
+            tape.append_exchange(b"{}", json.dumps({"run": run_id, "i": i}).encode())
+        store.save_tape(tape, run_id=run_id)
+
+    def branch(parent: str, step: int, branch_id: str, response: bytes) -> Tape:
+        delta = Tape()
+        delta.append_exchange(b"{}", response)
+        store.save_branch(
+            parent_run_id=parent,
+            divergence_step=step,
+            delta_tape=delta,
+            branch_id=branch_id,
+            branch_digest=f"digest-{branch_id}",
+        )
+        return delta
+
+    use = make_tool_use_response("write_file", {"path": "/x/y"})
+    a1 = branch("runA", 1, "a1", use)
+    branch("runA", 0, "a0", b"{}")
+    branch("runB", 1, "b1", b"{}")
+    store.save_tape(a1, run_id="a1")
+    branch("a1", 0, "a2", use)
+    store.close()
+
+
+def _run_in(db: Path, *argv: str):
+    return runner.invoke(app, [*argv, "--store", str(db)])
+
+
+def _assert_one_line_failure(result, needle: str) -> None:
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert needle in result.output
+    assert len(result.output.strip().splitlines()) == 1, result.output
+    assert "[PASS]" not in result.output
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("diff", "runB", "a1"),
+        ("conflicts", "runB", "a1", "a0"),
+        ("conflicts", "runA", "a1", "b1"),
+        ("settlement-diff", "runB", "a1"),
+        ("settlement-diff", "runA", "a2"),
+        ("converge", "a1", "b1"),
+    ],
+)
+def test_branch_of_another_parent_is_refused(tmp_path, argv):
+    db = tmp_path / "store.db"
+    _lineage_store(db)
+    out = tmp_path / "out.json"
+    extra = ["-o", str(out)] if argv[0] in ("conflicts", "settlement-diff") else []
+
+    _assert_one_line_failure(_run_in(db, *argv, *extra), "was forked from run")
+    assert not out.exists()
+
+
+def test_query_diff_refuses_another_parent(tmp_path):
+    db = tmp_path / "store.db"
+    _lineage_store(db)
+
+    _assert_one_line_failure(_run_in(db, "query", "--cmd", "diff runB a1"), "forked from run")
+
+
+def test_fork_of_fork_is_accepted_under_its_direct_parent(tmp_path):
+    db = tmp_path / "store.db"
+    _lineage_store(db)
+    out = tmp_path / "out.json"
+
+    assert _run_in(db, "diff", "a1", "a2").exit_code == 0
+    result = _run_in(db, "settlement-diff", "a1", "a2", "-o", str(out))
+
+    assert result.exit_code == 0, result.output
+    assert "requested 1 (no recorded result)" in result.output
+    store = TapeStore(str(db))
+    expected = store.load_tape("a1").digest()
+    store.close()
+    assert json.loads(out.read_text())["subject"]["parent_tape_digest"] == expected
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("diff", "runA", "runB", "--step", "99"),
+        ("diff", "runA", "runB", "--step", "-1"),
+        ("query", "--cmd", "diff runA runB --step 99"),
+    ],
+)
+def test_diff_step_out_of_range_fails_cleanly(tmp_path, argv):
+    db = tmp_path / "store.db"
+    _lineage_store(db)
+
+    _assert_one_line_failure(_run_in(db, *argv), "out of range")
+
+
+def test_converge_on_different_steps_fails_cleanly(tmp_path):
+    db = tmp_path / "store.db"
+    _lineage_store(db)
+
+    _assert_one_line_failure(_run_in(db, "converge", "a1", "a0"), "divergence_step")
+
+
+@pytest.mark.parametrize(
+    "response_a, response_b, code, marker",
+    [
+        (b"{}", b"{}", 0, "[PASS]"),
+        ("use", "use", 1, "[FAIL]"),
+        (b"garbage", b"{}", 3, "[UNKNOWN]"),
+        ("use+garbage", "use", 1, "could not be read"),
+    ],
+)
+def test_conflicts_exit_codes(tmp_path, response_a, response_b, code, marker):
+    from tracefork.wire import make_tool_use_response
+
+    use = make_tool_use_response("write_file", {"path": "/x/y"})
+    db = tmp_path / "store.db"
+    store = TapeStore(str(db))
+    store.save_tape(Tape(), run_id="run")
+    for branch_id, response in (("a", response_a), ("b", response_b)):
+        delta = Tape()
+        if response == "use+garbage":
+            delta.append_exchange(b"{}", use)
+            response = b"garbage"
+        delta.append_exchange(b"{}", use if response == "use" else response)
+        store.save_branch(
+            parent_run_id="run", divergence_step=2, delta_tape=delta, branch_id=branch_id
+        )
+    store.close()
+    out = tmp_path / "out.json"
+
+    result = _run_in(db, "conflicts", "run", "a", "b", "-o", str(out))
+
+    assert result.exit_code == code, result.output
+    assert marker in result.output
+    assert ("[PASS]" in result.output) is (code == 0)
+    data = json.loads(out.read_text())
+    assert data["inconclusive"] is (code == 3)
+    assert bool(data["unreadable_a"]) is (code == 3 or "read" in marker)
+    assert data["unreadable_b"] == []
+    if data["unreadable_a"]:
+        assert data["unreadable_a"][0]["exchange_step"] >= 2
