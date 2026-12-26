@@ -300,8 +300,8 @@ def require_injection(injected: Sequence[str], mode: str, target: Any, detail: s
         return
     raise BindError(
         f"replay: nothing was injected into {type(target).__name__}, so its requests "
-        "would still go through the original client. Bind the object that holds "
-        "the SDK client (the model itself, not a wrapper around it). " + detail
+        "would still go through the original client. Bind the model that holds the SDK "
+        "client, and give it an explicit client if it builds one lazily. " + detail
     )
 
 
@@ -435,8 +435,14 @@ def build_http_clients(
             response_cls = _httpx.Response
 
     if mode == "record":
+        had_client = inner is not None or async_inner is not None
         inner = _below_adapter_transports(inner)
         async_inner = _below_adapter_transports(async_inner)
+        if had_client and inner is None and async_inner is None:
+            raise BindError(
+                "record: the target is still bound for replay and its original client is "
+                "gone; record with a fresh model or client"
+            )
 
     if mode == "record" and (inner is None) != (async_inner is None):
         inner = inner or _MissingInner("sync")
@@ -489,7 +495,9 @@ class BaseFrameworkAdapter:
     adapter accumulates, the optional uuid patch, and ``teardown`` — is handled
     here so each concrete adapter stays small. Call ``teardown`` after record as
     well as replay: both patch ``uuid.uuid4``. ``teardown`` leaves the bound
-    target on tracefork's clients; bind it again to move it to another tape.
+    target on tracefork's clients; bind it again to move it to another tape. A
+    target bound for replay cannot be recorded afterwards: its original client is
+    gone, so use a fresh one.
     """
 
     name = "base"

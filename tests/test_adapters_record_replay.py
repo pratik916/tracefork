@@ -39,6 +39,8 @@ def _upstream(request: httpx2.Request) -> httpx2.Response:
 class _SyncSDK:
     """``openai.OpenAI``-shaped: ``_client`` is the HTTP client."""
 
+    chat = types.SimpleNamespace(completions=object())
+
     def __init__(self, http_client=None):
         self._client = http_client or httpx2.Client(transport=httpx2.MockTransport(_upstream))
 
@@ -52,6 +54,8 @@ class _SyncSDK:
 
 class _AsyncSDK:
     """``openai.AsyncOpenAI``-shaped."""
+
+    chat = types.SimpleNamespace(completions=object())
 
     def __init__(self, http_client=None):
         self._client = http_client or httpx2.AsyncClient(transport=httpx2.MockTransport(_upstream))
@@ -501,8 +505,49 @@ def test_langchain_replay_refuses_an_anthropic_model_with_another_client_layout(
     assert not hasattr(target, "_client")
 
 
+class _Completions:
+    """A resource the caller passed in, bound to an SDK client tracefork never sees."""
+
+
+def _half_foreign(side: str):
+    model = _LangChainModel()
+    model.client = model.async_client = None
+    setattr(model, "root_client" if side == "client" else "root_async_client", None)
+    setattr(model, side, _Completions())
+    return model
+
+
+@pytest.mark.parametrize("side", ["client", "async_client"])
+def test_langchain_replay_refuses_a_model_with_a_foreign_client_on_one_side(side):
+    with pytest.raises(BindError, match=f"'{side}'"):
+        LangChainAdapter().bind(_half_foreign(side), Tape(), mode="replay")
+    adapter = LangChainAdapter()
+    result = adapter.bind(_half_foreign(side), Tape(), mode="record")
+    adapter.teardown()
+    assert side in result.notes
+
+
 class _WebsocketProvider(_Holder):
     _responses_transport = "websocket"
+
+
+class _ChatCompletionsProvider(_WebsocketProvider):
+    _use_responses = False  # builds chat-completions models, which use httpx
+
+
+def test_agents_bind_accepts_a_websocket_provider_that_does_not_use_responses():
+    adapter = OpenAIAgentsAdapter()
+    result = adapter.bind(_ChatCompletionsProvider(_AsyncSDK()), Tape(), mode="replay")
+    adapter.teardown()
+    assert result.injected_fields
+
+
+def test_recording_a_target_bound_for_replay_says_why_it_cannot():
+    holder, adapter = _Holder(_SyncSDK()), _ADAPTERS[0]()
+    adapter.bind(holder, Tape(), mode="replay")
+    adapter.teardown()
+    with pytest.raises(BindError, match="bound for replay"):
+        _ADAPTERS[0]().bind(holder, Tape(), mode="record")
 
 
 class OpenAIResponsesWSModel(_Holder):

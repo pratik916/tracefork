@@ -13,6 +13,8 @@ from typing import Any
 
 from ..transport import AsyncTraceforkTransport, TraceforkTransport
 
+__all__ = ["UpstreamRouter", "routed_client", "is_tracefork_client", "original_client"]
+
 _UPSTREAM = "tracefork_upstream"
 # Client settings the replaced client would have applied to every request.
 _CLIENT_SETTINGS = ("headers", "auth", "timeout", "follow_redirects", "event_hooks")

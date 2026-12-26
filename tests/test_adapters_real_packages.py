@@ -495,3 +495,24 @@ def test_langchain_replay_refuses_a_wrapped_model(package, wrap):
     }[wrap]
     with pytest.raises(BindError):
         LangChainAdapter().bind(getattr(model, wrap)(*arguments), Tape(), mode="replay")
+
+
+@pytest.mark.parametrize("side", ["client", "async_client"])
+def test_langchain_replay_refuses_a_caller_supplied_client(side):
+    langchain_openai = pytest.importorskip("langchain_openai")
+    import httpx
+    import openai
+
+    hits = []
+
+    def live(request):
+        hits.append(request)
+        return httpx.Response(200, content=_openai_text(), headers=_JSON)
+
+    is_async = side == "async_client"
+    http = (httpx.AsyncClient if is_async else httpx.Client)(transport=httpx.MockTransport(live))
+    sdk = (openai.AsyncOpenAI if is_async else openai.OpenAI)(api_key="sk-fake", http_client=http)
+    model = langchain_openai.ChatOpenAI(model="gpt-4o", **{side: sdk.chat.completions})
+    with pytest.raises(BindError, match=side):
+        LangChainAdapter().bind(model, Tape(), mode="replay")
+    assert not hits

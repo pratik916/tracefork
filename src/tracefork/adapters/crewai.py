@@ -354,7 +354,9 @@ def make_event_listener(core: TraceforkCrewEventCore | None = None) -> Any:
 _MODEL_API_PATH = re.compile(
     r"(/chat/completions|/completions|/responses|/embeddings|/v\d+(beta)?/messages"
     r"|:(g|streamG)enerateContent|:(r|streamR)awPredict|/converse(-stream)?"
-    r"|/invoke(-with-response-stream)?|/api/(chat|generate)|/v\d+/chat)$"
+    r"|/invoke(-with-response-stream)?|/api/(chat|generate)|/v\d+/chat"
+    r"|/text/(chat|generation)(_stream)?|:(p|serverStreamingP)redict"
+    r"|/invocations(-response-stream)?)$"
 )
 
 
@@ -368,15 +370,37 @@ def _refuse_model_call(method: Any, url: Any) -> None:
         )
 
 
+def _from_request(request: Any, *_: Any, **__: Any) -> tuple[Any, Any]:
+    return request.method, request.url
+
+
 # (module, class, method, is_async, how to read (method, url) off the arguments)
 _REAL_TRANSPORTS: tuple[tuple[str, str, str, bool, Callable[..., tuple[Any, Any]]], ...] = (
-    ("httpx", "HTTPTransport", "handle_request", False, lambda r: (r.method, r.url)),
-    ("httpx", "AsyncHTTPTransport", "handle_async_request", True, lambda r: (r.method, r.url)),
-    ("httpx2", "HTTPTransport", "handle_request", False, lambda r: (r.method, r.url)),
-    ("httpx2", "AsyncHTTPTransport", "handle_async_request", True, lambda r: (r.method, r.url)),
-    ("aiohttp", "ClientSession", "_request", True, lambda method, url, **_: (method, url)),
-    ("requests.adapters", "HTTPAdapter", "send", False, lambda r, **_: (r.method, r.url)),
-    ("botocore.httpsession", "URLLib3Session", "send", False, lambda r: (r.method, r.url)),
+    ("httpx", "HTTPTransport", "handle_request", False, _from_request),
+    (
+        "httpx",
+        "AsyncHTTPTransport",
+        "handle_async_request",
+        True,
+        _from_request,
+    ),
+    ("httpx2", "HTTPTransport", "handle_request", False, _from_request),
+    (
+        "httpx2",
+        "AsyncHTTPTransport",
+        "handle_async_request",
+        True,
+        _from_request,
+    ),
+    ("aiohttp", "ClientSession", "_request", True, lambda method, url, *_, **__: (method, url)),
+    ("requests.adapters", "HTTPAdapter", "send", False, _from_request),
+    (
+        "botocore.httpsession",
+        "URLLib3Session",
+        "send",
+        False,
+        _from_request,
+    ),
 )
 
 
@@ -426,14 +450,30 @@ def _unguard(patched: list[tuple[Any, str, Any, Any]]) -> None:
 def _litellm_default_client(target: Any, client_cls: Any, is_async: bool) -> Any:
     """The client litellm would build when the session is unset."""
     utils = sys.modules.get("litellm.llms.openai.common_utils")
-    if utils is not None and target is sys.modules.get("litellm"):
+    litellm: Any = sys.modules.get("litellm")
+    if utils is not None and target is litellm:
         factory = utils.BaseOpenAILLM
         build = factory._get_async_http_client if is_async else factory._get_sync_http_client
-        return build()
+        # The factories return the current session when one is set, which after an
+        # earlier bind is a tracefork client still recording to that bind's tape.
+        sessions = target.client_session, target.aclient_session
+        target.client_session = target.aclient_session = None
+        try:
+            return build()
+        finally:
+            target.client_session, target.aclient_session = sessions
     return client_cls(follow_redirects=True)
 
 
 # ── the adapter ────────────────────────────────────────────────────────────────
+
+
+def _flush_client_cache(target: Any) -> None:
+    """litellm caches its provider clients under a key that ignores
+    ``client_session``: one built earlier would keep being used."""
+    cache = getattr(target, "in_memory_llm_clients_cache", None)
+    if cache is not None:
+        cache.flush_cache()
 
 
 class CrewAIAdapter(BaseFrameworkAdapter):
@@ -444,8 +484,22 @@ class CrewAIAdapter(BaseFrameworkAdapter):
     def __init__(self) -> None:
         super().__init__()
         self._guard: list[tuple[Any, str, Any, Any]] = []
+        self._recording: tuple[Any, dict[str, tuple[Any, Any]]] | None = None
+
+    def _end_recording(self) -> None:
+        """Give litellm its own sessions back: it is global, so calls made after
+        a recording ends would otherwise keep landing on the finished tape."""
+        if self._recording is None:
+            return
+        target, sessions = self._recording
+        self._recording = None
+        for name, (ours, original) in sessions.items():
+            if getattr(target, name, None) is ours:
+                setattr(target, name, original)
+        _flush_client_cache(target)
 
     def teardown(self) -> None:
+        self._end_recording()
         _unguard(self._guard)
         self._guard = []
         super().teardown()
@@ -472,6 +526,7 @@ class CrewAIAdapter(BaseFrameworkAdapter):
         ``uuid.uuid4`` draws are logged to the tape in record mode and served from
         it in replay.
         """
+        self._end_recording()
         looks_like_litellm = all(hasattr(target, attr) for attr in _LITELLM_SIGNATURE_ATTRS)
         if mode == "replay" and not looks_like_litellm:
             raise RuntimeError(
@@ -513,11 +568,18 @@ class CrewAIAdapter(BaseFrameworkAdapter):
             else:
                 for name in ("client_session", "aclient_session"):
                     original_client(target, name, getattr(target, name, None))
-            # litellm caches its provider clients under a key that ignores
-            # client_session: one built before this bind would keep being used.
-            cache = getattr(target, "in_memory_llm_clients_cache", None)
-            if cache is not None:
-                cache.flush_cache()
+            _flush_client_cache(target)
+            if router is not None:
+                self._recording = (
+                    target,
+                    {
+                        name: (ours, original_client(target, name, getattr(target, name, None)))
+                        for name, ours in (
+                            ("client_session", sync_client),
+                            ("aclient_session", async_client),
+                        )
+                    },
+                )
             target.client_session = sync_client
             target.aclient_session = async_client
             injected = ["client_session", "aclient_session"]

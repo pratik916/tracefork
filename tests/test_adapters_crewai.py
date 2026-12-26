@@ -523,7 +523,18 @@ _DEAD = "http://127.0.0.1:9"
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    "path", ["/v1/chat/completions", "/v1/messages", "/v1beta/models/m:generateContent"]
+    "path",
+    [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1beta/models/m:generateContent",
+        "/ml/v1/text/chat",
+        "/ml/v1/text/generation_stream",
+        "/v1/projects/p/models/m:predict",
+        "/v1/projects/p/models/m:serverStreamingPredict",
+        "/endpoints/e/invocations",
+        "/endpoints/e/invocations-response-stream",
+    ],
 )
 def test_replay_refuses_a_model_call_on_a_real_transport_until_teardown(path, is_async):
     def post():
@@ -557,9 +568,11 @@ _LOOPBACK_PORTS: set[int] = set()
 
 
 @pytest.fixture
-def loopback():
+def loopback(monkeypatch):
     """A loopback model server answering every POST with a chat completion, or
     with the next body queued in ``replies``."""
+    for name in ("NO_PROXY", "no_proxy"):  # default clients read the proxy variables
+        monkeypatch.setenv(name, "127.0.0.1")
     served, replies = [], []
 
     class Handler(BaseHTTPRequestHandler):
@@ -577,7 +590,7 @@ def loopback():
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     _LOOPBACK_PORTS.add(server.server_address[1])
     yield f"http://127.0.0.1:{server.server_address[1]}", served, replies
     _LOOPBACK_PORTS.discard(server.server_address[1])
@@ -685,6 +698,61 @@ def test_real_crew_with_a_tool_records_and_replays_with_default_arguments(
     assert len(served) == len(tape.exchanges) == 2
     assert result.transport.fully_consumed()
     assert result.nondet.fully_consumed()
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("replay_between", [False, True])
+def test_real_litellm_records_twice_without_touching_the_first_tape(
+    real_litellm, loopback, replay_between, is_async
+):
+    url, served, _ = loopback
+
+    def call():
+        ask = {
+            "model": "openai/gpt-4o",
+            "api_base": url + "/v1",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        if is_async:
+            return asyncio.run(real_litellm.acompletion(**ask))
+        return real_litellm.completion(**ask)
+
+    def run(tape, mode):
+        adapter = CrewAIAdapter()
+        adapter.bind(real_litellm, tape, mode=mode)
+        try:
+            assert call().choices[0].message.content == "from the server"
+        finally:
+            adapter.teardown()
+
+    real_litellm.client_session = real_litellm.aclient_session = None
+    first, second = Tape(), Tape()
+    run(first, "record")
+    if replay_between:
+        run(first, "replay")
+    run(second, "record")
+    assert (len(first.exchanges), len(second.exchanges), len(served)) == (1, 1, 2)
+    call()  # litellm is global: later calls must not land on a finished tape
+    assert (len(first.exchanges), len(second.exchanges)) == (1, 1)
+
+
+def test_replay_leaves_a_requests_adapter_that_forwards_positionally_alone(loopback):
+    requests = pytest.importorskip("requests")
+    url, served, _ = loopback
+
+    class Forwarding(requests.adapters.HTTPAdapter):
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            return super().send(request, stream, timeout, verify, cert, proxies)
+
+    adapter = CrewAIAdapter()
+    adapter.bind(_fake_litellm_module(), Tape(), mode="replay", patch_uuid=False)
+    try:
+        with requests.Session() as session:
+            session.mount("http://", Forwarding())
+            assert session.post(url + "/tool", data=b"{}").status_code == 200
+    finally:
+        adapter.teardown()
+    assert len(served) == 1
 
 
 def test_guards_torn_down_out_of_order_leave_nothing_refusing():

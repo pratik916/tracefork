@@ -781,7 +781,7 @@ def _iter_spans_sorted(resource_spans: list[Any]) -> list[dict[str, Any]]:
     spans: list[dict[str, Any]] = []
     for rs in resource_spans:
         unread = [k for k in ("instrumentationLibrarySpans", "scope_spans") if rs.get(k)]
-        if unread and "scopeSpans" not in rs:
+        if unread and not rs.get("scopeSpans"):
             raise IngestError(f"spans under {unread[0]!r} are not read; expected 'scopeSpans'")
         for ss in rs.get("scopeSpans", []):
             spans.extend(ss.get("spans", []))

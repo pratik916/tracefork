@@ -127,7 +127,10 @@ def _uses_websocket(target: Any) -> bool:
     """``OpenAIResponsesWSModel``, or an ``OpenAIProvider`` set to build them."""
     if any(cls.__name__ == "OpenAIResponsesWSModel" for cls in type(target).__mro__):
         return True
-    return getattr(target, "_responses_transport", None) == "websocket"
+    # A provider with `_use_responses` off builds chat-completions models, over httpx.
+    return getattr(target, "_responses_transport", None) == "websocket" and bool(
+        getattr(target, "_use_responses", True)
+    )
 
 
 def _default_uses_websocket() -> bool:

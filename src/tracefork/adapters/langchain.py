@@ -41,6 +41,7 @@ from ..nondet import NondetSource
 from ..tape import Tape
 from .base import (
     BaseFrameworkAdapter,
+    BindError,
     BindResult,
     Step,
     StepDAG,
@@ -668,11 +669,27 @@ class LangChainAdapter(BaseFrameworkAdapter):
         else:
             injected = []
         require_injection(injected, mode, target)
+        foreign = [
+            side
+            for side in ("client", "async_client")
+            if family == "openai"
+            and injected
+            and side not in injected
+            and getattr(target, side, None) is not None
+        ]
+        partial = (
+            f"the model was built with its own {' and '.join(map(repr, foreign))}, which "
+            "tracefork cannot replace; pass http_client=/http_async_client= instead"
+            if foreign
+            else ""
+        )
+        if partial and mode == "replay":
+            raise BindError(f"replay: {partial}, so those calls would still go out live")
 
         active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = (
-            ""
+            partial
             if injected
             else (
                 "no known LLM-client attribute found on target "

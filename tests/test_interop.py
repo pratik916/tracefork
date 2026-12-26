@@ -800,6 +800,9 @@ def test_ingest_does_not_drop_a_resource_that_uses_an_unread_spelling(key):
     export["resourceSpans"].append({key: [{"spans": [span]}]})
     with pytest.raises(IngestError, match=key):
         ingest_otel_trace(export)
+    export["resourceSpans"][-1]["scopeSpans"] = []
+    with pytest.raises(IngestError, match=key):
+        ingest_otel_trace(export)
 
 
 @pytest.mark.parametrize(
