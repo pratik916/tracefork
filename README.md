@@ -421,7 +421,10 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
 - **Providers** — OpenAI, Gemini, and AWS Bedrock (a second, parallel botocore seam with SigV4
   canonicalization and a standalone event-stream codec).
 - **Localhost proxy** (`proxy.py`) — a base-URL record/replay proxy for non-Python clients
-  (curl, Node, Go).
+  (curl, Node, Go). Replay matches method and path as well as the body, where the tape recorded
+  them (format v9 on; `proxy replay` says how many exchanges did not). The host is never
+  compared, and the query string is not checked under the default matcher, because it is never
+  stored; `--matcher gemini` or `redacting` checks it.
 - **Redaction** (`redact.py`) — opt-in secret/PII scrubbing; metadata redaction stays
   bit-exact-replayable, content redaction is marked forensic-only. Request URLs are stored
   without userinfo, query or fragment. A tape never stores redactor rules: the CLI tries

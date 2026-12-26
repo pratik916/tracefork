@@ -5,9 +5,9 @@ httpx2 seam can't reach: curl, Node, Go, or any Python code you don't control.
 ``http://127.0.0.1:<port>`` instead of the provider directly. Record mode
 forwards each request to the real upstream (over TLS, real network) and tees
 request+response bytes into a ``Tape``; replay mode serves recorded bytes back
-with **no upstream at all** — an unrecorded request (or a real request-body
-change) is a hard error, mirroring ``transport.py``'s replay contract at this
-layer. This is a **base-URL proxy, not a transparent TLS MITM**: it does not
+with **no upstream at all** — an unrecorded request (another method, another
+path or a real request-body change) is a hard error, mirroring
+``transport.py``'s replay contract at this layer. This is a **base-URL proxy, not a transparent TLS MITM**: it does not
 generate a CA or intercept a client's ``CONNECT`` tunnel, so a client must be
 able to set its own base URL (every major provider SDK, curl, and any HTTP
 client can) — see the module's honest-scope note below for exactly what this
@@ -36,6 +36,17 @@ completely unchanged; request matching for the replay-time divergence check is
 matcher, i.e. raw ``sha256`` of the request body — byte-for-byte the same
 contract as the in-process transport).
 
+**Method and path** are checked on top of the matcher's fingerprint, against
+what the tape recorded per exchange; an exchange with no recorded method or URL
+(a pre-v9 or hand-built tape) is not checked for what it lacks. The host is
+never compared. A URL recorded by this proxy must have the same
+(percent-decoded) path; one recorded by the in-process transport may differ by
+a leading prefix such as ``/v1``, since clients split base URL and path
+differently. A matcher with ``match_url=False`` skips the path check only. The
+**query string is not checked** under body-only matchers: it is never stored,
+because it can carry credentials (``--matcher gemini`` or ``redacting`` checks
+it).
+
 **Streaming (SSE).** Record mode tees the upstream response chunk-by-chunk
 *while forwarding* it (``httpx2``'s ``stream=True`` + ``aiter_bytes()``, wired
 into a ``StreamingResponse``) rather than buffering the whole body before the
@@ -52,6 +63,7 @@ bytes starting with ``event:``/``data:`` serve as ``text/event-stream``, else
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from urllib.parse import unquote, urlsplit
 
 import httpx2
 from fastapi import FastAPI, Request
@@ -61,7 +73,7 @@ from starlette.datastructures import Headers
 from .constants import PROXY_BOUNDARY
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
-from .redact import stored_response
+from .redact import RedactingMatcher, stored_response, stored_url
 from .tape import Tape
 from .transport import fingerprint_queues
 
@@ -117,6 +129,31 @@ def _matcher_request_view(request: Request, body: bytes) -> httpx2.Request:
         headers=_forwardable_headers(request.headers),
         content=body,
     )
+
+
+def _host_and_path(url: str) -> tuple[str, str]:
+    """(host, percent-decoded path) of a stored URL; path `""` when unknown."""
+    if not url:
+        return "", ""
+    parts = urlsplit(url)
+    return parts.netloc, unquote(parts.path) or "/"
+
+
+def _checks_url(matcher: RequestMatcher) -> bool:
+    """False only for a matcher that says URLs are not part of the identity."""
+    while isinstance(matcher, RedactingMatcher):
+        matcher = matcher.inner
+    return getattr(matcher, "match_url", True)
+
+
+def _paths_match(recorded_host: str, recorded: str, live: str) -> bool:
+    if not recorded or recorded == live:
+        return True
+    if recorded_host == urlsplit(_MATCHER_ORIGIN).netloc:
+        return False
+    # An in-process tape: the client's base URL may have held a path prefix.
+    shorter, longer = sorted((recorded, live), key=len)
+    return shorter != "/" and longer.endswith(shorter)
 
 
 def _sniff_content_type(body: bytes) -> str:
@@ -190,6 +227,10 @@ class RecordProxy:
                 matcher.stored_request(client_req),
                 stored_response(tape, b"".join(chunks), matcher, content_type=content_type),
                 arrival=arrival,
+                # The client-facing URL, never the upstream one: replay sees
+                # the client's path, without any upstream base path.
+                request_url=stored_url(str(client_req.url), matcher),
+                request_method=client_req.method,
             )
 
         return StreamingResponse(body_iterator(), status_code=status_code, media_type=content_type)
@@ -204,14 +245,15 @@ class ReplayProxy:
 
     Requests are correlated to their recorded exchange by matcher fingerprint,
     not position, since an HTTP server can see independent client connections
-    arrive in any order. Identical requests are served in the order they arrived
+    arrive in any order, and then by method and path (see the module
+    docstring). Identical requests are served in the order they arrived
     at record time (see `transport.fingerprint_queues`); separate connections
     can still arrive in a different order at replay, which the proxy cannot
     detect, and completion order is not reproduced. A proxy tape recorded before
     format v8 holds neither arrival order nor a concurrency log, so its identical
     requests are served in completion order with no warning. A
-    request whose fingerprint has no (remaining) recorded match — an
-    unrecorded request, or a real body/field change the matcher does not
+    request with no (remaining) recorded match — an
+    unrecorded request, another method or path, or a real body/field change the matcher does not
     normalize away — is a hard error (`DivergenceError`, surfaced as HTTP 502).
     A change the matcher normalizes away (e.g. a volatile header/field via a
     `CanonicalizingMatcher`) is tolerated, matching `transport.py`'s existing
@@ -223,19 +265,42 @@ class ReplayProxy:
         self.matcher: RequestMatcher = matcher or IDENTITY_MATCHER
         self.matched = 0
         self._fp_queue = fingerprint_queues(tape, self.matcher)
+        self._check_url = _checks_url(self.matcher)
+        self._recorded = [
+            (
+                tape.exchange_method(i),
+                *_host_and_path(tape.request_urls[i] if i < len(tape.request_urls) else ""),
+            )
+            for i in range(len(tape.exchanges))
+        ]
+        #: Exchanges lacking a method or URL, which are not checked for it.
+        self.unchecked = sum(1 for method, _host, path in self._recorded if not (method and path))
+
+    def _compatible(self, idx: int, method: str, path: str) -> bool:
+        recorded_method, host, recorded_path = self._recorded[idx]
+        if recorded_method and recorded_method != method:
+            return False
+        return not self._check_url or _paths_match(host, recorded_path, path)
 
     async def handle(self, request: Request) -> Response:
         body = await request.body()
         client_req = _matcher_request_view(request, body)
         live_fp = self.matcher.live_fingerprint(client_req)
         queue = self._fp_queue.get(live_fp)
-        if not queue:
+        # Scrubbed like the recorded URL, so a redacting matcher compares like with like.
+        _host, path = _host_and_path(stored_url(str(client_req.url), self.matcher))
+        idx = next(
+            (i for i in queue or () if self._compatible(i, client_req.method, path)),
+            None,
+        )
+        if queue is None or idx is None:
+            why = "; that body was recorded, but for another method or path" if queue else ""
             raise DivergenceError(
                 f"proxy replay: no recorded exchange matches request "
                 f"{request.method} {request.url.path} (fingerprint {live_fp[:12]}; "
-                f"served {self.matched}/{len(self.tape.exchanges)})"
+                f"served {self.matched}/{len(self.tape.exchanges)}){why}"
             )
-        idx = queue.popleft()
+        queue.remove(idx)
         _rec_req, rec_resp = self.tape.exchange(idx)
         self.matched += 1
         return Response(content=rec_resp, status_code=200, media_type=_sniff_content_type(rec_resp))

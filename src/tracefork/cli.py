@@ -2463,8 +2463,9 @@ def proxy(
     Record mode forwards each request to --upstream over the real network and
     tees request+response bytes into --tape (created fresh if it doesn't exist
     yet). Replay mode serves recorded bytes from --tape with NO upstream — an
-    unrecorded request, or a real request-body change, is a hard error (HTTP
-    502).
+    unrecorded request (another method or path, or a real request-body change)
+    is a hard error (HTTP 502). The query string is not checked under the
+    identity matcher.
 
     This mode has NO in-process NondetSource (a non-Python client can't read
     one), so it sits OUTSIDE tracefork's full determinism boundary: bit-exact
@@ -2512,6 +2513,12 @@ def proxy(
     replay_app = build_replay_app(tape, matcher=m)
     typer.echo(f"\n  tracefork proxy replay -> http://127.0.0.1:{port}")
     typer.echo(f"  tape: {tape_path} ({len(tape.exchanges)} exchange(s))\n")
+    unchecked = replay_app.state.proxy.unchecked
+    if unchecked:
+        typer.echo(
+            f"  note: {unchecked} of {len(tape.exchanges)} exchange(s) record no request method "
+            "or URL; what is missing is not checked, only the request body\n"
+        )
     uvicorn.run(replay_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 
 
