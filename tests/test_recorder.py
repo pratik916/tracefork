@@ -15,6 +15,7 @@ from tests.fakes import (
     make_tool_use_response,
 )
 from tracefork import AsyncRecorder, Recorder
+from tracefork.nondet import ReplayNondet
 from tracefork.redact import safe_defaults
 
 TOOL_RESP = make_tool_use_response("book_flight", {"destination": "Tokyo", "seats": 1})
@@ -218,3 +219,60 @@ async def test_async_recorder_captures_exchange():
         )
     assert len(rec.tape.exchanges) == 1
     assert rec.tape.agent_name == "async-test"
+
+
+# ── the recorder's NondetSource, and keeping SDK ids out of the draw log ──────
+
+
+def _ask(client: anthropic.Anthropic, text: str = "hi") -> None:
+    client.messages.create(
+        model="claude-sonnet-4-6", max_tokens=10, messages=[{"role": "user", "content": text}]
+    )
+
+
+def test_recorder_nondet_draws_are_only_the_agents_own():
+    with Recorder(_sync_client(ScriptedFakeLLM([TEXT_RESP, TEXT_RESP]))) as rec:
+        stamp = rec.nondet.now_iso()
+        _ask(rec.client)
+        ident = rec.nondet.new_uuid_hex()
+        number = rec.nondet.random_float()
+        _ask(rec.client)
+        direct = _uuid.uuid4().hex
+    assert [kind for kind, _ in rec.tape.draws] == ["clock", "uuid", "random", "uuid"]
+    assert rec.tape.provenance["sdk_ids_excluded"] == "true"
+
+    replay = ReplayNondet(rec.tape.draws)
+    assert (replay.now_iso(), replay.new_uuid_hex(), replay.random_float()) == (
+        stamp,
+        ident,
+        number,
+    )
+    assert replay.new_uuid_hex() == direct
+    assert replay.fully_consumed()
+
+
+async def test_async_recorder_nondet_draws_are_only_the_agents_own():
+    async with AsyncRecorder(_async_client(AsyncScriptedFakeLLM([TEXT_RESP]))) as rec:
+        rec.nondet.now_iso()
+        await rec.client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=10,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        rec.nondet.new_uuid_hex()
+    assert [kind for kind, _ in rec.tape.draws] == ["clock", "uuid"]
+    assert rec.tape.provenance["sdk_ids_excluded"] == "true"
+
+
+@pytest.mark.parametrize("recorder", [Recorder, AsyncRecorder])
+def test_recorder_nondet_needs_the_context_manager(recorder):
+    client = _sync_client(ScriptedFakeLLM([]))
+    with pytest.raises(RuntimeError, match="context manager"):
+        _ = recorder(client).nondet
+
+
+def test_recorder_restores_uuid4_after_an_exception():
+    orig = _uuid.uuid4
+    with pytest.raises(KeyError), Recorder(_sync_client(ScriptedFakeLLM([]))):
+        raise KeyError("boom")
+    assert _uuid.uuid4 is orig

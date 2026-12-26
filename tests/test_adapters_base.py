@@ -195,6 +195,27 @@ def test_uuid_patch_install_and_restore_idempotent():
     assert isinstance(uuid.uuid4(), uuid.UUID)
 
 
+def _sdk_shaped_idempotency_key():
+    """A function shaped like the SDK's own `_base_client._idempotency_key`."""
+    scope = {"__name__": "anthropic._base_client", "uuid": uuid}
+    exec("def _idempotency_key():\n    return uuid.uuid4().hex", scope)  # noqa: S102
+    return scope["_idempotency_key"]
+
+
+@pytest.mark.parametrize("excluded", [True, False])
+def test_uuid_patch_skips_the_sdk_idempotency_draw_only_on_a_marked_tape(excluded):
+    sdk_key = _sdk_shaped_idempotency_key()
+    nondet = ReplayNondet([("uuid", "c" * 32)], sdk_ids_excluded=excluded)
+    patch = UuidPatch(nondet)
+    patch.install()
+    try:
+        key = sdk_key()
+    finally:
+        patch.restore()
+    assert (key == "c" * 32) is not excluded
+    assert nondet.fully_consumed() is not excluded
+
+
 # ── registry ────────────────────────────────────────────────────────────────
 
 

@@ -393,7 +393,13 @@ def _root(
 @app.command()
 def replay(
     tape_path: Path = typer.Argument(None, help="Path to a .tape.sqlite file"),  # noqa: B008
-    agent: str = typer.Option(None, "--agent", "-a", help="Import path of agent fn (pkg.mod:fn)"),
+    agent: str = typer.Option(
+        None,
+        "--agent",
+        "-a",
+        help="Import path of agent fn (pkg.mod:fn), called as fn(client), "
+        "or fn(client, nondet=...) if it declares nondet",
+    ),
     check: Path = typer.Option(  # noqa: B008
         None,
         "--check",
@@ -473,7 +479,13 @@ def _run_replay_check(fixtures_dir: Path) -> None:
 @app.command()
 def verify(
     tape_path: Path = typer.Argument(None, help="Single tape to verify"),  # noqa: B008
-    agent: str = typer.Option(None, "--agent", "-a", help="Import path of agent fn"),
+    agent: str = typer.Option(
+        None,
+        "--agent",
+        "-a",
+        help="Import path of agent fn, called as fn(client), "
+        "or fn(client, nondet=...) if it declares nondet",
+    ),
     corpus: bool = typer.Option(
         False,
         "--corpus",

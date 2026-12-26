@@ -164,4 +164,5 @@ def test_recorder_default_record_basis_leaves_provenance_unchanged():
         "matcher_name": "identity",
         "boundary_guard": "false",
         "nondet_mode": "recording",
+        "sdk_ids_excluded": "true",
     }

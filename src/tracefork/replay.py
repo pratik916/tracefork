@@ -3,7 +3,15 @@
 `ReplayVerifier` loads a tape, runs the caller's agent function with a
 `TraceforkTransport("replay", tape)`, and returns a `VerificationResult`
 describing whether the replay was bit-exact. `DriftDoctor` classifies why
-a divergence happened when it wasn't. Before that, an opt-in provenance check
+a divergence happened when it wasn't.
+
+**The agent's own draws.** For a tape marked `sdk_ids_excluded` (made by
+`Recorder`) that has draws, `uuid.uuid4` serves them while the agent runs. An
+agent with a `nondet` parameter is called as `agent_fn(client, nondet=...)` with
+the tape's `ReplayNondet` (on an unmarked tape only if the parameter is
+required). `bit_exact` speaks of requests only: draws left over do not fail it.
+
+Before replaying, an opt-in provenance check
 (`ProvenanceMismatchError`) compares the tape's recorded `matcher_name` (see
 `tape.Tape.provenance`) against the matcher this replay is actually using,
 firing only when the tape carries a non-empty provenance block.
@@ -20,6 +28,7 @@ from __future__ import annotations
 
 import enum
 import importlib
+import inspect
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,7 +42,7 @@ from .certificate import ReplayCertificate
 from .divergence import DivergenceDiagnostic, diagnose, diagnostic_to_dict
 from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher, get_matcher, registered_matchers
-from .nondet import DivergenceError, find_divergence
+from .nondet import DivergenceError, ReplayNondet, UuidPatch, find_divergence, replay_nondet
 from .observability import instrument
 from .redact import capture_redactor, safe_defaults, shows_redaction
 from .tape import Tape
@@ -177,7 +186,22 @@ class _LastRequestTransport(httpx2.BaseTransport):
         # return a real `httpx.Response` — see its docstring), but this class
         # is only ever constructed here wrapping the default-flavored
         # (httpx2) transport, so the cast is accurate, not just convenient.
-        return cast("httpx2.Response", self._inner.handle_request(request))
+        response = self._inner.handle_request(request)
+        # Served: a later divergence (a draw) is not about this request.
+        self.last_request = None
+        return cast("httpx2.Response", response)
+
+
+def _takes_nondet(agent_fn: Callable[..., Any], *, marked: bool) -> bool:
+    """Whether to call `agent_fn(client, nondet=...)`. An optional `nondet` is
+    only filled for a tape whose draws are known to be the agent's own."""
+    try:
+        param = inspect.signature(agent_fn).parameters.get("nondet")
+    except (TypeError, ValueError):
+        return False
+    if param is None or param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+        return False
+    return marked or param.default is param.empty
 
 
 class ReplayVerifier:
@@ -186,7 +210,7 @@ class ReplayVerifier:
     def __init__(
         self,
         tape: Tape,
-        agent_fn: Callable[[anthropic.Anthropic], Any],
+        agent_fn: Callable[..., Any],
         *,
         api_key: str = "sk-ant-replay",
         matcher: RequestMatcher | None = None,
@@ -209,7 +233,7 @@ class ReplayVerifier:
 
         divergence: DivergenceReport | None = None
         try:
-            self._agent_fn(client)
+            self._run_agent(client)
         except DivergenceError as e:
             divergence = DivergenceReport(
                 step_index=inner._i,
@@ -250,6 +274,23 @@ class ReplayVerifier:
             forensic_only=bit_exact and is_forensic_only(self._tape, self._matcher),
         )
 
+    def _run_agent(self, client: anthropic.Anthropic) -> None:
+        """Call the agent with this tape's draws available (see the module docstring)."""
+        nondet: ReplayNondet = replay_nondet(self._tape.draws, self._tape.provenance)
+        marked = nondet.sdk_ids_excluded
+        # An unmarked or draw-less tape leaves `uuid4` real.
+        patch = UuidPatch(nondet) if marked and self._tape.draws else None
+        if patch is not None:
+            patch.install()
+        try:
+            if _takes_nondet(self._agent_fn, marked=marked):
+                self._agent_fn(client, nondet=nondet)
+            else:
+                self._agent_fn(client)
+        finally:
+            if patch is not None:
+                patch.restore()
+
     def _check_provenance(self) -> None:
         """Opt-in: if `self._tape.provenance` is non-empty and recorded a
         `matcher_name` (see `Recorder`/`AsyncRecorder` in `recorder.py`),
@@ -278,10 +319,8 @@ class ReplayVerifier:
         self, step_index: int, live_request: httpx2.Request | None
     ) -> DivergenceDiagnostic | None:
         """Best-effort structured diff for the divergence at `step_index`.
-        `None` when there's no live request captured (defensive only — every
-        `DivergenceError` caught above is raised from inside
-        `_LastRequestTransport.handle_request`, which always sets
-        `last_request` first) or no corresponding recorded exchange (see
+        `None` when there's no live request captured (the divergence came from
+        a nondeterminism draw, not a request) or no corresponding recorded exchange (see
         `divergence.diagnose`)."""
         if live_request is None:
             return None
@@ -290,7 +329,7 @@ class ReplayVerifier:
 
 def verify_for_artifact(
     tape: Tape,
-    agent_fn: Callable[[anthropic.Anthropic], Any],
+    agent_fn: Callable[..., Any],
     supplied: RequestMatcher | None = None,
 ) -> VerificationResult:
     """`ReplayVerifier` for results that get written to a file (report, receipt,

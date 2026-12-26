@@ -63,7 +63,12 @@ The product lives in `src/tracefork/`:
   is the negative control (fresh values → forced divergence). `random_float()` logs the exact
   `float.hex()` string (lossless round-trip, no float-formatting dust) and, like `now_iso()`,
   is additive/opt-in — an agent must be handed the active `NondetSource` explicitly; nothing
-  patches `random` globally the way `Recorder` patches `uuid.uuid4`. `get_env(name,
+  patches `random` globally the way `Recorder` patches `uuid.uuid4`. `UuidPatch` (re-exported
+  by `adapters/`) is that one patch; for a source with `sdk_ids_excluded` it leaves the SDK's
+  `_idempotency_key` uuid real and unrecorded (a header, never matched or stored), so the log
+  holds only the agent's draws. `replay_nondet(draws, provenance)` sets the flag from the
+  tape's `sdk_ids_excluded` marker; unmarked (older) tapes keep the mixed log and its in-step
+  consumption, and cannot be read directly with `ReplayNondet`. `get_env(name,
   default=None)` logs a NUL-joined `"{flag}\0{name}\0{value}"` string so an unset variable
   round-trips distinctly from `""` and `ReplayNondet.get_env` can assert the replayed call
   names the SAME variable the tape recorded. `read_file(path)` pre-checks
@@ -78,7 +83,7 @@ The product lives in `src/tracefork/`:
   (`redact.py`) is in use, `None` otherwise (byte-identical to before). `nondet.py` stays a
   zero-internal-import leaf module (it takes a plain `Callable`, not `redact.py`'s
   `Redactor` type) — the same non-httpx-redaction pattern `tools.py` already established. A
-  redacted draw still replays deterministically (`ReplayNondet` is unmodified) but replays
+  redacted draw still replays deterministically (no redaction step on replay) but replays
   AS the placeholder, never the live secret. The size cap remains the pre-redaction
   mitigating control (it gates on the real file size before any redaction runs).
   `find_divergence()` unwraps a
@@ -225,9 +230,11 @@ The product lives in `src/tracefork/`:
   its real model instead of silently defaulting to Sonnet pricing.
 - `recorder.py` — `Recorder` context manager wraps a real `anthropic.Anthropic` at its
   `_client._transport` seam (via `client.copy(http_client=...)`, so base_url / auth_token /
-  default headers are preserved). Patches `uuid.uuid4` globally; **does not** patch
+  default headers are preserved). Patches `uuid.uuid4` globally (`UuidPatch`), marks the tape
+  `sdk_ids_excluded`, and exposes its `NondetSource` as `rec.nondet`; **does not** patch
   `datetime.datetime` (immutable C type in 3.12+, and a subclass breaks the SDK's pydantic
-  schema builder) — agents needing deterministic clocks/random read `NondetSource` directly.
+  schema builder) — agents needing deterministic clocks/random take `rec.nondet`. The `with`
+  block should hold only the agent: draws made outside it will not line up on replay.
   Optionally wraps the recording window in a `BoundaryGuard` (see `boundary_guard.py`).
   An opt-in `checkpoint_path=` wires a `CheckpointWriter` (see `checkpoint.py`) into
   the transport's `on_exchange` hook so each exchange is durably committed as it
@@ -874,7 +881,12 @@ The product lives in `src/tracefork/`:
   and a `digest()` match per fixture — `tracefork replay --check <dir>` (an empty corpus fails). `fixtures.py` holds
   the tiny deterministic agents the corpus is built from (kept out of `validate.py` so the
   corpus doesn't couple to fault-testing concerns); `scripts/gen_replay_fixtures.py`
-  (re)generates the corpus offline. `ReplayVerifier.verify()` also runs an opt-in provenance
+  (re)generates the corpus offline. For a marked tape with draws, `verify()` serves
+  `uuid.uuid4` from them while the agent runs, and passes `nondet=` (the tape's
+  `ReplayNondet`) to an agent that declares it (on an unmarked tape only if required);
+  `bit_exact` still speaks of requests only. `fork`/`blame`/`tournament`/`evals` do not do
+  this yet: they call `agent_fn(client)`, so an agent with a required `nondet` cannot be
+  forked. `ReplayVerifier.verify()` also runs an opt-in provenance
   check: if the tape's `provenance` (see `tape.py`) is non-empty and recorded a
   `matcher_name`, a mismatch against the matcher actually used at replay raises a distinct
   `ProvenanceMismatchError` instead of a generic byte-diff divergence; empty provenance

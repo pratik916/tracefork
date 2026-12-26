@@ -251,6 +251,14 @@ outside it — and the verifier *detects* the resulting drift rather than paperi
 opt-in `BoundaryGuard` turns the catchable violations into a loud error at record time. See
 [`SPIKE0.md`](https://github.com/pratik916/tracefork/blob/main/SPIKE0.md) for how the boundary was de-risked.
 
+**Your agent's own draws.** Take the recorder's source as `rec.nondet` and declare it on the
+agent, `def agent(client, nondet): ...`; `replay` and `verify` then pass the recorded draws
+back as `nondet=`, and serve direct `uuid.uuid4()` calls from the tape too. Keep only the agent
+inside the `with` block. `fork`, `blame`, `tournament` and `eval` do not supply a source yet, so
+an agent that requires `nondet` cannot be forked. To read a tape's draws yourself, use
+`tracefork.nondet.replay_nondet(tape.draws, tape.provenance)`. Tapes recorded before the SDK's
+idempotency-key uuids were left out mix them with yours; re-record to read those directly.
+
 **Identical concurrent requests** have the same body, so they are matched to their responses
 by the order in which they reached the transport when recorded. Replay assumes the same order,
 and body hashes cannot show when it differs. A cold `AsyncAnthropic` resolves its platform

@@ -1,6 +1,7 @@
 """Replay + DriftDoctor tests — all offline, no API keys."""
 
 import json
+import uuid
 from pathlib import Path
 
 import anthropic
@@ -9,6 +10,8 @@ import pytest
 
 from tests.fakes import ScriptedFakeLLM, make_text_response, make_tool_use_response
 from tracefork.matcher import bedrock_matcher
+from tracefork.nondet import NondetSource
+from tracefork.recorder import Recorder
 from tracefork.replay import (
     DriftCause,
     DriftDoctor,
@@ -303,3 +306,78 @@ def test_fixture_corpus_check_fails_on_an_empty_manifest(tmp_path):
 
     assert result.fixtures == []
     assert not result.all_passed
+
+
+# ── replaying an agent's own nondeterminism draws ─────────────────────────────
+
+
+def _record_with_recorder(agent, *, pass_nondet: bool) -> Tape:
+    fake = ScriptedFakeLLM([TEXT_RESP, TEXT_RESP])
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake", http_client=httpx2.Client(transport=fake), max_retries=0
+    )
+    with Recorder(client) as rec:
+        if pass_nondet:
+            agent(rec.client, nondet=rec.nondet)
+        else:
+            agent(rec.client)
+    return rec.tape
+
+
+def _say(client: anthropic.Anthropic, text: str) -> None:
+    client.messages.create(
+        model="claude-sonnet-4-6", max_tokens=10, messages=[{"role": "user", "content": text}]
+    )
+
+
+def _nondet_agent(client: anthropic.Anthropic, nondet: NondetSource) -> None:
+    _say(client, f"at {nondet.now_iso()} id {nondet.new_uuid_hex()}")
+    _say(client, f"roll {nondet.random_float()} id {uuid.uuid4().hex}")
+
+
+def _uuid_agent(client: anthropic.Anthropic) -> None:
+    _say(client, f"id {uuid.uuid4().hex}")
+
+
+@pytest.mark.parametrize(("agent", "pass_nondet"), [(_nondet_agent, True), (_uuid_agent, False)])
+def test_verifier_replays_the_agents_own_draws(agent, pass_nondet, tmp_path):
+    tape = _record_with_recorder(agent, pass_nondet=pass_nondet)
+    path = str(tmp_path / "t.tape.sqlite")
+    tape.save(path)
+    original = uuid.uuid4
+
+    result = ReplayVerifier(Tape.load(path), agent).verify()
+
+    assert result.bit_exact, result.divergence
+    assert uuid.uuid4 is original
+
+
+def test_extra_draw_is_reported_as_unrecorded_nondet_without_a_request_diff():
+    tape = _record_with_recorder(_nondet_agent, pass_nondet=True)
+
+    def drifted(client: anthropic.Anthropic, nondet: NondetSource) -> None:
+        _say(client, f"at {nondet.now_iso()} id {nondet.new_uuid_hex()}")
+        nondet.now_iso()
+
+    original = uuid.uuid4
+    result = ReplayVerifier(tape, drifted).verify()
+
+    assert result.divergence is not None
+    assert DriftDoctor.classify(result.divergence) is DriftCause.UNRECORDED_NONDET
+    assert result.divergence.diag is None
+    assert uuid.uuid4 is original
+
+
+def test_unmarked_tape_leaves_uuid4_and_optional_nondet_alone():
+    tape = _record_tape([TEXT_RESP])
+    tape.draws = [("clock", "2026-01-01T00:00:00+00:00")]
+    original = uuid.uuid4
+    seen: list[object] = []
+
+    def agent(client: anthropic.Anthropic, nondet: NondetSource | None = None) -> None:
+        seen.extend([nondet, uuid.uuid4 is original])
+        uuid.uuid4()
+        _agent_fn(client)
+
+    assert ReplayVerifier(tape, agent).verify().bit_exact
+    assert seen == [None, True]

@@ -2,12 +2,14 @@
 
 `Recorder` wraps a sync `anthropic.Anthropic` client; `AsyncRecorder` wraps an
 `anthropic.AsyncAnthropic` client. Both are context managers. Inside the `with`
-block, `uuid.uuid4` is patched globally so agent-generated IDs are recorded.
+block, `uuid.uuid4` is patched globally so agent-generated IDs are recorded (the
+SDK's own idempotency-key ids are left out, see `nondet.py`). Draws made inside
+the block but outside the agent will not line up on replay.
 `datetime.datetime.now` is NOT patched here — it is a C classmethod on an
 immutable type (Python 3.12+) and replacing `datetime.datetime` with a subclass
 breaks pydantic's lazy schema builder inside the Anthropic SDK. Agents that need
 deterministic timestamps or random draws should call `nondet.now_iso()` /
-`nondet.random_float()` via `NondetSource` (see `nondet.py`) — like the clock,
+`nondet.random_float()` on the recorder's `nondet` property — like the clock,
 `random` is not patched globally here.
 
 An opt-in `boundary_guard=True` (or `TraceforkConfig(boundary_guard=True)`)
@@ -33,8 +35,6 @@ Usage (async):
 
 from __future__ import annotations
 
-import uuid as _uuid_module
-from collections.abc import Callable
 from typing import Any
 
 import anthropic
@@ -49,7 +49,7 @@ from .boundary_guard import (
 from .checkpoint import CheckpointWriter
 from .config import TraceforkConfig
 from .matcher import IDENTITY_MATCHER, RequestMatcher
-from .nondet import RecordingNondet
+from .nondet import SDK_IDS_PROVENANCE_KEY, NondetSource, RecordingNondet, UuidPatch
 from .observability import traced_span
 from .redact import Redactor, capture_redactor, mark_capture
 from .tape import Tape
@@ -135,7 +135,7 @@ class Recorder:
         self._nondet: RecordingNondet | None = None
         self._tape: Tape | None = None
         self._wrapped_client: anthropic.Anthropic | None = None
-        self._orig_uuid4: Callable[[], _uuid_module.UUID] | None = None
+        self._uuid_patch: UuidPatch | None = None
         self._guard: BoundaryGuard | None = None
         self._span_cm: Any = None
         self._checkpoint: CheckpointWriter | None = None
@@ -145,6 +145,13 @@ class Recorder:
         if self._wrapped_client is None:
             raise RuntimeError("Use Recorder as a context manager (with Recorder(client) as rec:)")
         return self._wrapped_client
+
+    @property
+    def nondet(self) -> NondetSource:
+        """Hand this to an agent that reads time, ids, randomness, env or files."""
+        if self._nondet is None:
+            raise RuntimeError("Use Recorder as a context manager (with Recorder(client) as rec:)")
+        return self._nondet
 
     @property
     def tape(self) -> Tape:
@@ -209,14 +216,8 @@ class Recorder:
         )
 
         # Patch uuid.uuid4 (regular module-level function — directly assignable).
-        # The Anthropic SDK may also call uuid.uuid4() internally; all draws are recorded.
-        nondet = self._nondet
-        self._orig_uuid4 = _uuid_module.uuid4
-
-        def _patched_uuid4() -> _uuid_module.UUID:
-            return _uuid_module.UUID(nondet.new_uuid_hex())
-
-        _uuid_module.uuid4 = _patched_uuid4
+        self._uuid_patch = UuidPatch(self._nondet)
+        self._uuid_patch.install()
 
         # Explicit `boundary_guard=` always wins; otherwise fall back to `config`'s
         # (default `config=None` → `False`, byte-identical to today).
@@ -234,6 +235,7 @@ class Recorder:
             "matcher_name": (effective_matcher or IDENTITY_MATCHER).name,
             "boundary_guard": str(guard_enabled).lower(),
             "nondet_mode": "recording",
+            SDK_IDS_PROVENANCE_KEY: "true",
         }
         # Opt-in build witness (see basis.py): additive .update() over the
         # block above, never fed into digest(). Default False leaves
@@ -248,7 +250,8 @@ class Recorder:
         if self._guard is not None:
             self._guard.__exit__(*args)
             self._guard = None
-        _uuid_module.uuid4 = self._orig_uuid4  # type: ignore[assignment]
+        if self._uuid_patch is not None:
+            self._uuid_patch.restore()
         # Finalize the checkpoint only on a clean exit (no exception): a crash
         # mid-recording should leave the checkpoint visibly non-finalized (see
         # checkpoint.py) rather than have __exit__ paper over it.
@@ -293,7 +296,7 @@ class AsyncRecorder:
         self._nondet: RecordingNondet | None = None
         self._tape: Tape | None = None
         self._wrapped_client: anthropic.AsyncAnthropic | None = None
-        self._orig_uuid4: Callable[[], _uuid_module.UUID] | None = None
+        self._uuid_patch: UuidPatch | None = None
         self._guard: BoundaryGuard | None = None
         self._span_cm: Any = None
         self._checkpoint: CheckpointWriter | None = None
@@ -303,6 +306,13 @@ class AsyncRecorder:
         if self._wrapped_client is None:
             raise RuntimeError("Use AsyncRecorder as an async context manager")
         return self._wrapped_client
+
+    @property
+    def nondet(self) -> NondetSource:
+        """See `Recorder.nondet`."""
+        if self._nondet is None:
+            raise RuntimeError("Use AsyncRecorder as an async context manager")
+        return self._nondet
 
     @property
     def tape(self) -> Tape:
@@ -360,13 +370,8 @@ class AsyncRecorder:
         # requests reach the transport. Synchronous and never raises.
         warm_anthropic_async_client_platform(self._wrapped_client)
 
-        nondet = self._nondet
-        self._orig_uuid4 = _uuid_module.uuid4
-
-        def _patched_uuid4() -> _uuid_module.UUID:
-            return _uuid_module.UUID(nondet.new_uuid_hex())
-
-        _uuid_module.uuid4 = _patched_uuid4
+        self._uuid_patch = UuidPatch(self._nondet)
+        self._uuid_patch.install()
 
         # See the sync Recorder for the explicit-vs-config precedence rule.
         guard_enabled = self._boundary_guard_flag
@@ -387,6 +392,7 @@ class AsyncRecorder:
             "matcher_name": (effective_matcher or IDENTITY_MATCHER).name,
             "boundary_guard": str(guard_enabled).lower(),
             "nondet_mode": "recording",
+            SDK_IDS_PROVENANCE_KEY: "true",
         }
         # See the sync Recorder for the opt-in build-witness contract.
         if self._record_basis:
@@ -399,7 +405,8 @@ class AsyncRecorder:
         if self._guard is not None:
             self._guard.__exit__(*args)
             self._guard = None
-        _uuid_module.uuid4 = self._orig_uuid4  # type: ignore[assignment]
+        if self._uuid_patch is not None:
+            self._uuid_patch.restore()
         # See the sync Recorder for the clean-exit-only finalize contract.
         if self._checkpoint is not None and args[0] is None:
             assert self._tape is not None
