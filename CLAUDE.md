@@ -198,10 +198,14 @@ The product lives in `src/tracefork/`:
   status and content-type captured at each exchange's capture seam, so a recorded non-2xx
   response replays with the SAME status instead of a hard-coded 200/`application/json`); same
   metadata-only discipline, **never** fed into `digest()`, and pre-v7 tapes upcast to
-  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. **v8** (current,
-  `constants.TAPE_FORMAT_VERSION`) adds `arrival_order` (parallel-indexed to `exchanges`: each
+  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. **v8** adds `arrival_order` (parallel-indexed to `exchanges`: each
   request's arrival ordinal at the async transport or record proxy, `None` when unknown);
-  metadata only, **never** fed into `digest()`, and pre-v8 tapes upcast to `[None]`. It's a JSON
+  metadata only, **never** fed into `digest()`, and pre-v8 tapes upcast to `[None]`. **v9** (current, `constants.TAPE_FORMAT_VERSION`)
+  adds `request_methods` (`""` = unknown) and `response_headers` (allowlisted non-secret
+  headers a replay serves back, today Bedrock's `x-amzn-errortype`); both metadata only,
+  never fed into `digest()`. `append_to_file(path, start)` adds only the new exchanges to an
+  existing tape file in one transaction and raises `TapeChangedError`, writing nothing, if
+  the file holds anything else. It's a JSON
   header + zstd blobs, **not pickle** — no
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
@@ -287,7 +291,8 @@ The product lives in `src/tracefork/`:
   before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
   them), so recovery keeps the redaction marker. `mark_tape` also carries each exchange's
   arrival ordinal into a nullable `arrival` column (added to older files by
-  `_ensure_schema`), so a recovered async fan-out keeps its pairing. Wired
+  `_ensure_schema`, as are `request_method`/`request_url`), so a recovered async fan-out
+  keeps its pairing. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -411,7 +416,9 @@ The product lives in `src/tracefork/`:
   already-shipped read primitives — `report._tape_to_data`, `diff.branch_diff`/
   `diff.tape_diff`, and `store.py`'s `causal_edges_for_run`/`cited_by`/`causal_closure`/
   `list_branches` — formatting their existing return shapes as text. `QueryError` wraps any
-  bad syntax/out-of-range step/unknown verb/unknown id/branch of another run into one clean, printable message,
+  bad syntax/out-of-range step/unknown verb/unknown id/branch of another run into one clean, printable message
+  (a known run with nothing recorded is not an error, and an archived run's causal edges
+  stay readable),
   never a raw `KeyError`/`ValueError`/`IndexError`. Pure string-returning function, no I/O,
   no `cmd`/`typer` import — `repl.py` (below) is the interactive wrapper.
 - `repl.py` — `QueryShell(cmd.Cmd)` is the thin, stdlib-only interactive loop over
@@ -859,7 +866,10 @@ The product lives in `src/tracefork/`:
   names in all five groups (nothing when unset) and exits 1 on a missing or broken name.
 - `report.py` / `server.py` / `web/report.html` — the single-file, dependency-free
   four-panel UI; `report.py` injects tape JSON (HTML-escaped against `</script>`
-  breakout), `server.py` is FastAPI same-origin (no CORS, binds 127.0.0.1).
+  breakout), `server.py` is FastAPI same-origin (no CORS, binds 127.0.0.1), behind
+  `local_guard.py`'s `LocalGuard`: a pure-ASGI check that answers 403 to a non-loopback
+  `Host` (DNS rebinding) and to a state-changing request with a foreign `Origin`. Tests
+  get a loopback `TestClient` base URL from `tests/conftest.py`.
   `server.py` also exposes an additive `GET /api/session/{session_id}`
   (`store.py`'s `sessions`/`spawn_edges`, mirroring `get_run`'s
   404-on-`KeyError` pattern) — explicitly out of scope for `report.html`'s
@@ -1020,13 +1030,23 @@ The product lives in `src/tracefork/`:
   Record forwards to a real (or, in tests, injected-fake) upstream and tees request+response
   bytes into a `Tape`, streaming SSE chunk-by-chunk while forwarding; replay serves recorded
   bytes with **no upstream**, matching each request to its recorded exchange by
-  `matcher.py`'s existing `RequestMatcher` fingerprint (an unrecorded request, or a real
-  body change, is a hard HTTP 502). Identical requests are served in recorded arrival order
+  `matcher.py`'s existing `RequestMatcher` fingerprint and then by method and
+  percent-decoded path, where the tape recorded them (never the host; an in-process tape's
+  path may differ by a leading prefix; `match_url=False` skips the path; the query string is
+  not checked under body-only matchers). Another method or path, an unrecorded request, or a
+  real body change is a hard HTTP 502. With `tape_path=`, record mode appends each exchange
+  to the file as it completes (`Tape.append_to_file`), and `cli.py` saves on SIGINT/SIGTERM
+  (SIGTERM is re-raised after the save), writing to a new sibling file if the tape was
+  changed by someone else. Both apps run `local_guard.LocalGuard` on `Host`
+  (`--allow-host` adds names). Identical requests are served in recorded arrival order
   (separate connections can still arrive differently; completion order is not reproduced).
   Reuses `tape.py`/`matcher.py` unchanged — no in-process
   `NondetSource` exists on this path, so a proxy-recorded tape (`Tape.boundary =
   constants.PROXY_BOUNDARY`) sits outside the full single-process determinism boundary; see
   the module docstring and README → Localhost record/replay proxy.
+- `bedrock_transport.py` — `BedrockTransport`, the botocore `before-send` record/replay
+  seam (positional walk). Records and replays status, content type and `x-amzn-errortype`
+  (botocore takes the exception class from it); the response body object reaches a real EOF.
 - `adapters/` — opt-in framework adapters (`bind()` routes a framework's LLM client
   through the *existing* `TraceforkTransport`/`NondetSource`; `on_step()` maps a
   framework callback/event to a neutral `Step`/`StepDAG` overlay — observer-only,
