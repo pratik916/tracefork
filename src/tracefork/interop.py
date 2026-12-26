@@ -36,7 +36,7 @@ value, or none, is synthesized in the default (Anthropic) wire shape.
 **Bad input** raises `IngestError`, and so does a non-empty trace or dataset
 with no LLM step in it, rather than returning an empty tape. Spans are read
 from `scopeSpans` only; the older `instrumentationLibrarySpans` and the
-snake_case `scope_spans` are refused, not skipped.
+snake_case `scope_spans` are refused when a resource has no `scopeSpans`.
 
 IMPORTANT — an ingested tape supports blame-by-re-execution, NOT $0
 bit-exact replay:
