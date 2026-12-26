@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from typing import Any
 
 from .constants import BOUNDARY_V1
@@ -69,7 +70,8 @@ _CREATE_CHECKPOINT_SCHEMA = """
     CREATE TABLE IF NOT EXISTS checkpoint_exchanges (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         req BLOB NOT NULL,
-        resp BLOB NOT NULL
+        resp BLOB NOT NULL,
+        arrival INTEGER
     );
     CREATE TABLE IF NOT EXISTS checkpoint_meta (
         key TEXT PRIMARY KEY,
@@ -78,11 +80,19 @@ _CREATE_CHECKPOINT_SCHEMA = """
 """
 
 
+def _ensure_schema(con: sqlite3.Connection) -> None:
+    """Create the checkpoint tables, adding `arrival` to a file that predates it."""
+    con.executescript(_CREATE_CHECKPOINT_SCHEMA)
+    columns = {row[1] for row in con.execute("PRAGMA table_info(checkpoint_exchanges)")}
+    if "arrival" not in columns:
+        con.execute("ALTER TABLE checkpoint_exchanges ADD COLUMN arrival INTEGER")
+
+
 # ── path confinement (security fix) ─────────────────────────────────────────
 #
 # `open_sqlite` runs `PRAGMA journal_mode=WAL` on whatever file it opens, and
-# every helper below runs `executescript(_CREATE_CHECKPOINT_SCHEMA)` (a
-# `CREATE TABLE IF NOT EXISTS`) before reading — so pointing any of these at
+# every helper below runs `_ensure_schema` (`CREATE TABLE IF NOT EXISTS`, plus
+# the column migration) before reading — so pointing any of these at
 # an arbitrary path WRITES to it (new tables gained, journal_mode flipped)
 # even though the caller only wanted to read. `server.py`'s
 # `GET /api/checkpoint/tail?path=...` is exactly that: an unauthenticated,
@@ -168,9 +178,14 @@ class CheckpointWriter:
     ) -> None:
         self.path = path
         self._marked: tuple[dict[str, str], bool] | None = None
+        # The next exchange's arrival ordinal, stashed by `mark_tape`.
+        self._arrival: int | None = None
         con = open_sqlite(path)
         try:
-            con.executescript(_CREATE_CHECKPOINT_SCHEMA)
+            _ensure_schema(con)
+            # A reused path: a later run's arrivals sort after the earlier ones.
+            (last,) = con.execute("SELECT MAX(arrival) FROM checkpoint_exchanges").fetchone()
+            self._arrival_base: int = 0 if last is None else last + 1
             con.execute("BEGIN IMMEDIATE")
             con.execute(
                 "INSERT OR IGNORE INTO checkpoint_meta (key, value) VALUES ('agent_name', ?)",
@@ -198,7 +213,11 @@ class CheckpointWriter:
         """Persist `tape`'s provenance and `content_redacted` so a recovered
         tape keeps them. The transports call this before `append_exchange` when
         that is their `on_exchange` hook. Markers only accumulate: a reused path
-        may still hold earlier redacted rows."""
+        may still hold earlier redacted rows.
+
+        Also stashes the just-appended exchange's arrival ordinal, keeping
+        `append_exchange`'s two-argument hook signature."""
+        self._arrival = tape.exchange_arrival(len(tape.exchanges) - 1)
         state = (dict(tape.provenance), tape.content_redacted)
         if state == self._marked:
             return
@@ -230,9 +249,14 @@ class CheckpointWriter:
         try:
             con.execute("BEGIN IMMEDIATE")
             con.execute(
-                "INSERT INTO checkpoint_exchanges (req, resp) VALUES (?, ?)",
-                (request_body, response_body),
+                "INSERT INTO checkpoint_exchanges (req, resp, arrival) VALUES (?, ?, ?)",
+                (
+                    request_body,
+                    response_body,
+                    None if self._arrival is None else self._arrival_base + self._arrival,
+                ),
             )
+            self._arrival = None
             con.execute("COMMIT")
         finally:
             con.close()
@@ -244,7 +268,7 @@ class CheckpointWriter:
         tape.save(self.path)
         con = open_sqlite(self.path)
         try:
-            con.executescript(_CREATE_CHECKPOINT_SCHEMA)
+            _ensure_schema(con)
             con.execute("BEGIN IMMEDIATE")
             con.execute(
                 "INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES ('was_finalized', '1')"
@@ -262,14 +286,14 @@ def read_new_exchanges(path: str, since_seq: int = 0) -> list[tuple[int, bytes, 
     last poll, not the whole prefix ``recover_checkpoint`` reconstructs.
     Read-only as far as data goes — never modifies any row in
     ``checkpoint_meta`` or ``checkpoint_exchanges`` (it does run the idempotent
-    ``CREATE TABLE IF NOT EXISTS`` schema script, see the path-confinement note
+    schema creation and column migration, see the path-confinement note
     above). Same missing-file guard as ``recover_checkpoint``.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"no checkpoint file at {path!r}")
     con = open_sqlite(path)
     try:
-        con.executescript(_CREATE_CHECKPOINT_SCHEMA)
+        _ensure_schema(con)
         rows = con.execute(
             "SELECT seq, req, resp FROM checkpoint_exchanges WHERE seq > ? ORDER BY seq",
             (since_seq,),
@@ -290,7 +314,7 @@ def checkpoint_status(path: str) -> dict[str, Any]:
         raise FileNotFoundError(f"no checkpoint file at {path!r}")
     con = open_sqlite(path)
     try:
-        con.executescript(_CREATE_CHECKPOINT_SCHEMA)
+        _ensure_schema(con)
         meta = dict(con.execute("SELECT key, value FROM checkpoint_meta").fetchall())
         (exchange_count,) = con.execute("SELECT COUNT(*) FROM checkpoint_exchanges").fetchone()
         return {
@@ -316,7 +340,7 @@ def recover_checkpoint(path: str) -> tuple[Tape, bool]:
         raise FileNotFoundError(f"no checkpoint file at {path!r}")
     con = open_sqlite(path)
     try:
-        con.executescript(_CREATE_CHECKPOINT_SCHEMA)
+        _ensure_schema(con)
         meta = dict(con.execute("SELECT key, value FROM checkpoint_meta").fetchall())
         was_finalized = meta.get("was_finalized") == "1"
         if was_finalized:
@@ -326,9 +350,11 @@ def recover_checkpoint(path: str) -> tuple[Tape, bool]:
             boundary=meta.get("boundary", BOUNDARY_V1),
             content_redacted=meta.get("content_redacted") == "1",
         )
-        rows = con.execute("SELECT req, resp FROM checkpoint_exchanges ORDER BY seq").fetchall()
-        for req, resp in rows:
-            tape.append_exchange(bytes(req), bytes(resp))
+        rows = con.execute(
+            "SELECT req, resp, arrival FROM checkpoint_exchanges ORDER BY seq"
+        ).fetchall()
+        for req, resp, arrival in rows:
+            tape.append_exchange(bytes(req), bytes(resp), arrival=arrival)
         tape.provenance = dict(json.loads(meta.get("provenance", "{}")))
         return tape, False
     finally:

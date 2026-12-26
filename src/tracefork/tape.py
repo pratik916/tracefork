@@ -159,6 +159,22 @@ class Tape:
     # through `append_exchange`/`from_bytes`/`load`).
     response_status: list[int] = field(default_factory=list)
     response_content_type: list[str] = field(default_factory=list)
+    # Request-arrival witness log (v8): parallel-indexed to `exchanges` (which is
+    # in COMPLETION order) -- the ordinal at which each request reached the async
+    # transport or record proxy, `None` when unknown (sync, pre-v8). Only the
+    # relative order matters, so gaps are fine. Replay uses it to give identical
+    # concurrent requests their own responses. Metadata only, NEVER fed into
+    # `digest()`. Read through `exchange_arrival`.
+    arrival_order: list[int | None] = field(default_factory=list)
+    # Not persisted. Lives on the tape because several transports can share one.
+    _arrivals: int | None = field(default=None, init=False, repr=False, compare=False)
+
+    def next_arrival(self) -> int:
+        """The next arrival ordinal, after every one already on this tape."""
+        if self._arrivals is None:
+            self._arrivals = 1 + max((a for a in self.arrival_order if a is not None), default=-1)
+        arrival, self._arrivals = self._arrivals, self._arrivals + 1
+        return arrival
 
     def append_exchange(
         self,
@@ -167,7 +183,11 @@ class Tape:
         request_url: str | None = None,
         response_status: int | None = None,
         response_content_type: str | None = None,
+        arrival: int | None = None,
     ) -> None:
+        # Pad first: a hand-built tape may carry exchanges without this log.
+        self.arrival_order += [None] * (len(self.exchanges) - len(self.arrival_order))
+        self.arrival_order.append(arrival)
         self.exchanges.append((request_body, response_body))
         self.request_urls.append(bare_url(request_url) if request_url else "")
         self.response_status.append(response_status if response_status is not None else 200)
@@ -190,6 +210,10 @@ class Tape:
             if i < len(self.response_content_type)
             else "application/json"
         )
+
+    def exchange_arrival(self, i: int) -> int | None:
+        """Exchange `i`'s arrival ordinal, `None` if it was not recorded."""
+        return self.arrival_order[i] if i < len(self.arrival_order) else None
 
     def append_tool_exchange(self, request_frame: bytes, response_frame: bytes) -> None:
         self.tool_exchanges.append((request_frame, response_frame))
@@ -231,7 +255,7 @@ class Tape:
         a content-addressed, zstd-compressed binary container). Shared blobs are
         stored once by sha256, and there is no base64, so the ~1.33x base64
         blow-up of the legacy format is gone. Read back with `from_bytes`."""
-        return _encode_v7(self)
+        return _encode_v8(self)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> Tape:
@@ -254,6 +278,7 @@ class Tape:
         tape.request_urls = list(f.get("request_urls", []))
         tape.response_status = list(f.get("response_status", []))
         tape.response_content_type = list(f.get("response_content_type", []))
+        tape.arrival_order = list(f.get("arrival_order", []))
         return tape
 
     def save(self, path: str) -> None:
@@ -329,6 +354,10 @@ class Tape:
                 "INSERT INTO meta VALUES ('response_content_type', ?)",
                 (json.dumps(self.response_content_type),),
             )
+            con.execute(
+                "INSERT INTO meta VALUES ('arrival_order', ?)",
+                (json.dumps(self.arrival_order),),
+            )
             con.execute("COMMIT")
         finally:
             con.close()
@@ -372,6 +401,10 @@ class Tape:
                 tape.response_content_type = list(json.loads(meta["response_content_type"]))
             else:
                 tape.response_content_type = ["application/json"] * len(tape.exchanges)
+            if "arrival_order" in meta:
+                tape.arrival_order = list(json.loads(meta["arrival_order"]))
+            else:
+                tape.arrival_order = [None] * len(tape.exchanges)
             return tape
         finally:
             con.close()
@@ -387,8 +420,9 @@ class Tape:
 _Fields = dict[str, Any]
 
 
-def _encode_v7(tape: Tape) -> bytes:
-    """Version-7 body: a JSON header (boundary, agent_name, draws, the LLM
+def _encode_v8(tape: Tape) -> bytes:
+    """Version-8 body (v7 plus the `arrival_order` witness log): a JSON header
+    (boundary, agent_name, draws, the LLM
     exchange hash pairs, the tool-exchange hash pairs, the concurrency-batch log,
     the provenance witness block, the request-URL witness log, the response
     status/content-type witness logs, and the dedup'd blob-hash order) followed
@@ -421,6 +455,7 @@ def _encode_v7(tape: Tape) -> bytes:
         "request_urls": tape.request_urls,
         "response_status": tape.response_status,
         "response_content_type": tape.response_content_type,
+        "arrival_order": tape.arrival_order,
         "blob_hashes": order,
         "content_redacted": tape.content_redacted,
     }
@@ -551,7 +586,7 @@ def _decode_v6_binary(body: bytes) -> _Fields:
 
 
 def _decode_v7_binary(body: bytes) -> _Fields:
-    """Content-addressed zstd container written by `_encode_v7` (adds the
+    """Content-addressed zstd container written by the pre-v8 encoder (adds the
     `response_status`/`response_content_type` witness logs over v6)."""
     header, blobs = _read_blob_container(body)
     return {
@@ -569,6 +604,14 @@ def _decode_v7_binary(body: bytes) -> _Fields:
         "response_content_type": list(header.get("response_content_type", [])),
         "content_redacted": header.get("content_redacted", False),
     }
+
+
+def _decode_v8_binary(body: bytes) -> _Fields:
+    """Content-addressed zstd container written by `_encode_v8` (adds the
+    `arrival_order` witness log over v7)."""
+    (header_len,) = struct.unpack_from(">I", body, 0)
+    header = json.loads(body[4 : 4 + header_len])
+    return {**_decode_v7_binary(body), "arrival_order": list(header.get("arrival_order", []))}
 
 
 def _upcast_v1_to_v2(fields: _Fields) -> _Fields:
@@ -623,6 +666,14 @@ def _upcast_v6_to_v7(fields: _Fields) -> _Fields:
     return fields
 
 
+def _upcast_v7_to_v8(fields: _Fields) -> _Fields:
+    """v7 -> v8 adds the request-arrival witness log; a pre-v8 tape never
+    recorded it, so it defaults to unknown (`None`) per exchange. It is never
+    hashed into `digest()`, so digests and replay behavior are unchanged."""
+    fields.setdefault("arrival_order", [None] * len(fields["exchanges"]))
+    return fields
+
+
 _DECODERS: dict[int, Callable[[bytes], _Fields]] = {
     1: _decode_v1_json,
     2: _decode_v2_binary,
@@ -631,6 +682,7 @@ _DECODERS: dict[int, Callable[[bytes], _Fields]] = {
     5: _decode_v5_binary,
     6: _decode_v6_binary,
     7: _decode_v7_binary,
+    8: _decode_v8_binary,
 }
 _UPCASTERS: dict[int, Callable[[_Fields], _Fields]] = {
     1: _upcast_v1_to_v2,
@@ -639,6 +691,7 @@ _UPCASTERS: dict[int, Callable[[_Fields], _Fields]] = {
     4: _upcast_v4_to_v5,
     5: _upcast_v5_to_v6,
     6: _upcast_v6_to_v7,
+    7: _upcast_v7_to_v8,
 }
 
 

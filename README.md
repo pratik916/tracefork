@@ -251,6 +251,14 @@ outside it — and the verifier *detects* the resulting drift rather than paperi
 opt-in `BoundaryGuard` turns the catchable violations into a loud error at record time. See
 [`SPIKE0.md`](https://github.com/pratik916/tracefork/blob/main/SPIKE0.md) for how the boundary was de-risked.
 
+**Identical concurrent requests** have the same body, so they are matched to their responses
+by the order in which they reached the transport when recorded. Replay assumes the same order,
+and body hashes cannot show when it differs. A cold `AsyncAnthropic` resolves its platform
+headers in a worker thread per task and does shuffle it, so warm a replay client first with
+`tracefork.boundary_guard.warm_anthropic_async_client_platform(client)` (`AsyncRecorder` does
+this for the client it wraps). Tapes recorded before format v8 did not store that order: they
+replay in completion order, with a warning where a concurrent batch makes this ambiguous.
+
 **Headers are out of scope by default.** The bit-exactness claim is asserted on the request
 *body* only: the default matcher fingerprints `sha256(request.content)` and never looks at a
 header, so `anthropic-version`, `anthropic-beta`, and SDK/platform headers (`user-agent`,

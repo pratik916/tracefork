@@ -206,7 +206,7 @@ def test_v7_roundtrip_preserves_response_status_and_content_type():
         response_content_type="text/event-stream",
     )
     ver, header = _parse_v2_envelope(t.to_bytes())
-    assert ver == 7
+    assert ver == TAPE_FORMAT_VERSION
     assert header["response_status"] == [429, 200]
     assert header["response_content_type"] == ["text/plain", "text/event-stream"]
     restored = Tape.from_bytes(t.to_bytes())
@@ -216,6 +216,43 @@ def test_v7_roundtrip_preserves_response_status_and_content_type():
     assert restored.exchange_content_type(0) == "text/plain"
     assert restored.exchange_status(1) == 200
     assert restored.exchange_content_type(1) == "text/event-stream"
+
+
+def test_v7_tape_without_arrival_order_upcasts_to_unknown_unchanged_digest():
+    t = _golden_tape()
+    blob = _encode_as_v6_without_response_meta(t)
+    v7 = blob[: len(TAPE_MAGIC)] + struct.pack(">H", 7) + blob[len(TAPE_MAGIC) + 2 :]
+    restored = Tape.from_bytes(v7)
+    assert restored.arrival_order == [None] * len(t.exchanges)
+    assert restored.digest() == GOLDEN_DIGEST
+
+
+def test_arrival_order_roundtrips_and_never_feeds_digest(tmp_path):
+    t = Tape(agent_name="v8")
+    t.append_exchange(b"req-1", b"resp-1", arrival=1)
+    t.append_exchange(b"req-2", b"resp-2", arrival=0)
+    t.append_exchange(b"req-3", b"resp-3")
+    plain = Tape(agent_name="v8")
+    for i in (1, 2, 3):
+        plain.append_exchange(f"req-{i}".encode(), f"resp-{i}".encode())
+    assert t.digest() == plain.digest()
+
+    ver, header = _parse_v2_envelope(t.to_bytes())
+    assert ver == 8
+    assert header["arrival_order"] == [1, 0, None]
+    assert Tape.from_bytes(t.to_bytes()).arrival_order == [1, 0, None]
+
+    path = str(tmp_path / "t.tape.sqlite")
+    t.save(path)
+    loaded = Tape.load(path)
+    assert loaded.arrival_order == [1, 0, None]
+    assert loaded.next_arrival() == 2
+
+    con = open_sqlite(path)
+    con.execute("DELETE FROM meta WHERE key = 'arrival_order'")
+    con.commit()
+    con.close()
+    assert Tape.load(path).arrival_order == [None] * 3
 
 
 def test_response_status_and_content_type_never_feed_digest():

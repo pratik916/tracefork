@@ -147,6 +147,12 @@ The product lives in `src/tracefork/`:
   fully-overlapping batch to `tape.async_batches` — and on replay **correlates each request
   to its recorded exchange by fingerprint (not positional arrival) and releases responses in
   the recorded completion order** via an ordered gate, so a fan-out agent replays bit-exact.
+  Identical requests share a fingerprint and are told apart by recorded ARRIVAL order
+  (`tape.arrival_order`, via `fingerprint_queues`, shared with `proxy.py`). That assumes they
+  reach the transport in the same order at replay, so warm a replay `AsyncAnthropic` with
+  `boundary_guard.warm_anthropic_async_client_platform` (`AsyncRecorder` warms its own). A
+  pre-v8 tape keeps completion order and warns (`UserWarning`) when a recorded batch is
+  ambiguous; partial overlaps on such a tape cannot be detected.
   A strictly-sequential async run never waits at the gate → byte-identical to before; the
   sync transport is untouched (stays positional). `chaos_release_order(tape, seed)` derives a
   seeded, physically-possible reordering of a recorded schedule (chaos-mode replay) for
@@ -176,12 +182,15 @@ The product lives in `src/tracefork/`:
   `request_url` fallback and its downstream consumers (`blame.py`'s `_detect_model`,
   `interop.py`); like `async_batches`/`provenance` it is metadata only, **never** fed into
   `digest()`, so every tape's digest is unchanged and a pre-v6 tape upcasts to
-  `[""] * len(exchanges)`. **v7** (current, `constants.TAPE_FORMAT_VERSION`) adds
+  `[""] * len(exchanges)`. **v7** adds
   `response_status`/`response_content_type` (parallel-indexed to `exchanges`: the real HTTP
   status and content-type captured at each exchange's capture seam, so a recorded non-2xx
   response replays with the SAME status instead of a hard-coded 200/`application/json`); same
   metadata-only discipline, **never** fed into `digest()`, and pre-v7 tapes upcast to
-  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. It's a JSON
+  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. **v8** (current,
+  `constants.TAPE_FORMAT_VERSION`) adds `arrival_order` (parallel-indexed to `exchanges`: each
+  request's arrival ordinal at the async transport or record proxy, `None` when unknown);
+  metadata only, **never** fed into `digest()`, and pre-v8 tapes upcast to `[None]`. It's a JSON
   header + zstd blobs, **not pickle** — no
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
@@ -245,7 +254,9 @@ The product lives in `src/tracefork/`:
   only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
   `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
   before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
-  them), so recovery keeps the redaction marker. Wired
+  them), so recovery keeps the redaction marker. `mark_tape` also carries each exchange's
+  arrival ordinal into a nullable `arrival` column (added to older files by
+  `_ensure_schema`), so a recovered async fan-out keeps its pairing. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -929,7 +940,9 @@ The product lives in `src/tracefork/`:
   bytes into a `Tape`, streaming SSE chunk-by-chunk while forwarding; replay serves recorded
   bytes with **no upstream**, matching each request to its recorded exchange by
   `matcher.py`'s existing `RequestMatcher` fingerprint (an unrecorded request, or a real
-  body change, is a hard HTTP 502). Reuses `tape.py`/`matcher.py` unchanged — no in-process
+  body change, is a hard HTTP 502). Identical requests are served in recorded arrival order
+  (separate connections can still arrive differently; completion order is not reproduced).
+  Reuses `tape.py`/`matcher.py` unchanged — no in-process
   `NondetSource` exists on this path, so a proxy-recorded tape (`Tape.boundary =
   constants.PROXY_BOUNDARY`) sits outside the full single-process determinism boundary; see
   the module docstring and README → Localhost record/replay proxy.

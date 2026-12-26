@@ -6,6 +6,7 @@ injected fake *upstream* the proxy forwards to via `synthetic.py`'s
 `AsyncScriptedFakeLLM`/`AsyncStreamingFakeLLM`). No real network, no key.
 """
 
+import asyncio
 import json
 
 import httpx2
@@ -63,6 +64,33 @@ async def test_record_then_replay_roundtrip_is_bit_exact():
     assert rr1.content == r1.content
     assert rr2.content == r2.content
     assert replay_app.state.proxy.fully_consumed()
+
+
+class _ByArrivalUpstream(httpx2.AsyncBaseTransport):
+    def __init__(self, delays: list[float]) -> None:
+        self._delays, self._n = delays, 0
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        n = self._n
+        self._n += 1
+        await asyncio.sleep(self._delays[n])
+        return httpx2.Response(200, content=f"sample-{n}".encode())
+
+
+async def test_identical_concurrent_requests_replay_to_the_same_callers():
+    async def three(app: FastAPI) -> list[bytes]:
+        async with _client_for(app) as client:
+
+            async def one() -> bytes:
+                return (await client.post("/v1/messages", content=b"{}")).content
+
+            return await asyncio.gather(one(), one(), one())
+
+    tape = Tape()
+    upstream = _ByArrivalUpstream([0.06, 0.01, 0.03])
+    recorded = await three(build_record_app(tape, "https://upstream.example", transport=upstream))
+
+    assert await three(build_replay_app(tape)) == recorded
 
 
 async def test_replay_serves_recorded_bytes_with_no_upstream():

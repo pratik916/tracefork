@@ -355,6 +355,10 @@ class AsyncRecorder:
             http_client=httpx2.AsyncClient(transport=transport),
             max_retries=0,
         )
+        # `.copy()` leaves the platform headers unresolved, and each task would
+        # then resolve them in a worker thread, shuffling the order concurrent
+        # requests reach the transport. Synchronous and never raises.
+        warm_anthropic_async_client_platform(self._wrapped_client)
 
         nondet = self._nondet
         self._orig_uuid4 = _uuid_module.uuid4
@@ -372,13 +376,8 @@ class AsyncRecorder:
             # Pre-empt anthropic 1.x's async platform-resolution false
             # positive BEFORE the guard patches Thread.start()/time.monotonic
             # — see boundary_guard.py's module docstring ("threading.Thread.
-            # start") and these two functions' own docstrings. The primary
-            # fix resolves self._platform directly on the actual wrapped
-            # client instance (self._wrapped_client is only just built,
-            # above); the secondary one is a narrower executor-level
-            # fallback. This is the only point in this method both are
-            # reachable and the guard has not yet activated.
-            warm_anthropic_async_client_platform(self._wrapped_client)
+            # start"). The primary fix is the client warm-up above; this is a
+            # narrower executor-level fallback, run before the guard activates.
             await warm_anthropic_async_platform_resolution()
             self._guard = BoundaryGuard()
             self._guard.__enter__()
