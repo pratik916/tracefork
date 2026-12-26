@@ -14,6 +14,7 @@ import pytest
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
 from tracefork.convergence import ConvergenceResult, StepFingerprint, find_reconvergence
+from tracefork.diff import DiffInputError
 from tracefork.fork import BranchSpec, ForkEngine
 from tracefork.tape import Tape
 from tracefork.transport import TraceforkTransport
@@ -195,3 +196,8 @@ def test_find_reconvergence_on_real_forks_from_forkengine():
     )
 
     assert result.stable is True
+
+
+def test_find_reconvergence_step_mismatch_is_an_input_error():
+    with pytest.raises(DiffInputError, match="divergence_step_a"):
+        find_reconvergence(Tape(), 1, Tape(), 0)

@@ -19,6 +19,7 @@ from tracefork.blame import BlameReport, CIMethod, FlipRateResult
 from tracefork.diff import branch_diff, tape_diff
 from tracefork.fork import BranchSpec, ForkEngine
 from tracefork.query import QueryError, dispatch
+from tracefork.repl import QueryShell
 from tracefork.report import _tape_to_data
 from tracefork.store import TapeStore
 from tracefork.tape import Tape
@@ -266,5 +267,69 @@ def test_dispatch_unknown_verb_and_unknown_run_id_raise_query_error(tmp_path):
             dispatch(store, "state no-such-run 0")
         assert "no-such-run" in str(excinfo.value)
         assert not isinstance(excinfo.value, KeyError)
+    finally:
+        store.close()
+
+
+def _two_parents(path) -> TapeStore:
+    store = TapeStore(str(path))
+    for run_id in ("run-a", "run-b"):
+        store.save_tape(_small_tape(run_id.encode()), run_id=run_id)
+    store.save_branch(
+        parent_run_id="run-a", divergence_step=0, delta_tape=_small_tape(), branch_id="a1"
+    )
+    return store
+
+
+def test_dispatch_diff_refuses_a_branch_of_another_run(tmp_path):
+    store = _two_parents(tmp_path / "store.db")
+    try:
+        with pytest.raises(QueryError, match="forked from run 'run-a', not 'run-b'"):
+            dispatch(store, "diff run-b a1")
+    finally:
+        store.close()
+
+
+def test_dispatch_diff_step_out_of_range_raises_query_error(tmp_path):
+    store = _two_parents(tmp_path / "store.db")
+    try:
+        with pytest.raises(QueryError, match="out of range"):
+            dispatch(store, "diff run-a run-b --step 99")
+    finally:
+        store.close()
+
+
+def test_repl_survives_drift_range_and_ownership_errors(tmp_path, capsys):
+    store = _two_parents(tmp_path / "store.db")
+    store.save_branch(
+        parent_run_id="run-b",
+        divergence_step=0,
+        delta_tape=_small_tape(),
+        branch_id="drift",
+        parent_tape_digest="0" * 64,
+    )
+    shell = QueryShell(store)
+    shell.cmdqueue = ["diff run-b drift", "diff run-a run-b --step 99", "diff run-b a1"]
+    shell.cmdqueue += ["state run-a 0", "exit"]
+    try:
+        shell.cmdloop()
+    finally:
+        store.close()
+
+    out = capsys.readouterr().out
+    assert "has drifted" in out and "out of range" in out and "not 'run-b'" in out
+    assert "state run-a step 0" in out
+
+
+@pytest.mark.parametrize("error", [RuntimeError, ValueError])
+def test_dispatch_lets_programming_errors_escape(tmp_path, monkeypatch, error):
+    def boom(*args, **kwargs):
+        raise error("bug")
+
+    monkeypatch.setattr("tracefork.query.branch_diff", boom)
+    store = _two_parents(tmp_path / "store.db")
+    try:
+        with pytest.raises(error, match="bug"):
+            dispatch(store, "diff run-a a1")
     finally:
         store.close()

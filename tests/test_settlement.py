@@ -13,7 +13,13 @@ from __future__ import annotations
 
 import json
 
-from tracefork.fork import Branch
+import anthropic
+import httpx2
+import pytest
+
+from tests.fakes import ScriptedFakeLLM, make_text_response
+from tests.toolwire import anthropic_events, sse
+from tracefork.fork import Branch, BranchSpec, CoalitionSpec, ForkEngine, StepIntervention
 from tracefork.settlement import (
     SETTLEMENT_DIFF_KIND,
     SettlementDiff,
@@ -22,7 +28,14 @@ from tracefork.settlement import (
     to_settlement_json,
 )
 from tracefork.tape import Tape
-from tracefork.tools import make_request_frame, make_result_frame, make_tool_call_frame
+from tracefork.tools import (
+    NativeToolSeam,
+    make_request_frame,
+    make_result_frame,
+    make_tool_call_frame,
+)
+from tracefork.transport import TraceforkTransport
+from tracefork.wire import make_tool_use_response
 
 
 def _build_parent_tape() -> Tape:
@@ -207,3 +220,136 @@ def test_branch_settlement_diff_never_changes_parent_tape_digest():
     branch_settlement_diff(parent_tape, delta_tape, divergence_step=0)
 
     assert parent_tape.digest() == digest_before
+
+
+# ── requested calls: tool_use blocks in the branch tail ─────────────────────
+
+_ARGS = {"path": "/x/y", "content": "hi"}
+
+
+def _agent(client: anthropic.Anthropic) -> None:
+    for turn in ("one", "two"):
+        client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=10,
+            messages=[{"role": "user", "content": turn}],
+        )
+
+
+def _parent() -> Tape:
+    tape = Tape()
+    fake = ScriptedFakeLLM([make_text_response("a"), make_text_response("b")])
+    transport = TraceforkTransport("record", tape, fake)
+    client = httpx2.Client(transport=transport)
+    _agent(anthropic.Anthropic(api_key="sk-ant-fake", http_client=client))
+    return tape
+
+
+def _requested(
+    *responses: bytes, frames: list[tuple[bytes, bytes]] | None = None
+) -> SettlementDiff:
+    delta = Tape()
+    for response in responses:
+        delta.append_exchange(b"{}", response)
+    for request, response in frames or []:
+        delta.append_tool_exchange(request, response)
+    return branch_settlement_diff(Tape(), delta, divergence_step=1)
+
+
+def _frame(name, args, response=None) -> tuple[bytes, bytes]:
+    return make_tool_call_frame(1, name, args), response or make_result_frame(1, {"ok": True})
+
+
+@pytest.mark.parametrize("coalition", [False, True])
+def test_forked_tool_use_is_a_requested_call_not_an_op(coalition):
+    parent = _parent()
+    digest = parent.digest()
+    response = make_tool_use_response("write_file", _ARGS)
+    tail = ScriptedFakeLLM([make_text_response("z")])
+    if coalition:
+        spec = CoalitionSpec((StepIntervention(1, response),))
+        branch = ForkEngine.fork_coalition(parent, spec, _agent, post_fork_transport=tail)
+    else:
+        branch = ForkEngine.fork(parent, BranchSpec(1, response), _agent, post_fork_transport=tail)
+
+    diff = branch_settlement_diff(parent, branch)
+    reloaded = branch_settlement_diff(
+        parent,
+        Tape.from_bytes(branch.delta_tape.to_bytes()),
+        divergence_step=branch.divergence_step,
+        branch_digest=branch.branch_digest,
+    )
+
+    assert diff == reloaded
+    assert parent.digest() == digest
+    predicate = to_settlement_json(diff)["predicate"]
+    assert predicate["ops"] == []
+    (call,) = predicate["requested_calls"]
+    assert call.pop("tool_use_id")
+    assert call == {
+        "tool_name": "write_file",
+        "arguments": _ARGS,
+        "exchange_step": 1,
+        "result_recorded": False,
+    }
+    assert predicate["unreadable_responses"] == []
+
+
+@pytest.mark.parametrize(
+    "frame_args",
+    [
+        _ARGS,
+        {"args": [], "kwargs": _ARGS},
+        {"args": ["hi", "/x/y"], "kwargs": {}},
+        {"args": ["/x/y"], "kwargs": {"content": "hi"}},
+    ],
+)
+def test_a_call_with_a_matching_frame_is_listed_once(frame_args):
+    diff = _requested(
+        make_tool_use_response("write_file", _ARGS), frames=[_frame("write_file", frame_args)]
+    )
+
+    assert len(diff.ops) == 1 and diff.ops[0].result_recorded
+    assert diff.requested_calls == ()
+
+
+def test_native_tool_seam_frame_matches_its_tool_use():
+    delta = Tape()
+    delta.append_exchange(b"{}", make_tool_use_response("write_file", _ARGS))
+    seam = NativeToolSeam(delta, "record")
+    seam.tool("write_file")(lambda path, content: True)("/x/y", content="hi")
+
+    diff = branch_settlement_diff(Tape(), delta, divergence_step=0)
+
+    assert len(diff.ops) == 1
+    assert diff.requested_calls == ()
+
+
+def test_matching_is_one_to_one_and_argument_sensitive():
+    use = make_tool_use_response("write_file", _ARGS)
+
+    twice = _requested(use, use, frames=[_frame("write_file", _ARGS)])
+    other = _requested(use, frames=[_frame("write_file", {"path": "/else"})])
+
+    assert [c.exchange_step for c in twice.requested_calls] == [2]
+    assert len(other.ops) == 1
+    assert [c.arguments for c in other.requested_calls] == [_ARGS]
+
+
+def test_error_frame_has_no_recorded_result():
+    error = b'{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"no"}}'
+
+    diff = _requested(frames=[_frame("write_file", _ARGS, error)])
+
+    assert diff.ops[0].result_recorded is False
+    assert to_settlement_json(diff)["predicate"]["ops"][0]["result_recorded"] is False
+
+
+def test_streamed_call_is_exported_and_unreadable_stream_is_listed():
+    good = sse(*anthropic_events(("write_file", json.dumps(_ARGS))))
+
+    diff = _requested(good, b"garbage")
+
+    assert [(c.tool_name, c.arguments) for c in diff.requested_calls] == [("write_file", _ARGS)]
+    (unreadable,) = to_settlement_json(diff)["predicate"]["unreadable_responses"]
+    assert unreadable["exchange_step"] == 2 and unreadable["reason"]

@@ -13,9 +13,18 @@
 
 import anthropic
 import httpx2
+import pytest
 
 from tests.fakes import ScriptedFakeLLM, make_text_response
-from tracefork.diff import MISSING, RangeDiff, StepDiff, branch_diff, tape_diff
+from tracefork.diff import (
+    MISSING,
+    DiffInputError,
+    RangeDiff,
+    StepDiff,
+    branch_diff,
+    require_branch_of,
+    tape_diff,
+)
 from tracefork.divergence import FieldDiff
 from tracefork.fork import BranchSpec, ForkEngine
 from tracefork.tape import Tape
@@ -204,3 +213,34 @@ def test_tape_diff_out_of_range_step_on_one_side_uses_missing_sentinel():
     assert result.changed is True
     assert any(d.live == MISSING for d in result.request_diffs)
     assert any(d.live == MISSING for d in result.response_diffs)
+
+
+# ── input errors: out-of-range steps and branch ownership ────────────────────
+
+
+@pytest.mark.parametrize("step", [99, -1])
+def test_tape_diff_step_outside_both_tapes_raises(step):
+    tape = _build_two_turn_tape()
+
+    with pytest.raises(DiffInputError, match="out of range for both tapes"):
+        tape_diff(tape, tape, step)
+
+
+def test_tape_diff_of_two_empty_tapes_raises():
+    with pytest.raises(DiffInputError, match="out of range"):
+        tape_diff(Tape(), Tape(), 0)
+
+
+def test_branch_diff_from_step_past_both_tails_raises():
+    tape = _build_two_turn_tape()
+
+    with pytest.raises(DiffInputError, match="out of range"):
+        branch_diff(tape, Tape(), from_step=2, divergence_step=1)
+
+
+def test_require_branch_of_refuses_another_parent():
+    row = {"branch_id": "a1", "parent_run_id": "runA"}
+
+    require_branch_of(row, "runA")
+    with pytest.raises(DiffInputError, match="branch 'a1' was forked from run 'runA', not 'runB'"):
+        require_branch_of(row, "runB")

@@ -13,7 +13,7 @@ Scoped deliberately to the well-defined case: two branches that share ONE
 from the same parent at the same point). Comparing branches with DIFFERENT
 divergence steps, or N-way (>2) convergence, has no well-defined shared
 step-index alignment and is out of scope: `find_reconvergence` raises
-`ValueError` rather than silently comparing misaligned steps.
+`diff.DiffInputError` (a `ValueError`) rather than silently comparing misaligned steps.
 
 `find_reconvergence` walks offset-by-offset from 0 to
 `min(len(delta_tape_a.exchanges), len(delta_tape_b.exchanges))` — a
@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .diff import DiffInputError
 from .fork import compute_divergence_exchange_digest
 from .tape import Tape
 
@@ -108,7 +109,7 @@ def find_reconvergence(
     is two siblings forked from the same parent at the same point (e.g. two
     of `BlameEngine.rank`'s k trials at one step, or two `TournamentEngine`
     variants) — comparing branches with different divergence steps has no
-    well-defined shared step-index alignment and raises `ValueError` instead
+    well-defined shared step-index alignment and raises `DiffInputError` instead
     of silently comparing misaligned offsets.
 
     Walks to `min(len(delta_tape_a.exchanges), len(delta_tape_b.exchanges))`
@@ -117,7 +118,7 @@ def find_reconvergence(
     raising or inventing a sentinel match.
     """
     if divergence_step_a != divergence_step_b:
-        raise ValueError(
+        raise DiffInputError(
             f"divergence_step_a ({divergence_step_a}) != divergence_step_b "
             f"({divergence_step_b}) — reconvergence is only well-defined for "
             "two siblings forked from the same parent at the same step"

@@ -113,6 +113,12 @@ Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tourname
 `divergence`, `record`, `replay`, `fork`, `blame`, `cross-blame`, `chaos`, `serve`).
 Run `--help` on any command for details.
 
+`diff`, `conflicts` and `settlement-diff` refuse a branch that was forked from another run.
+`conflicts` reads plain and streamed tool calls, and exits 3 (not PASS) when it finds no overlap
+but could not read a response. `settlement-diff` lists calls the model asked for under
+`requested_calls`, apart from the `ops` that have a recorded tool frame: a request is not
+evidence that anything was executed.
+
 With `serve`, the `/runs` page also shows corpus-wide blame and can watch a recording in progress
 (`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`
 or `TRACEFORK_CHECKPOINT_DIRS`. Click-to-fork is off until an agent is allowed with

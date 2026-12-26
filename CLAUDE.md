@@ -354,8 +354,8 @@ The product lives in `src/tracefork/`:
   (every step from the first match onward matches, ruling out a coincidental single-step
   collision that immediately reverts). Raises `ValueError` for branches with different
   `divergence_step`s (no well-defined shared alignment) rather than silently comparing
-  misaligned offsets. `tracefork converge <branch_a> <branch_b>` is the CLI surface (exit 0
-  iff stable).
+  misaligned offsets (`diff.DiffInputError`). `tracefork converge <branch_a> <branch_b>` is
+  the CLI surface (exit 0 iff stable; both branches must share one parent run).
 - `diff.py` — generalized point-to-point / fork-branch diff, purely a
   sequence-of-steps orchestration layer on top of `divergence.py`'s existing
   single-step structural-diff primitive (`diff_json`/`diff_request_bytes`/
@@ -370,36 +370,48 @@ The product lives in `src/tracefork/`:
   shorter than the parent's tail) reports via `MISSING`, never a crash. CLI:
   `tracefork diff <parent_run_id> <branch_id>` (branch mode) or
   `<run_id_a> <run_id_b> --step N` (tape mode).
+  `DiffInputError` (a `TraceforkError` and `ValueError`) means the comparison is undefined: a
+  step outside both sides, a branch of another run, or misaligned siblings. The CLI and
+  `query` catch only that class, so programming errors still surface.
+  `require_branch_of(branch_row, run_id)` is the one ownership check (direct parent only, not
+  an ancestor; a promoted branch is a run under its `branch_id`), used by `diff`,
+  `conflicts`, `settlement-diff`, `converge` and `query diff`.
 - `effects.py` — `extract_effects(tape)` normalizes two independent "tool call" shapes
-  already on any tape — Anthropic `tool_use` content blocks in `Tape.exchanges` and
-  JSON-RPC `tools/call` frames in `Tape.tool_exchanges` — into one `Effect(source, index,
+  already on any tape — calls the model requested in `Tape.exchanges` and JSON-RPC
+  `tools/call` frames in `Tape.tool_exchanges` — into one `Effect(source, index,
   tool_name, resource)` shape, via a pluggable per-tool-name `EFFECT_EXTRACTOR_REGISTRY`/
   `register_effect_extractor()` (a plain dict, deliberately not `plugins.py`'s heavier
   entry-point `Registry`) falling back to a small key-probe (`path`/`file_path`/`url`/...)
-  then a canonical-JSON stringification. `diff_effects(tape_a, tape_b)` flags every
-  `(tool_name, resource)` pair touched by both sides as an `EffectOverlap` — a read-only
-  reviewer-sanity signal, no merge/apply logic. Needs no step-range slicing: pass a branch's
-  `delta_tape` directly (mirrors `diff.py`'s `Tape`-in-`Tape`-out contract). `tracefork
-  conflicts <parent> <branch_a> <branch_b>` is the CLI surface (exit 1 iff an overlap found).
+  then a canonical-JSON stringification. `recorded_tool_uses(tape)` reads Anthropic, OpenAI
+  Chat/Responses, Gemini and Bedrock responses, plain or streamed, splitting bodies with
+  `pricing._objects` (its `on_skip` reports dropped parts), and returns `(ToolUse,
+  UnreadableResponse)` tuples. A stream with no finish marker, a skipped part, or a call
+  whose arguments are not a JSON object is unreadable; partial arguments are never guessed;
+  error-status exchanges are skipped; provider-run tools are not reported.
+  `diff_effects(tape_a, tape_b)` flags every `(tool_name, resource)` pair touched by both
+  sides as an `EffectOverlap` and carries `unreadable_a`/`unreadable_b`/`inconclusive`. It
+  needs no step-range slicing: pass a branch's `delta_tape` directly. `tracefork conflicts
+  <parent> <branch_a> <branch_b>` is the CLI surface (exit 1 on overlap, 3 if none but
+  something was unreadable, else 0).
 - `settlement.py` — `branch_settlement_diff(parent_tape, branch, *, divergence_step=,
-  branch_digest=)` decodes a winning fork's post-divergence `delta_tape.tool_exchanges`
-  JSON-RPC frames into `SettlementOp`s (`tool_name`/`arguments`/`result`/`step_index`), then
-  `to_settlement_json()` renders them as an in-toto-Statement-shaped, digest-keyed
-  (`parent_tape_digest`+`branch_digest`) dict for an EXTERNAL apply/settlement layer to
-  consume — TraceFork itself never applies/settles anything, this is export-only. Takes
-  either a live `fork.Branch` or a store-reloaded plain `Tape` (mirrors `diff.py`'s
-  dual-input contract). Decodes frames inline rather than reusing `effects.py`'s `Effect`
-  shape on purpose: `Effect.resource` collapses arguments to one comparable string for
-  conflict-detection, while a `SettlementOp` needs the full `arguments`/`result` — same
-  underlying frames, two different shapes for two different jobs. `tracefork settlement-diff
-  <run_id> <branch_id>` is the CLI surface (always exits 0, an export not a gate).
+  branch_digest=)` turns a fork's post-divergence tail into two separate lists: `ops`
+  (`SettlementOp`, decoded from `delta_tape.tool_exchanges` JSON-RPC frames;
+  `result_recorded` is `False` with no `result`) and `requested_calls` (`RequestedCall`, from
+  `effects.recorded_tool_uses` — a request, never evidence of execution; `ForkEngine` records
+  no frames, so this is the usual case). A frame absorbs one matching request (same name and
+  arguments, or a `NativeToolSeam` `args`/`kwargs` frame carrying the same values).
+  `to_settlement_json()` renders them, plus `unreadable_responses`, as an
+  in-toto-Statement-shaped, digest-keyed (`parent_tape_digest`+`branch_digest`) dict for an
+  EXTERNAL apply/settlement layer — TraceFork itself never applies/settles anything. Takes
+  either a live `fork.Branch` or a store-reloaded plain `Tape`. `tracefork settlement-diff
+  <run_id> <branch_id>` is the CLI surface (exits 0 once exported, an export not a gate).
 - `query.py` — a small query-language layer (`state <run_id> <step>` / `diff <a> <b>
   [--step N]` / `causes <run_id> <step|--closure>` / `tree <run_id>`) adding ZERO new engine
   logic: `dispatch(store, line)` parses one line and calls straight through to
   already-shipped read primitives — `report._tape_to_data`, `diff.branch_diff`/
   `diff.tape_diff`, and `store.py`'s `causal_edges_for_run`/`cited_by`/`causal_closure`/
   `list_branches` — formatting their existing return shapes as text. `QueryError` wraps any
-  bad syntax/out-of-range step/unknown verb/unknown id into one clean, printable message,
+  bad syntax/out-of-range step/unknown verb/unknown id/branch of another run into one clean, printable message,
   never a raw `KeyError`/`ValueError`/`IndexError`. Pure string-returning function, no I/O,
   no `cmd`/`typer` import — `repl.py` (below) is the interactive wrapper.
 - `repl.py` — `QueryShell(cmd.Cmd)` is the thin, stdlib-only interactive loop over
