@@ -311,6 +311,8 @@ def _run_replay_check(fixtures_dir: Path) -> None:
         typer.echo(f"  [{status}] {f.name:<20} {f.reason}")
     n_pass = sum(1 for f in result.fixtures if f.passed)
     typer.echo(f"\n  {n_pass}/{len(result.fixtures)} fixtures passed\n")
+    if not result.fixtures:
+        _err("  manifest.json lists no fixtures; an empty corpus proves nothing")
     raise typer.Exit(0 if result.all_passed else 1)
 
 

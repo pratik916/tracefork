@@ -293,3 +293,13 @@ def test_verification_result_to_dict_with_divergence():
     assert data["divergence"]["diag"]["is_real_divergence"] is True
     assert data["divergence"]["diag"]["field_diffs"]
     json.dumps(data)  # JSON-safe
+
+
+def test_fixture_corpus_check_fails_on_an_empty_manifest(tmp_path):
+    """Zero fixtures replayed proves nothing, so the gate must not pass."""
+    (tmp_path / "manifest.json").write_text("[]")
+
+    result = run_fixture_corpus_check(tmp_path)
+
+    assert result.fixtures == []
+    assert not result.all_passed

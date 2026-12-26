@@ -281,7 +281,8 @@ class CorpusCheckResult:
 
     @property
     def all_passed(self) -> bool:
-        return all(f.passed for f in self.fixtures)
+        """`False` for an empty corpus: replaying nothing proves nothing."""
+        return bool(self.fixtures) and all(f.passed for f in self.fixtures)
 
 
 def run_fixture_corpus_check(fixtures_dir: Path) -> CorpusCheckResult:
