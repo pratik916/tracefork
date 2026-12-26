@@ -11,6 +11,8 @@ driven here with synthetic objects (``bind`` never imports ``google.adk`` or
 """
 
 import asyncio
+import functools
+import json
 import socket
 import uuid
 from types import SimpleNamespace
@@ -27,6 +29,11 @@ from tracefork.adapters.adk import (
 from tracefork.nondet import DivergenceError, ReplayNondet, find_divergence
 from tracefork.tape import Tape
 from tracefork.transport import TraceforkTransport
+
+try:  # the flavour build_http_clients picks: real httpx when installed
+    import httpx
+except ImportError:
+    import httpx2 as httpx
 
 # ── fake google-genai object graph (mimics BaseApiClient/Client/Gemini/LlmAgent) ─
 
@@ -120,27 +127,16 @@ def test_bind_injects_via_llm_agent_path():
         adapter.teardown()
 
 
-def test_bind_unknown_target_reports_notes():
-    adapter = AdkAdapter()
-    result = adapter.bind(object(), Tape(), mode="replay", patch_uuid=False)
-    try:
-        assert result.injected_fields == ()
-        assert "nothing was injected" in result.notes
-    finally:
-        adapter.teardown()
-
-
-def test_bind_llm_agent_with_unresolved_string_model_reports_notes():
-    """An LlmAgent whose .model is still a plain string (not yet resolved to a
-    Gemini instance) has no candidate path to a BaseApiClient — honest degrade."""
-    adapter = AdkAdapter()
-    agent = type("FakeAgent", (), {"model": "gemini-2.5-flash"})()
-    result = adapter.bind(agent, Tape(), mode="replay", patch_uuid=False)
-    try:
-        assert result.injected_fields == ()
-        assert "nothing was injected" in result.notes
-    finally:
-        adapter.teardown()
+@pytest.mark.parametrize(
+    "target",
+    [object(), type("FakeAgent", (), {"model": "gemini-2.5-flash"})()],
+    ids=["unknown-object", "unresolved-string-model"],
+)
+def test_bind_replay_raises_when_there_is_nothing_to_bind(target):
+    real_uuid4 = uuid.uuid4
+    with pytest.raises(RuntimeError, match="live API"):
+        AdkAdapter().bind(target, Tape(), mode="replay")
+    assert uuid.uuid4 is real_uuid4
 
 
 def test_bind_replay_serves_recorded_bytes_bit_exact():
@@ -354,17 +350,12 @@ def test_bind_covers_sub_agents_inherited_models_agent_tools_and_cycles():
         adapter.teardown()
 
 
-def test_bind_names_the_agents_it_could_not_bind():
+def test_bind_replay_raises_naming_the_agents_it_could_not_bind():
     other = _SdkLikeAgent("uses-another-provider", model=object())
-    adapter = AdkAdapter()
-    result = adapter.bind(
-        _SdkLikeAgent("root", sub_agents=[other]), Tape(), mode="replay", patch_uuid=False
-    )
-    try:
-        assert result.injected_fields
-        assert "uses-another-provider" in result.notes
-    finally:
-        adapter.teardown()
+    root = _SdkLikeAgent("root", sub_agents=[other])
+    with pytest.raises(RuntimeError, match="uses-another-provider"):
+        AdkAdapter().bind(root, Tape(), mode="replay")
+    assert _api(root)._async_httpx_client is None
 
 
 def test_bind_drops_cached_resources_that_hold_the_old_clients():
@@ -431,6 +422,193 @@ def test_bind_fails_loudly_when_it_cannot_capture(target, match, mode):
     with pytest.raises(RuntimeError, match=match):
         adapter.bind(target, Tape(), mode=mode)
     assert uuid.uuid4 is real_uuid4
+
+
+# ── every client keeps its own network settings while recording ─────────────────
+
+
+def _upstream(name, seen):
+    def handle(request):
+        seen.append(name)
+        return httpx.Response(200, content=name.encode())
+
+    return httpx.MockTransport(handle)
+
+
+def _slow_upstream(name, seen):
+    async def handle(request):
+        await asyncio.sleep(0.01)
+        seen.append(name)
+        return httpx.Response(200, content=name.encode())
+
+    return httpx.MockTransport(handle)
+
+
+class _ConfiguredApiClient(_SdkLikeApiClient):
+    """A client with its own transports, as a proxy or client certificate gives."""
+
+    def __init__(self, name, seen):
+        super().__init__()
+        self._httpx_client = httpx.Client(transport=_upstream(name, seen), headers={"x-who": name})
+        self._async_httpx_client = httpx.AsyncClient(transport=_slow_upstream(name, seen))
+
+
+def _two_agents(seen):
+    first, second = _SdkLikeGemini(), _SdkLikeGemini()
+    first.api_client._api_client = _ConfiguredApiClient("first", seen)
+    second.api_client._api_client = _ConfiguredApiClient("second", seen)
+    sub = _SdkLikeAgent("sub", model=second)
+    return _SdkLikeAgent("root", model=first, sub_agents=[sub]), sub
+
+
+def test_record_sends_each_agents_calls_through_its_own_client():
+    seen = []
+    root, sub = _two_agents(seen)
+    tape, adapter = Tape(), AdkAdapter()
+    adapter.bind(root, tape, mode="record", patch_uuid=False)
+    assert _api(sub).send() == b"second"
+    assert _api(root).send() == b"first"
+    assert asyncio.run(_api(sub).asend()) == b"second"
+    assert _api(sub)._httpx_client.headers["x-who"] == "second"
+    assert seen == ["second", "first", "second"]
+    assert [response for _, response in tape.exchanges] == [b"second", b"first", b"second"]
+
+    # Recording again must reach the clients directly, not through the first tape.
+    again = Tape()
+    adapter.bind(root, again, mode="record", patch_uuid=False)
+    assert _api(sub).send() == b"second"
+    assert (len(tape.exchanges), len(again.exchanges)) == (3, 1)
+
+    adapter.bind(root, tape, mode="replay", patch_uuid=False)
+    assert [_api(sub).send(), _api(root).send()] == [b"second", b"first"]
+    third = Tape()
+    adapter.bind(root, third, mode="record", patch_uuid=False)
+    assert _api(sub).send() == b"second"
+    assert len(third.exchanges) == 1
+
+
+def test_record_keeps_concurrent_calls_from_two_clients_in_one_batch():
+    root, sub = _two_agents([])
+    tape, adapter = Tape(), AdkAdapter()
+    adapter.bind(root, tape, mode="record", patch_uuid=False)
+
+    async def both():
+        return await asyncio.gather(_api(root).asend(), _api(sub).asend())
+
+    recorded = asyncio.run(both())
+    assert len(tape.async_batches) == 1
+    adapter.bind(root, tape, mode="replay", patch_uuid=False)
+    assert asyncio.run(both()) == recorded
+
+
+# ── everything a Runner, App or Workflow holds is bound ─────────────────────────
+
+
+def _runner(agent):
+    return SimpleNamespace(app=SimpleNamespace(root_agent=agent), agent=agent)
+
+
+def _app(agent):
+    return SimpleNamespace(root_agent=agent)
+
+
+def _workflow(agent):
+    worker = SimpleNamespace(_node=agent)
+    return SimpleNamespace(graph=SimpleNamespace(nodes=[worker]))
+
+
+def _tool_node(agent):
+    return SimpleNamespace(tool=SimpleNamespace(agent=agent))
+
+
+def _compaction(agent):
+    summarizer = SimpleNamespace(_llm=agent.model)
+    return SimpleNamespace(events_compaction_config=SimpleNamespace(summarizer=summarizer))
+
+
+@pytest.mark.parametrize("wrap", [_runner, _app, _workflow, _tool_node, _compaction])
+def test_bind_reaches_the_models_inside_a_container(wrap):
+    agent = _SdkLikeAgent(model=_SdkLikeGemini())
+    adapter = AdkAdapter()
+    result = adapter.bind(wrap(agent), _replay_tape(), mode="replay", patch_uuid=False)
+    assert result.injected_fields == ("_httpx_client", "_async_httpx_client")
+    assert _api(agent).send() == _RESPONSE
+
+
+# ── a chat-completions ApigeeLlm posts through its own client ───────────────────
+
+
+class _CompletionsClient:
+    _base_url = "http://127.0.0.1:9"
+    _headers = {"authorization": "Bearer mine"}
+
+
+class _SdkLikeApigee(_SdkLikeGemini):
+    def __init__(self, api_type="chat_completions"):
+        super().__init__()
+        self._api_type = api_type
+
+    @functools.cached_property
+    def _completions_http_client(self):
+        return _CompletionsClient()
+
+    async def post(self):
+        client = self._completions_http_client._client
+        return (await client.post(f"{client.base_url}/chat/completions", content=_REQUEST)).content
+
+
+@pytest.mark.parametrize("wrap", [lambda m: m, lambda m: _SdkLikeAgent(model=m)])
+def test_bind_replay_keeps_a_completions_model_on_the_tape(wrap):
+    model = _SdkLikeApigee()
+    adapter = AdkAdapter()
+    result = adapter.bind(wrap(model), _replay_tape(), mode="replay", patch_uuid=False)
+    assert result.injected_fields == ("_completions_http_client._client",)
+    assert asyncio.run(model.post()) == _RESPONSE
+    assert result.async_transport.matched == 1
+
+
+def test_bind_record_sends_a_completions_model_through_its_own_client():
+    seen = []
+    model = _SdkLikeApigee()
+    model._completions_http_client._client = httpx.AsyncClient(
+        transport=_slow_upstream("mine", seen)
+    )
+    tape = Tape()
+    AdkAdapter().bind(model, tape, mode="record", patch_uuid=False)
+    assert asyncio.run(model.post()) == b"mine"
+    assert seen == ["mine"] and len(tape.exchanges) == 1
+    assert model._completions_http_client._client.headers["authorization"] == "Bearer mine"
+
+
+def test_bind_leaves_a_genai_mode_apigee_model_on_its_genai_client():
+    model = _SdkLikeApigee(api_type="genai")
+    result = AdkAdapter().bind(model, _replay_tape(), mode="replay", patch_uuid=False)
+    assert result.injected_fields == ("_httpx_client", "_async_httpx_client")
+
+
+# ── Vertex AI replay must not refresh credentials ───────────────────────────────
+
+
+class _VertexApiClient(_SdkLikeApiClient):
+    vertexai = True
+
+    def _access_token(self):
+        return "fetched"
+
+    async def _async_access_token(self):
+        return "fetched"
+
+
+def test_bind_replay_does_not_fetch_a_vertex_token_and_record_does():
+    holder = _VertexApiClient()
+    holder._httpx_client = holder._async_httpx_client = SimpleNamespace(_transport=object())
+    adapter = AdkAdapter()
+    adapter.bind(holder, Tape(), mode="replay", patch_uuid=False)
+    assert holder._access_token() == "tracefork-replay"
+    assert asyncio.run(holder._async_access_token()) == "tracefork-replay"
+    adapter.bind(holder, Tape(), mode="record", patch_uuid=False)
+    assert holder._access_token() == "fetched"
+    assert asyncio.run(holder._async_access_token()) == "fetched"
 
 
 # ── on_step: BasePlugin callback event -> Step, building the DAG ────────────────
@@ -709,3 +887,170 @@ def test_real_adk_agent_tree_is_bound_throughout(real_adk):
             assert held._async_httpx_client is result.http_async_client, agent.name
     finally:
         adapter.teardown()
+
+
+def test_real_apigee_completions_model_stays_on_the_tape(real_adk):
+    import httpx
+    from google.adk.agents import LlmAgent
+    from google.adk.models.apigee_llm import ApigeeLlm
+    from google.adk.runners import InMemoryRunner
+
+    from tracefork.providers import get_adapter
+
+    def agent():
+        model = ApigeeLlm(model="apigee/openai/gpt-4o", proxy_url="http://127.0.0.1:9")
+        return LlmAgent(name="r", model=model)
+
+    body = get_adapter("openai").build_text_response("from the tape", model="gpt-4o")
+    recording = agent()
+    completions = recording.model._completions_http_client
+    completions._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    )
+    tape = Tape()
+    for mode, target in (("record", recording), ("replay", agent())):
+        adapter = AdkAdapter()
+        result = adapter.bind(InMemoryRunner(agent=target, app_name="a"), tape, mode=mode)
+        try:
+            assert _run_runner(target) == ["from the tape"]
+        finally:
+            adapter.teardown()
+    assert result.async_transport.matched == 1
+
+
+def _run_runner(agent):
+    from google.adk.runners import InMemoryRunner
+    from google.genai import types
+
+    async def run():
+        runner = InMemoryRunner(agent=agent, app_name="a")
+        session = await runner.session_service.create_session(app_name="a", user_id="u")
+        message = types.Content(role="user", parts=[types.Part(text="hi")])
+        return [
+            part.text
+            async for event in runner.run_async(
+                user_id="u", session_id=session.id, new_message=message
+            )
+            if event.content
+            for part in event.content.parts
+            if part.text
+        ]
+
+    return asyncio.run(run())
+
+
+def _tool_call_body():
+    return json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [{"functionCall": {"name": "lookup", "args": {}}}],
+                    },
+                    "finishReason": "STOP",
+                }
+            ]
+        }
+    ).encode()
+
+
+def test_real_adk_tool_run_records_and_replays_with_default_arguments(real_adk):
+    import httpx
+    from google import genai
+    from google.adk.agents import LlmAgent
+    from google.adk.models import Gemini
+    from google.genai import types
+
+    served = [_tool_call_body(), _gemini_body()]
+
+    async def upstream(request):
+        return httpx.Response(
+            200, content=served.pop(0), headers={"content-type": "application/json"}
+        )
+
+    def lookup() -> str:
+        """Look something up."""
+        return uuid.uuid4().hex
+
+    tape = Tape()
+    for mode in ("record", "replay"):
+        model = Gemini(model="gemini-2.0-flash")
+        if mode == "record":
+            options = types.HttpOptions(
+                async_client_args={"transport": httpx.MockTransport(upstream)}
+            )
+            model.__dict__["api_client"] = genai.Client(http_options=options)
+        agent = LlmAgent(name="r", model=model, tools=[lookup])
+        adapter = AdkAdapter()
+        result = adapter.bind(agent, tape, mode=mode)
+        try:
+            assert _run_runner(agent) == ["hello from tape"]
+        finally:
+            adapter.teardown()
+    assert "uuid" in {kind for kind, _ in tape.draws}
+    assert result.async_transport.fully_consumed()
+    assert result.nondet.fully_consumed()
+
+
+@pytest.mark.parametrize("wrapper", ["runner", "app", "workflow"])
+def test_real_adk_containers_are_bound(real_adk, wrapper):
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    from google.adk.runners import InMemoryRunner
+    from google.adk.workflow import START, Workflow
+
+    agent = LlmAgent(name="r", model="gemini-2.0-flash")
+    if wrapper == "workflow":
+        target = Workflow(name="w", edges=[(START, agent)])
+    elif wrapper == "app":
+        target = App(name="a", root_agent=agent)
+    else:
+        target = InMemoryRunner(agent=agent, app_name="a")
+    adapter = AdkAdapter()
+    result = adapter.bind(target, Tape(), mode="replay", patch_uuid=False)
+    nodes = target.graph.nodes if wrapper == "workflow" else [agent]
+    models = [n.canonical_model for n in nodes if hasattr(n, "canonical_model")]
+    assert models
+    for model in models:
+        assert model.api_client._api_client._async_httpx_client is result.http_async_client
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_real_vertex_replay_never_refreshes_credentials(real_adk, is_async):
+    from google import genai
+    from google.auth.credentials import Credentials
+
+    class Expired(Credentials):
+        def refresh(self, request):
+            raise AssertionError("replay tried to refresh Google credentials")
+
+    client = genai.Client(vertexai=True, project="p", location="us-central1", credentials=Expired())
+    tape = _replay_tape(_gemini_body())
+    AdkAdapter().bind(client, tape, mode="replay", patch_uuid=False, matcher=_AnyRequestMatcher())
+    kwargs = {"model": "gemini-2.0-flash", "contents": "hi"}
+    if is_async:
+        response = asyncio.run(client.aio.models.generate_content(**kwargs))
+    else:
+        response = client.models.generate_content(**kwargs)
+    assert response.text == "hello from tape"
+
+
+def test_real_genai_record_keeps_each_clients_proxy_mounts(real_adk):
+    import httpx
+    from google import genai
+    from google.genai import types
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.host)
+        return httpx.Response(
+            200, content=_gemini_body(), headers={"content-type": "application/json"}
+        )
+
+    mounts = {"https://": httpx.MockTransport(handler)}
+    client = genai.Client(http_options=types.HttpOptions(client_args={"mounts": mounts}))
+    AdkAdapter().bind(client, Tape(), mode="record", patch_uuid=False)
+    client.models.generate_content(model="gemini-2.0-flash", contents="hi")
+    assert seen == ["generativelanguage.googleapis.com"]

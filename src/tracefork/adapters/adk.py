@@ -26,16 +26,27 @@ Two seams, both reusing tracefork's *existing* byte capture — never a second o
   seam are the same Gemini ``generateContent`` JSON ``providers/gemini.py``
   already parses.
 
+  An ``ApigeeLlm`` in chat-completions mode ignores that client and posts
+  through its own ``_completions_http_client``, so ``bind`` swaps that client's
+  httpx client too. In record mode every bound client keeps its own proxy, TLS
+  and transport settings while all of them record into one tape
+  (``adapters/_upstream.py``).
+
   google-genai only uses those two attributes when it actually picks httpx: it
   prefers aiohttp for async calls whenever aiohttp is importable, and google-auth
   for sync Vertex mTLS. ``bind`` therefore also sets the SDK's custom-transport
   option (``client_args``/``async_client_args`` ``["transport"]``) and raises if
   the SDK would still go around httpx.
 
+  In replay, a Vertex AI project/location client gets a placeholder access token
+  instead of refreshing Google credentials.
+
   Not covered: the Live/bidi API (``Gemini.connect``, ``client.aio.live``) uses
   websockets, so ``bind`` cannot record or replay it; run a replay under
-  ``BoundaryGuard(confinement=...)`` to block it. Vertex AI project/location auth
-  may still refresh a Google OAuth token during replay (not a model call).
+  ``BoundaryGuard(confinement=...)`` to block it. Neither can it see models that
+  code constructs during the run (dynamic workflow nodes, plugins), or the
+  credential lookup google-genai makes while constructing a Vertex client that
+  was given no project.
 
   Caveat (ADK/google-genai design, not a tracefork limitation): ADK's ``Gemini``
   stores its client under a ``functools.cached_property`` named ``api_client``
@@ -98,6 +109,7 @@ from typing import Any
 
 from ..nondet import NondetSource
 from ..tape import Tape
+from ._upstream import UpstreamRouter, original_client, routed_client
 from .base import (
     BaseFrameworkAdapter,
     BindResult,
@@ -199,9 +211,23 @@ def _find_holder(target: Any) -> Any:
     return _find_holder_and_owner(target)[0]
 
 
+def _children(node: Any) -> list[Any]:
+    """What an agent, ``Runner``, ``App`` or ``Workflow`` node holds that may call a model."""
+    children = list(getattr(node, "sub_agents", None) or ())
+    children += [getattr(tool, "agent", None) for tool in getattr(node, "tools", None) or ()]
+    # Runner.app / .agent, App.root_agent, a tool node's tool, a parallel worker's node.
+    for name in ("app", "agent", "root_agent", "_node"):
+        children.append(getattr(node, name, None))
+    children.append(getattr(getattr(node, "tool", None), "agent", None))
+    children += list(getattr(getattr(node, "graph", None), "nodes", None) or ())
+    compaction = getattr(node, "events_compaction_config", None)
+    children.append(getattr(getattr(compaction, "summarizer", None), "_llm", None))
+    return [child for child in children if child is not None]
+
+
 def _agent_tree(target: Any) -> list[Any]:
-    """``target`` plus every agent reachable through ``sub_agents`` and agent
-    tools (``tool.agent``), depth first, parents before children, cycle safe."""
+    """``target`` plus everything reachable through ``_children``, depth first,
+    parents before children, cycle safe."""
     nodes: list[Any] = []
     seen: set[int] = set()
     stack = [target]
@@ -211,12 +237,7 @@ def _agent_tree(target: Any) -> list[Any]:
             continue
         seen.add(id(node))
         nodes.append(node)
-        children = list(getattr(node, "sub_agents", None) or ())
-        for tool in getattr(node, "tools", None) or ():
-            agent = getattr(tool, "agent", None)
-            if agent is not None:
-                children.append(agent)
-        stack.extend(reversed(children))
+        stack.extend(reversed(_children(node)))
     return nodes
 
 
@@ -233,29 +254,60 @@ def _resolve_model(agent: Any) -> None:
         _set_attr(agent, "model", agent.canonical_model)
 
 
-def _collect_holders(nodes: list[Any]) -> tuple[list[tuple[Any, Any]], list[str]]:
-    """``(holder, owner)`` pairs for the tree, and the agents that have none."""
+def _completions_client(node: Any) -> Any:
+    """The ``CompletionsHTTPClient`` a chat-completions ``ApigeeLlm`` sends through
+    instead of its genai client, or ``None``."""
+    for model in (node, getattr(node, "model", None)):
+        # Looked up on the type, so nothing is constructed for other models.
+        if model is None or not hasattr(type(model), "_completions_http_client"):
+            continue
+        if getattr(model, "_api_type", None) != "chat_completions":
+            continue
+        client = model._completions_http_client
+        if model._completions_http_client is not client:
+            raise _uncached(node, "_completions_http_client")
+        return client
+    return None
+
+
+def _uncached(node: Any, attribute: str) -> RuntimeError:
+    return RuntimeError(
+        f"tracefork cannot bind {type(node).__name__}: its model builds a new client "
+        f"on each access ({attribute} is not cached), so injected transports would be "
+        "dropped and requests would reach the live API. Nothing would be recorded "
+        "or replayed."
+    )
+
+
+def _collect_holders(
+    nodes: list[Any],
+) -> tuple[list[tuple[Any, Any]], list[Any], list[str]]:
+    """``(holder, owner)`` pairs for the tree, its chat-completions clients, and
+    the agents that have neither."""
     holders: list[tuple[Any, Any]] = []
+    completions: list[Any] = []
     unbound: list[str] = []
     seen: set[int] = set()
     for node in nodes:
         _resolve_model(node)
+        client = _completions_client(node)
+        if client is not None:
+            # Its genai client is never used, and may not even be constructible.
+            if id(client) not in seen:
+                seen.add(id(client))
+                completions.append(client)
+            continue
         holder, owner = _find_holder_and_owner(node)
         if holder is None:
             if getattr(node, "model", None) is not None:
                 unbound.append(str(getattr(node, "name", "") or type(node).__name__))
             continue
         if _find_holder(node) is not holder:
-            raise RuntimeError(
-                f"tracefork cannot bind {type(node).__name__}: its model builds a new client "
-                "on each access (api_client is not cached), so injected transports would be "
-                "dropped and requests would reach the live API. Nothing would be recorded "
-                "or replayed."
-            )
+            raise _uncached(node, "api_client")
         if id(holder) not in seen:
             seen.add(id(holder))
             holders.append((holder, owner))
-    return holders, unbound
+    return holders, completions, unbound
 
 
 def _force_httpx(holder: Any, sync_client: Any, async_client: Any) -> None:
@@ -294,29 +346,77 @@ def _reset_client_caches(client: Any) -> None:
                 _set_attr(owner, name, None)
 
 
-def _inject(holders: list[tuple[Any, Any]], sync_client: Any, async_client: Any) -> list[str]:
-    """Swap tracefork's clients into every holder; call ``_force_httpx`` first."""
-    injected: list[str] = []
-    for holder, owner in holders:
-        _reset_client_caches(owner)
-        for name, client in (
-            ("_httpx_client", sync_client),
-            ("_async_httpx_client", async_client),
+_CLIENT_FIELDS = ("_httpx_client", "_async_httpx_client")
+_TOKEN_METHODS = ("_access_token", "_async_access_token")
+_REPLAY_TOKEN = "tracefork-replay"
+
+
+def _replay_token() -> str:
+    return _REPLAY_TOKEN
+
+
+async def _async_replay_token() -> str:
+    return _REPLAY_TOKEN
+
+
+def _stub_vertex_auth(holder: Any, mode: str) -> None:
+    """Replay a Vertex AI client without refreshing Google credentials: the SDK
+    fetches a token before every request, over the network once it expires."""
+    stubs = (_replay_token, _async_replay_token)
+    for name, stub in zip(_TOKEN_METHODS, stubs, strict=True):
+        if getattr(holder, "__dict__", {}).get(name) in stubs:
+            del holder.__dict__[name]  # left by an earlier replay
+        if mode == "replay" and getattr(holder, "vertexai", False) and hasattr(holder, name):
+            _set_attr(holder, name, stub)
+
+
+def _completions_httpx(completions: Any, client_cls: Any, transport: Any) -> Any:
+    """``CompletionsHTTPClient``'s own client settings on ``transport``."""
+    return client_cls(
+        transport=transport,
+        base_url=getattr(completions, "_base_url", None) or "",
+        headers=getattr(completions, "_headers", None),
+        timeout=None,
+        follow_redirects=True,
+    )
+
+
+def _inject(
+    holders: list[tuple[Any, Any]],
+    completions: list[Any],
+    sync_client: Any,
+    async_client: Any,
+    router_on: tuple[Any, Any] | None,
+) -> tuple[list[str], list[tuple[Any, str, Any]]]:
+    """``(field names, (object, attribute, client) assignments)``. In record mode
+    ``router_on`` is the shared transport pair, and each client gets its own
+    wrapper so it keeps its own network settings."""
+    names: list[str] = []
+    assignments: list[tuple[Any, str, Any]] = []
+    for holder, _ in holders:
+        for field, client, index in zip(
+            _CLIENT_FIELDS, (sync_client, async_client), (0, 1), strict=True
         ):
-            if hasattr(holder, name):
-                _set_attr(holder, name, client)
-                if name not in injected:
-                    injected.append(name)
-    return injected
-
-
-def _underlying_transports(holder: Any) -> tuple[Any, Any]:
-    """Best-effort (sync, async) inner httpx transports, for record mode only."""
-    if holder is None:
-        return None, None
-    inner = getattr(getattr(holder, "_httpx_client", None), "_transport", None)
-    inner_async = getattr(getattr(holder, "_async_httpx_client", None), "_transport", None)
-    return inner, inner_async
+            if not hasattr(holder, field):
+                continue
+            upstream = original_client(holder, field, getattr(holder, field))
+            if router_on is not None:
+                client = routed_client(type(client), router_on[index], upstream)
+            assignments.append((holder, field, client))
+            names.append(field)
+    for owner in completions:
+        current = owner.__dict__.get("_client")
+        client = _completions_httpx(owner, type(async_client), async_client._transport)
+        upstream = original_client(owner, "_client", current)
+        if router_on is not None:
+            if upstream is None:  # never built: what the model would have built
+                upstream = type(async_client)(timeout=None, follow_redirects=True)
+            client = routed_client(type(async_client), router_on[1], upstream)
+            client.base_url = getattr(owner, "_base_url", None) or ""
+            client.headers.update(getattr(owner, "_headers", None) or {})
+        assignments.append((owner, "_client", client))
+        names.append("_completions_http_client._client")
+    return list(dict.fromkeys(names)), assignments
 
 
 # ── framework-independent event core (fully offline-testable) ──────────────────
@@ -511,26 +611,36 @@ class AdkAdapter(BaseFrameworkAdapter):
         """Route ``target`` (a genai ``BaseApiClient``/``Client``/ADK ``Gemini``/
         ``LlmAgent``-shaped object) through tracefork.
 
-        An agent is bound together with its ``sub_agents`` and agent tools, and a
-        string or empty ``model`` is replaced by the resolved instance, which stays
-        on the agent after ``teardown``. So do the injected clients, so a later call
-        still cannot reach the network. Raises ``RuntimeError``, in either mode,
-        when google-genai would send around the injected transport. A resource
-        saved before ``bind`` (``interactions = client.interactions``) keeps the old
-        clients; read it from the client again. Agents added to the tree after
-        ``bind`` are not covered.
+        A ``Runner``, ``App``, ``Workflow`` or agent is bound together with
+        everything it holds (sub-agents, agent tools, graph nodes, an explicit
+        compaction summarizer), and a string or empty ``model`` is replaced by the
+        resolved instance, which stays on the agent after ``teardown``. So do the
+        injected clients, so a later call still cannot reach the network.
+
+        Raises ``RuntimeError``, in either mode, when google-genai would send
+        around the injected transport, and in replay mode when nothing was found
+        to bind or any agent's model cannot be bound (record mode reports those in
+        ``notes``). A resource saved before ``bind``
+        (``interactions = client.interactions``) keeps the old clients; read it
+        from the client again. Agents added to the tree after ``bind`` are not
+        covered.
 
         ``replay`` mode needs no inner transport and no live client; ``record``
-        mode reuses the target's current underlying httpx transports as the
-        inner so live calls still reach the network (that path needs the real
-        SDKs and a real API key, and is not offline-testable). On replay, a
-        ``ReplayNondet``-backed uuid patch (``patch_uuid=True``) makes
-        framework-generated ids match the tape.
+        mode sends each bound client's calls out through that client's own
+        settings. With ``patch_uuid=True``, ``uuid.uuid4`` draws are logged to
+        the tape in record mode and served from it in replay.
         """
-        holders, unbound = _collect_holders(_agent_tree(target))
-        inner = inner_async = None
-        if mode == "record" and holders:
-            inner, inner_async = _underlying_transports(holders[0][0])
+        holders, completions, unbound = _collect_holders(_agent_tree(target))
+        if mode == "replay" and (unbound or not (holders or completions)):
+            what = (
+                "agents " + ", ".join(unbound)
+                if unbound
+                else f"target ({type(target).__name__}): no model client found"
+            )
+            raise RuntimeError(
+                f"tracefork cannot bind {what}. Their calls would reach the live API during replay."
+            )
+        router = UpstreamRouter() if mode == "record" and (holders or completions) else None
 
         # Always google-genai's BaseApiClient -- real-httpx-based (its own
         # `httpx` dependency, not anthropic's httpx2 fork; see
@@ -538,23 +648,42 @@ class AdkAdapter(BaseFrameworkAdapter):
         sync_client, async_client, sync_t, async_t = build_http_clients(
             tape,
             mode,
-            inner=inner,
-            async_inner=inner_async,
+            inner=router,
+            async_inner=router,
             matcher=matcher,
             redactor=redactor,
             client_lib="httpx",
         )
+        injected, assignments = _inject(
+            holders,
+            completions,
+            sync_client,
+            async_client,
+            (sync_t, async_t) if mode == "record" else None,
+        )
+        installed = {(id(obj), name): client for obj, name, client in assignments}
         # Every holder is checked before any client is swapped or uuid4 patched.
         for holder, _ in holders:
-            _force_httpx(holder, sync_client, async_client)
-        injected = _inject(holders, sync_client, async_client)
+            _force_httpx(
+                holder,
+                installed.get((id(holder), "_httpx_client"), sync_client),
+                installed.get((id(holder), "_async_httpx_client"), async_client),
+            )
+        for _, owner in holders:
+            _reset_client_caches(owner)
+        for holder, _ in holders:
+            _stub_vertex_auth(holder, mode)
+        for obj, name, client in assignments:
+            _set_attr(obj, name, client)
+        if mode == "record" and assignments:
+            sync_client = next(
+                (c for _, n, c in assignments if n == _CLIENT_FIELDS[0]), sync_client
+            )
+            async_client = next(
+                (c for _, n, c in assignments if n != _CLIENT_FIELDS[0]), async_client
+            )
 
-        active_nondet = nondet
-        if mode == "replay":
-            if active_nondet is None:
-                active_nondet = self._replay_nondet(tape)
-            if patch_uuid:
-                self._install_uuid_patch(active_nondet)
+        active_nondet = self._bind_nondet(tape, mode, nondet, patch_uuid, matcher, redactor)
 
         notes = ""
         if not injected:

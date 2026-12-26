@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+from types import SimpleNamespace
 
 import anthropic
 import httpx2
@@ -61,6 +62,15 @@ ADAPTER_CLASSES: dict[str, type[BaseFrameworkAdapter]] = {
     for name in registered_framework_adapters()
     if type(get_framework_adapter(name)).__module__.startswith("tracefork.adapters.")
 }
+
+
+def _bindable(name: str) -> object:
+    """A minimal target: ADK and CrewAI refuse to replay one they cannot bind."""
+    if name == "adk":
+        return SimpleNamespace(_httpx_client=None, _async_httpx_client=None)
+    if name == "crewai":
+        return SimpleNamespace(completion=None, acompletion=None)
+    return object()
 
 
 def _agent(client: anthropic.Anthropic) -> str:
@@ -163,7 +173,7 @@ def test_adapter_replay_pass_through_and_fork_blame_parity(
     # a bare TraceforkTransport replay of the SAME tape, for every exchange.
     bare_client = httpx2.Client(transport=TraceforkTransport("replay", tape))
     adapter = adapter_cls()
-    bind_result = adapter.bind(object(), tape, mode="replay", patch_uuid=False)
+    bind_result = adapter.bind(_bindable(adapter.name), tape, mode="replay", patch_uuid=False)
     try:
         assert bind_result.http_client is not None
         for request_body, response_body in tape.exchanges:

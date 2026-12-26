@@ -71,6 +71,15 @@ class _Holder:
 _ADAPTERS = [OpenAIAgentsAdapter, AutoGenAdapter, ShepherdAdapter]
 
 
+def _bindable(adapter_cls):
+    """A minimal target: ADK and CrewAI refuse to replay one they cannot bind."""
+    if adapter_cls is AdkAdapter:
+        return types.SimpleNamespace(_httpx_client=None, _async_httpx_client=None)
+    if adapter_cls is CrewAIAdapter:
+        return types.SimpleNamespace(completion=None, acompletion=None)
+    return object()
+
+
 async def _run(holder, prompt: str = "hi") -> bytes:
     body = f'{{"prompt":"{prompt}","id":"{uuid.uuid4().hex}"}}'.encode()
     return await holder._client.call(body)
@@ -155,7 +164,7 @@ def test_unmarked_tape_without_uuid_draws_leaves_uuid4_real(adapter_cls):
     tape = Tape()
     tape.append_exchange(b"q", b"a")
     adapter = adapter_cls()
-    adapter.bind(object(), tape, mode="replay")
+    adapter.bind(_bindable(adapter_cls), tape, mode="replay")
     try:
         assert uuid.uuid4 is _REAL_UUID4
     finally:
