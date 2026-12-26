@@ -188,3 +188,39 @@ def test_stored_strings_in_blame_and_branch_diff_are_escaped(tmp_path):
     assert blame_html.count("&lt;img") == 3  # step, undefined, trials
     assert _HOSTILE not in table_html
     assert "&lt;img" in table_html
+
+
+@pytest.mark.skipif(_NODE is None, reason="node not installed")
+def test_replay_tags_warn_when_the_fingerprint_differs(tmp_path):
+    board = (Path(__file__).resolve().parent.parent / "web" / "session_report.html").read_text(
+        encoding="utf-8"
+    )
+    start = board.index("\nfunction replayBadgeHtml(") + 1
+    badge = board[start : board.index("\n}", start) + 2]
+    script = "\n".join(
+        [
+            "const el = {};",
+            "const document = { getElementById: () => el };",
+            "const escape = (s) => s;",
+            _function("renderReplayBadge"),
+            badge,
+            "const out = [];",
+            "for (const fp of [false, true, undefined]) {",
+            "  const replay = { bit_exact: true, matched: 2, total: 2, fingerprints_match: fp };",
+            "  renderReplayBadge({ replay });",
+            "  out.push([el.textContent, el.className, replayBadgeHtml(replay)]);",
+            "}",
+            "console.log(JSON.stringify(out));",
+        ]
+    )
+    path = tmp_path / "tags.js"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run([_NODE, str(path)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    differs, match, older = json.loads(result.stdout)
+    message = "replay 2/2 matched, fingerprint differs"
+    assert differs == [message, "tag tag-warn", f'<span class="tag tag-neutral">{message}</span>']
+    for text, class_name, html in (match, older):
+        assert text == "replay 2/2 bit-exact"
+        assert class_name == "tag tag-pass"
+        assert "tag-pass" in html

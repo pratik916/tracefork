@@ -6,6 +6,8 @@ own matched/total/fingerprint fields justify) and `certificate_from_verification
 the sole function that derives a certificate from real verification data.
 """
 
+import contextlib
+
 import anthropic
 import httpx2
 import pytest
@@ -173,3 +175,32 @@ def _record_tape_with_nondet_agent(agent) -> Tape:
     )
     agent(client)
     return tape
+
+
+@pytest.mark.parametrize(("matched", "total"), [(5, 0), (9, 2)])
+def test_hash_matched_raises_when_matched_exceeds_total(matched, total):
+    with pytest.raises(ProofEnvelopeError, match=rf"matched={matched}, total={total}"):
+        ReplayCertificate(CertificateStrength.HASH_MATCHED, matched, total, "", "")
+
+
+@pytest.mark.parametrize(("matched", "total"), [(2, 2), (1, 3)])
+def test_hash_matched_accepts_matched_within_total(matched, total):
+    cert = ReplayCertificate(CertificateStrength.HASH_MATCHED, matched, total, "", "")
+    assert cert.matched == matched
+
+
+def test_swallowed_extra_request_is_not_bit_exact_full_replay():
+    tape = _record_tape([TEXT_RESP])
+
+    def swallow(client):
+        _agent_fn(client)
+        with contextlib.suppress(Exception):
+            client.messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=5,
+                messages=[{"role": "user", "content": "EXTRA"}],
+            )
+
+    result = ReplayVerifier(tape, swallow).verify()
+    cert = certificate_from_verification(result, tape)
+    assert cert.strength is CertificateStrength.HASH_MATCHED

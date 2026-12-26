@@ -125,6 +125,29 @@ def test_build_shield_json_green_only_when_bit_exact_and_high_precision():
     assert receipt["tape_fingerprint"][:8] in shield["message"]
 
 
+def test_build_shield_json_not_green_on_fingerprint_mismatch():
+    result, tape = _bit_exact_replay_result()
+    result.fingerprints_match = False
+    receipt = build_trust_receipt(
+        tape, replay=result, validate_report=_VALIDATE_REPORT, generated_at="t"
+    )
+
+    shield = build_shield_json(receipt)
+
+    assert shield["color"] == "yellow"
+    assert shield["message"].startswith("fingerprint differs · ")
+
+
+def test_build_shield_json_green_for_an_older_receipt_without_fingerprints_match():
+    result, tape = _bit_exact_replay_result()
+    receipt = build_trust_receipt(
+        tape, replay=result, validate_report=_VALIDATE_REPORT, generated_at="t"
+    )
+    del receipt["replay"]["fingerprints_match"]
+
+    assert build_shield_json(receipt)["color"] == "brightgreen"
+
+
 def test_build_shield_json_yellow_when_precision_low():
     result, tape = _bit_exact_replay_result()
     receipt = build_trust_receipt(

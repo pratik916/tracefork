@@ -11,6 +11,13 @@ agent with a `nondet` parameter is called as `agent_fn(client, nondet=...)` with
 the tape's `ReplayNondet` (on an unmarked tape only if the parameter is
 required). `bit_exact` speaks of requests only: draws left over do not fail it.
 
+**The replayed fingerprint** is `Tape.digest()` over the requests the agent made
+(in the matcher's stored form) and the responses it was served, so it can differ
+from the recorded digest while `bit_exact` is true: a refused extra request the
+agent swallowed, or changed bytes a coarse matcher accepted. It covers LLM
+requests and responses only. Draws and tool frames are copied from the
+recording, because this verifier does not re-execute them.
+
 Before replaying, an opt-in provenance check
 (`ProvenanceMismatchError`) compares the tape's recorded `matcher_name` (see
 `tape.Tape.provenance`) against the matcher this replay is actually using,
@@ -171,17 +178,23 @@ class _LastRequestTransport(httpx2.BaseTransport):
     """Captures the most recent live `httpx2.Request` before delegating to
     `inner`, so a `DivergenceError` raised from inside `handle_request` can
     still be paired with the request that triggered it — `TraceforkTransport`
-    itself doesn't retain that request after raising it. Purely observational:
-    every call is delegated unchanged, so this introduces no behavior
-    difference in what is sent, returned, or raised.
+    itself doesn't retain that request after raising it. Also logs in `served`
+    what was requested and returned, for the replayed fingerprint; a refused
+    request stays there with an empty response. Purely observational: every
+    call is delegated unchanged, so this introduces no behavior difference in
+    what is sent, returned, or raised.
     """
 
     def __init__(self, inner: TraceforkTransport) -> None:
         self._inner = inner
         self.last_request: httpx2.Request | None = None
+        self.served: list[tuple[bytes, bytes]] = []
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         self.last_request = request
+        stored = self._inner.matcher.stored_request(request)
+        index = len(self.served)
+        self.served.append((stored, b""))
         # `TraceforkTransport.handle_request` is typed `Any` (it can also
         # return a real `httpx.Response` — see its docstring), but this class
         # is only ever constructed here wrapping the default-flavored
@@ -189,6 +202,7 @@ class _LastRequestTransport(httpx2.BaseTransport):
         response = self._inner.handle_request(request)
         # Served: a later divergence (a draw) is not about this request.
         self.last_request = None
+        self.served[index] = (stored, response.read())
         return cast("httpx2.Response", response)
 
 
@@ -255,13 +269,15 @@ class ReplayVerifier:
 
         recorded_fp = self._tape.digest()
 
-        # No second tape is rebuilt: the replayed fingerprint is the recorded
-        # digest when the replay completed bit-exact (no divergence, every
-        # recorded exchange consumed), and "" otherwise.
-        replayed_fp = recorded_fp if divergence is None and inner.fully_consumed() else ""
+        replayed = Tape(
+            draws=list(self._tape.draws),
+            exchanges=list(transport.served),
+            tool_exchanges=list(self._tape.tool_exchanges),
+        )
+        replayed_fp = replayed.digest()
 
         bit_exact = divergence is None and inner.fully_consumed()
-        fingerprints_match = bit_exact and recorded_fp == replayed_fp
+        fingerprints_match = recorded_fp == replayed_fp
 
         return VerificationResult(
             bit_exact=bit_exact,
