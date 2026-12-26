@@ -15,7 +15,10 @@ JSON-safe view a CLI or web report can echo.
 
 Nothing here changes what `boundary_guard.py` raises or when; this is
 purely a read-time diagnostic built from an already-raised
-`ConfinementViolationError`.
+`ConfinementViolationError`. `sandbox.py` raises the same type for a violation
+its confined child reports, with the declared surface taken from the parent's
+own spec, so it diagnoses the same way. A denial by the OS sandbox itself is a
+plain `PermissionError` in the agent, not this.
 """
 
 from __future__ import annotations

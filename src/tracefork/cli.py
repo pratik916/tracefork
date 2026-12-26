@@ -18,7 +18,7 @@ import os
 import re
 import sqlite3
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from tracefork.locate import TapeHit
     from tracefork.matcher import RequestMatcher
     from tracefork.replay import VerificationResult
+    from tracefork.sandbox import SandboxOptions
     from tracefork.store import TapeStore
     from tracefork.tape import Tape
 
@@ -479,6 +480,60 @@ def _confinement_violation_from(exc: BaseException) -> ConfinementViolationError
     return None
 
 
+_SANDBOX_OPTION: bool = typer.Option(
+    False,
+    "--sandbox",
+    help="Run the agent in an OS-sandboxed child process (macOS Seatbelt, Linux Landlock "
+    "+ seccomp) with no network and no credentials; fails if that is unavailable. "
+    "--allowed-host then limits the live model calls",
+)
+_READABLE_ROOT_OPTION: list[str] = typer.Option(
+    [],
+    "--readable-root",
+    help="With --sandbox: a further directory the agent may read (repeatable)",
+)
+_SANDBOX_ENV_OPTION: list[str] = typer.Option(
+    [],
+    "--sandbox-env",
+    help="With --sandbox: name of an environment variable to pass to the agent (repeatable)",
+)
+_SANDBOX_TIMEOUT_OPTION: float | None = typer.Option(
+    None,
+    "--sandbox-timeout",
+    help="With --sandbox: seconds the agent may run, not counting model calls (default 600)",
+)
+
+
+def _sandbox_options_or_exit(
+    sandbox: bool,
+    readable_root: list[str],
+    sandbox_env: list[str],
+    sandbox_timeout: float | None,
+) -> SandboxOptions | None:
+    if not sandbox:
+        if readable_root or sandbox_env or sandbox_timeout is not None:
+            _err("--readable-root, --sandbox-env and --sandbox-timeout need --sandbox")
+            raise typer.Exit(1)
+        return None
+    from tracefork.sandbox import SandboxError, SandboxOptions
+
+    options = SandboxOptions(readable_roots=tuple(readable_root), pass_env=tuple(sandbox_env))
+    if sandbox_timeout is None:
+        return options
+    try:
+        return replace(options, timeout_s=sandbox_timeout)
+    except SandboxError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--sandbox-timeout") from exc
+
+
+def _exit_on_sandbox_error(exc: BaseException) -> None:
+    from tracefork.sandbox import SandboxError
+
+    if isinstance(exc, SandboxError):
+        _err(" ".join(str(exc).split()))
+        raise typer.Exit(1) from None
+
+
 def _load_branch_or_exit(
     db: TapeStore, branch_id: str, store_path: str, parent_run_id: str | None = None
 ) -> dict[str, Any]:
@@ -770,6 +825,10 @@ def fork(
     ),
     matcher_spec: str | None = _MATCHER_OPTION,
     budget: float = _FORK_BUDGET_OPTION,
+    sandbox: bool = _SANDBOX_OPTION,
+    readable_root: list[str] = _READABLE_ROOT_OPTION,
+    sandbox_env: list[str] = _SANDBOX_ENV_OPTION,
+    sandbox_timeout: float | None = _SANDBOX_TIMEOUT_OPTION,
 ) -> None:
     """Fork a run at a step with a mutated response, record the new branch."""
 
@@ -795,7 +854,9 @@ def fork(
 
         mutated_response = response_file.read_bytes()
 
-        agent_fn = _resolve_agent(agent)
+        box = _sandbox_options_or_exit(sandbox, readable_root, sandbox_env, sandbox_timeout)
+        # Sandboxed, only the child imports the agent's module.
+        agent_fn = agent if box else _resolve_agent(agent)
 
         spec = BranchSpec(
             divergence_step=step,
@@ -811,13 +872,19 @@ def fork(
 
         try:
             branch = ForkEngine.fork(
-                parent_tape, spec, agent_fn, confinement=confinement, matcher=matcher
+                parent_tape,
+                spec,
+                agent_fn,
+                confinement=confinement,
+                matcher=matcher,
+                sandbox=box,
             )
         except Exception as exc:
             violation = _confinement_violation_from(exc)
             if violation is None:
                 _exit_on_divergence(exc)
                 _exit_on_live_tail_error(exc)
+                _exit_on_sandbox_error(exc)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -849,6 +916,8 @@ def fork(
         typer.echo(f"  parent_run_id   {run_id}")
         typer.echo(f"  divergence_step {step}")
         typer.echo(f"  delta_exchanges {len(branch.delta_tape.exchanges)}")
+        if box:
+            typer.echo(f"  confinement     {branch.confinement_tier}")
         typer.echo(f"  description     {desc or '(none)'}\n")
     finally:
         db.close()
@@ -884,6 +953,10 @@ def coalition_fork(
     ),
     matcher_spec: str | None = _MATCHER_OPTION,
     budget: float = _FORK_BUDGET_OPTION,
+    sandbox: bool = _SANDBOX_OPTION,
+    readable_root: list[str] = _READABLE_ROOT_OPTION,
+    sandbox_env: list[str] = _SANDBOX_ENV_OPTION,
+    sandbox_timeout: float | None = _SANDBOX_TIMEOUT_OPTION,
 ) -> None:
     """Fork a run at a SET of steps forced jointly, record the new branch.
 
@@ -948,7 +1021,9 @@ def coalition_fork(
         live_calls = n - 1 - spec_obj.first_step - (len(spec_obj.steps) - 1)
         _gate_fork_spend(parent_tape, n - 1 - live_calls, live_calls, budget)
 
-        agent_fn = _resolve_agent(agent)
+        box = _sandbox_options_or_exit(sandbox, readable_root, sandbox_env, sandbox_timeout)
+        # Sandboxed, only the child imports the agent's module.
+        agent_fn = agent if box else _resolve_agent(agent)
 
         confinement = (
             ConfinementSpec(writable_roots=tuple(writable_root), allowed_hosts=tuple(allowed_host))
@@ -958,7 +1033,12 @@ def coalition_fork(
 
         try:
             branch = ForkEngine.fork_coalition(
-                parent_tape, spec_obj, agent_fn, confinement=confinement, matcher=matcher
+                parent_tape,
+                spec_obj,
+                agent_fn,
+                confinement=confinement,
+                matcher=matcher,
+                sandbox=box,
             )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
@@ -967,6 +1047,7 @@ def coalition_fork(
             if violation is None:
                 _exit_on_divergence(exc)
                 _exit_on_live_tail_error(exc)
+                _exit_on_sandbox_error(exc)
                 raise
             diag = diagnose_confinement(violation)
             typer.echo("\n  Confinement violation")
@@ -1005,6 +1086,8 @@ def coalition_fork(
         typer.echo(f"  parent_run_id    {run_id}")
         typer.echo(f"  intervened_steps {list(branch.intervened_steps)}")
         typer.echo(f"  delta_exchanges  {len(branch.delta_tape.exchanges)}")
+        if box:
+            typer.echo(f"  confinement      {branch.confinement_tier}")
         typer.echo(f"  description      {desc or '(none)'}\n")
     finally:
         db.close()
@@ -3837,6 +3920,10 @@ def session_fork(
     ),
     matcher_spec: str | None = _MATCHER_OPTION,
     budget: float = _FORK_BUDGET_OPTION,
+    sandbox: bool = _SANDBOX_OPTION,
+    readable_root: list[str] = _READABLE_ROOT_OPTION,
+    sandbox_env: list[str] = _SANDBOX_ENV_OPTION,
+    sandbox_timeout: float | None = _SANDBOX_TIMEOUT_OPTION,
 ) -> None:
     """Fork RUN_ID within SESSION_ID, guarding session membership first.
 
@@ -3867,6 +3954,10 @@ def session_fork(
         allowed_host=allowed_host,
         matcher_spec=matcher_spec,
         budget=budget,
+        sandbox=sandbox,
+        readable_root=readable_root,
+        sandbox_env=sandbox_env,
+        sandbox_timeout=sandbox_timeout,
     )
 
 

@@ -21,6 +21,8 @@ __all__ = [
     "CONFINEMENT_TIER_NONE",
     "CONFINEMENT_TIER_GUARDED",
     "CONFINEMENT_TIER_DECLARED",
+    "CONFINEMENT_TIER_SEATBELT",
+    "CONFINEMENT_TIER_LANDLOCK",
     "VALIDATE_CHECK_TOLERANCE",
     "VALIDATE_CONTROL_THRESHOLD",
 ]
@@ -165,12 +167,14 @@ PROXY_BOUNDARY = "proxy-record-replay-v1"
 # Metadata only, same discipline as the boundary tiers — never fed into
 # `Tape.digest()` or any other hashed field. Matching `boundary_guard.py`'s
 # own docstring: a fixed local allowlist (`ConfinementSpec`'s
-# `writable_roots`/`allowed_hosts`), not a full OS sandbox — a future
-# Landlock/Seatbelt-grade backend is an explicit, out-of-scope future tier,
-# not something any of these three values claims.
+# `writable_roots`/`allowed_hosts`), not a full OS sandbox. The two `OS_`
+# values below are `sandbox.py`'s backends, recorded only once a child process
+# has confirmed the kernel confinement holds; none of the first three claims it.
 CONFINEMENT_TIER_NONE = "unconfined-v1"
 CONFINEMENT_TIER_GUARDED = "boundary-guard-v1"
 CONFINEMENT_TIER_DECLARED = "declared-allowlist-v1"
+CONFINEMENT_TIER_SEATBELT = "os-seatbelt-v1"
+CONFINEMENT_TIER_LANDLOCK = "os-landlock-seccomp-v1"
 
 # ── `validate --check` regression gate tolerance ────────────────────────────
 #

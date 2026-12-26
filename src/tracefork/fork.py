@@ -83,7 +83,12 @@ from typing import Any
 import anthropic
 import httpx2
 
-from .boundary_guard import BoundaryGuard, ConfinementSpec
+from .boundary_guard import (
+    BoundaryGuard,
+    ConfinementSpec,
+    ConfinementViolationError,
+    _normalize_host,
+)
 from .constants import (
     CONFINEMENT_TIER_DECLARED,
     CONFINEMENT_TIER_GUARDED,
@@ -94,6 +99,7 @@ from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .observability import instrument
 from .redact import mark_derived, stored_response
+from .sandbox import SandboxOptions, run_sandboxed
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -138,8 +144,36 @@ class _LiveTail(httpx2.BaseTransport):
     def __init__(self) -> None:
         self._inner = httpx2.HTTPTransport()
         self.refused = False
+        self._hosts: tuple[str, ...] | None = None
+        self._paths: tuple[bytes, ...] = ()
+
+    def restrict(self, allowed_hosts: tuple[str, ...], base_url: httpx2.URL) -> None:
+        """For a sandboxed agent, which is spending the user's credential from
+        outside this process: a declared host and the Messages endpoints only."""
+        base = base_url.raw_path.rstrip(b"/")
+        self._hosts = allowed_hosts
+        self._paths = (base + b"/v1/messages", base + b"/v1/messages/count_tokens")
+
+    def _check_restriction(self, request: httpx2.Request) -> None:
+        if self._hosts is None:
+            return
+        host = request.url.host
+        if _normalize_host(host) not in {_normalize_host(h) for h in self._hosts}:
+            problem, attempted = f"host {host!r} is not in allowed_hosts", host
+        elif request.method != "POST" or request.url.raw_path.split(b"?")[0] not in self._paths:
+            attempted = f"{request.method} {request.url.path}"
+            problem = f"{attempted!r}: only POST to the Messages endpoints is allowed"
+        else:
+            return
+        raise ConfinementViolationError(
+            f"live call from the sandbox denied: {problem}",
+            violation_kind="connect",
+            attempted=attempted,
+            declared_allowed_hosts=self._hosts,
+        )
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        self._check_restriction(request)
         sent = {
             name: _PLACEHOLDER_KEY in request.headers[name]
             for name in ("authorization", "x-api-key")
@@ -197,16 +231,37 @@ def _fork_client(
     )
 
 
+def _require_callable(
+    agent_fn: Callable[[anthropic.Anthropic], Any] | str, sandbox: SandboxOptions | None
+) -> None:
+    if isinstance(agent_fn, str) and sandbox is None:
+        raise TypeError("a 'module:fn' agent string is only accepted together with sandbox=")
+
+
 def _run_agent(
-    agent_fn: Callable[[anthropic.Anthropic], Any],
+    agent_fn: Callable[[anthropic.Anthropic], Any] | str,
     client: anthropic.Anthropic,
     inner: httpx2.BaseTransport,
     boundary_guard: bool,
     confinement: ConfinementSpec | None,
-) -> None:
+    sandbox: SandboxOptions | None = None,
+    transport: httpx2.BaseTransport | None = None,
+) -> str | None:
     """Run the agent under the requested guard. A refused live call raises
     `MissingCredentialError` even if the agent swallowed it, so a truncated
-    run is never mistaken for a fork."""
+    run is never mistaken for a fork.
+
+    With `sandbox`, the agent runs in an OS-confined child whose requests come
+    back through `transport`; the confinement tier that engaged is returned."""
+    if sandbox is not None:
+        assert transport is not None
+        spec = confinement or ConfinementSpec()
+        if isinstance(inner, _LiveTail):
+            inner.restrict(spec.allowed_hosts, client.base_url)
+        return run_sandboxed(
+            agent_fn, client=client, transport=transport, confinement=spec, options=sandbox
+        )
+    assert not isinstance(agent_fn, str)
     guard: AbstractContextManager[Any] = nullcontext()
     if confinement is not None:
         guard = BoundaryGuard(confinement=confinement)
@@ -221,6 +276,7 @@ def _run_agent(
         raise
     if isinstance(inner, _LiveTail) and inner.refused:
         raise MissingCredentialError(_MISSING_CREDENTIAL)
+    return None
 
 
 @dataclass
@@ -293,7 +349,11 @@ def compute_branch_digest(
     return sha256_hex(payload)
 
 
-def compute_confinement_tier(boundary_guard: bool, confinement: ConfinementSpec | None) -> str:
+def compute_confinement_tier(
+    boundary_guard: bool,
+    confinement: ConfinementSpec | None,
+    sandbox_tier: str | None = None,
+) -> str:
     """The confinement tier for a fork whose re-executed agent ran under the
     given `boundary_guard`/`confinement` kwargs (see `fork()`/
     `fork_coalition()`; `rebase()` takes no `confinement` and so always
@@ -304,9 +364,14 @@ def compute_confinement_tier(boundary_guard: bool, confinement: ConfinementSpec 
     `boundary_guard`'s value, since passing it FORCES the guard active
     (see `fork()`'s docstring); a bare `boundary_guard=True` with no
     `confinement` is the middle tier; neither is the unconfined default.
+    `sandbox_tier` is what `sandbox.run_sandboxed` returned once its OS
+    confinement had engaged, and wins over both.
+
     Purely additive metadata, same discipline as `compute_branch_digest`:
     never fed into `Tape.digest()`.
     """
+    if sandbox_tier is not None:
+        return sandbox_tier
     if confinement is not None:
         return CONFINEMENT_TIER_DECLARED
     if boundary_guard:
@@ -680,13 +745,14 @@ class ForkEngine:
     def fork(
         parent_tape: Tape,
         spec: BranchSpec,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[[anthropic.Anthropic], Any] | str,  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
+        sandbox: SandboxOptions | None = None,
     ) -> Branch:
         """Fork `parent_tape` at `spec.divergence_step`.
 
@@ -722,9 +788,17 @@ class ForkEngine:
         fingerprints the tape actually stores, not raw request bytes a
         canonicalizing/redacting matcher never persisted.
 
+        `sandbox` (default `None`) runs the agent in an OS-confined child
+        process instead of this one (see `sandbox.py`). `agent_fn` must then be
+        a `"module:fn"` string or an importable module-level function, and the
+        live tail is limited to `confinement.allowed_hosts` and the Messages
+        endpoints. An unavailable or unengaged backend raises
+        `SandboxUnavailableError`; it never falls back to running here.
+
         Returns a `Branch` whose `delta_tape` holds only the exchanges from the
         divergence step onward.
         """
+        _require_callable(agent_fn, sandbox)
         step = spec.divergence_step
         n = len(parent_tape.exchanges)
         if step < 0 or step >= n:
@@ -741,7 +815,9 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
-        _run_agent(agent_fn, client, inner, boundary_guard, confinement)
+        sandbox_tier = _run_agent(
+            agent_fn, client, inner, boundary_guard, confinement, sandbox, fork_transport
+        )
 
         intervened_steps = (step,)
         divergence_request, _ = parent_tape.exchange(step)
@@ -758,7 +834,7 @@ class ForkEngine:
             divergence_exchange_digest=compute_divergence_exchange_digest(
                 divergence_request, spec.mutated_response
             ),
-            confinement_tier=compute_confinement_tier(boundary_guard, confinement),
+            confinement_tier=compute_confinement_tier(boundary_guard, confinement, sandbox_tier),
         )
 
     @staticmethod
@@ -766,13 +842,14 @@ class ForkEngine:
     def fork_coalition(
         parent_tape: Tape,
         spec: CoalitionSpec,
-        agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
+        agent_fn: Callable[[anthropic.Anthropic], Any] | str,  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
         api_key: str | None = None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
+        sandbox: SandboxOptions | None = None,
     ) -> Branch:
         """Fork `parent_tape` at a coalition of steps, forcing each to its own response.
 
@@ -793,12 +870,16 @@ class ForkEngine:
         `agent_fn(client)` call even when `boundary_guard` is left `False`,
         same as `fork()`.
 
+        `sandbox` (default `None`) runs the agent in an OS-confined child, same
+        as `fork()`.
+
         `matcher` (default `None`, byte-identical to before when left off) is
         the same `RequestMatcher` seam `fork()` accepts — pass the SAME
         matcher `parent_tape` was recorded with so the prefix/first-
         intervention divergence assertions compare fingerprints the tape
         actually stores, same rationale as `fork()`'s own `matcher` param.
         """
+        _require_callable(agent_fn, sandbox)
         n = len(parent_tape.exchanges)
         for step in spec.steps:
             if step < 0 or step >= n:
@@ -815,7 +896,9 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
-        _run_agent(agent_fn, client, inner, boundary_guard, confinement)
+        sandbox_tier = _run_agent(
+            agent_fn, client, inner, boundary_guard, confinement, sandbox, fork_transport
+        )
 
         first_request, _ = parent_tape.exchange(spec.first_step)
         first_mutated_response = spec.interventions[0].mutated_response
@@ -832,7 +915,7 @@ class ForkEngine:
             divergence_exchange_digest=compute_divergence_exchange_digest(
                 first_request, first_mutated_response
             ),
-            confinement_tier=compute_confinement_tier(boundary_guard, confinement),
+            confinement_tier=compute_confinement_tier(boundary_guard, confinement, sandbox_tier),
         )
 
     @staticmethod

@@ -26,6 +26,9 @@ CORE_PRODUCT_API = [
     "Branch",
     "BranchSpec",
     "ConfinementSpec",
+    "ConfinementBackend",
+    "SandboxOptions",
+    "SandboxError",
     "BlameEngine",
     "BlameReport",
     "Oracle",
@@ -123,6 +126,11 @@ _EXPECTED_TRACEFORK_ERROR_SUBCLASSES = [
     ("tracefork.store", "ForkPointDriftError"),
     ("tracefork.fork_allowlist", "AgentNotAllowlistedError"),
     ("tracefork.fork", "MissingCredentialError"),
+    ("tracefork.sandbox", "SandboxError"),
+    ("tracefork.sandbox", "SandboxUnavailableError"),
+    ("tracefork.sandbox", "SandboxTimeoutError"),
+    ("tracefork.sandbox", "SandboxProtocolError"),
+    ("tracefork.sandbox", "SandboxAgentError"),
 ]
 
 

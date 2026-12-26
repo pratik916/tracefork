@@ -81,9 +81,12 @@ SANCTIONED_CALL_SITES: dict[str, tuple[str, ...]] = {
     # BoundaryGuard-patched shapes are ever directly CALLED anywhere in
     # tracefork's own source today (`boundary_guard.py` itself only
     # reads/reassigns them as attributes -- e.g. `_subprocess_module.Popen
-    # .__init__ = _guarded_popen_init` -- never invokes the real ones), so
-    # every other shape's allowlist stays empty.
+    # .__init__ = _guarded_popen_init` -- never invokes the real ones).
     "uuid.uuid4": ("store.py",),
+    # sandbox.py is the parent broker: it starts the confined child and times it
+    # out. It runs outside the agent, so neither call can reach a tape.
+    "subprocess.Popen.__init__": ("sandbox.py",),
+    "time.monotonic": ("sandbox.py",),
 }
 
 

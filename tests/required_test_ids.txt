@@ -113,3 +113,11 @@ tests.test_tape_integrity::test_tampered_store_rows_are_rejected_and_fail_fsck
 tests.test_tape_integrity::test_importing_a_tampered_bundle_writes_nothing
 tests.test_tape_integrity::test_a_failed_save_leaves_the_previous_tape
 tests.test_checkpoint::test_reusing_an_unrecovered_checkpoint_path_is_refused
+
+# OS sandbox (sandbox.py): every bypass is blocked and each has a working control,
+# the sandboxed fork is the same branch, and the key never reaches the child.
+tests.test_sandbox_bypass::test_every_bypass_works_unsandboxed
+tests.test_sandbox_bypass::test_os_layer_blocks_every_bypass
+tests.test_sandbox::test_sandboxed_fork_matches_unsandboxed_branch
+tests.test_sandbox::test_credential_reaches_the_model_and_never_the_child
+tests.test_sandbox::test_cli_fork_sandbox_never_imports_the_agent_in_the_parent
