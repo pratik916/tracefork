@@ -275,6 +275,27 @@ _DENIED: dict[str, tuple[int | None, int | None]] = {
     "fsmount": (432, 432),
     "fspick": (433, 433),
     "mount_setattr": (442, 442),
+    # hardware and process state, names behind the file rules, and watches
+    "iopl": (172, None),
+    "ioperm": (173, None),
+    "modify_ldt": (154, None),
+    "personality": (135, 92),
+    "name_to_handle_at": (303, 264),
+    "uselib": (134, None),
+    "_sysctl": (156, None),
+    "vhangup": (153, 58),
+    "nfsservctl": (180, 42),
+    "lookup_dcookie": (212, 18),
+    "fanotify_init": (300, 262),
+    "fanotify_mark": (301, 263),
+    "inotify_init": (253, None),
+    "inotify_init1": (294, 26),
+    "inotify_add_watch": (254, 27),
+    "get_robust_list": (274, 100),
+    "statmount": (457, 457),
+    "listmount": (458, 458),
+    "open_tree_attr": (467, 467),
+    "capset": (126, 91),  # capabilities are dropped before the filter is set
     # the machine itself, for a child that runs as root
     "reboot": (169, 142),
     "init_module": (175, 105),
@@ -342,6 +363,7 @@ _CONDITIONAL: dict[str, tuple[int, int]] = {
     "prlimit64": (302, 261),
     "fcntl": (72, 25),
     "ioctl": (16, 29),
+    "prctl": (157, 167),
 }
 
 _EPERM, _ENOSYS = 1, 38  # Linux values, whatever platform builds the program
@@ -350,10 +372,18 @@ _JEQ, _JGE, _JSET = 0x15, 0x35, 0x45
 _RET = 0x06
 _ALLOW, _KILL_PROCESS, _ERRNO = 0x7FFF0000, 0x80000000, 0x00050000
 _CLONE_THREAD = 0x00010000
-# F_SETOWN, F_SETSIG, F_SETOWN_EX: each aims SIGIO at another process.
-_FCNTL_DENIED = (8, 10, 15)
-# FIOSETOWN, SIOCSPGRP, TIOCSPGRP, TIOCSTI, TIOCLINUX
-_IOCTL_DENIED = (0x8901, 0x8902, 0x5410, 0x5412, 0x541C)
+# CLONE_NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET
+_CLONE_NAMESPACES = 0x7E020000
+_PR_SET_PDEATHSIG = 1
+# F_SETOWN, F_SETSIG, F_SETOWN_EX aim SIGIO at another process; F_SETLEASE and
+# F_NOTIFY hold up or watch other processes' use of files.
+_FCNTL_DENIED = (8, 10, 15, 1024, 1026)
+# FIOSETOWN, SIOCSPGRP, TIOCSPGRP, TIOCSTI, TIOCLINUX, FS_IOC_SETFLAGS,
+# FS_IOC_FSSETXATTR (file metadata, which Landlock does not cover)
+_IOCTL_DENIED = (0x8901, 0x8902, 0x5410, 0x5412, 0x541C, 0x40086602, 0x401C5820)
+# The newest syscall this filter was written against (file_setattr). Later ones
+# are "not implemented", so a new kernel cannot open a way round it.
+_LAST_SYSCALL = 469
 
 
 def _arg(index: int) -> int:
@@ -361,7 +391,13 @@ def _arg(index: int) -> int:
 
 
 def seccomp_program(machine: str, pid: int) -> list[tuple[int, int, int, int]]:
-    """The classic-BPF filter as `(code, jt, jf, k)` rows, for the process `pid`."""
+    """The classic-BPF filter as `(code, jt, jf, k)` rows, for the process `pid`.
+
+    A denylist, not an allowlist: the agent is arbitrary Python, and the calls
+    CPython, its extensions and libc make differ by version and architecture.
+    Files are Landlock's job, capabilities are gone, and syscalls newer than
+    the list are refused.
+    """
     audit_arch, column = SECCOMP_ARCHES[machine]
     deny = (_RET, 0, 0, _ERRNO | _EPERM)
     allow = (_RET, 0, 0, _ALLOW)
@@ -373,6 +409,7 @@ def seccomp_program(machine: str, pid: int) -> list[tuple[int, int, int, int]]:
     ]
     if machine == "x86_64":
         program += [(_JGE, 0, 1, 0x40000000), deny]  # the x32 ABI
+    program += [(_JGE, 0, 1, _LAST_SYSCALL + 1), (_RET, 0, 0, _ERRNO | _ENOSYS)]
     for numbers in _DENIED.values():
         number = numbers[column]
         if number is not None:
@@ -384,7 +421,18 @@ def seccomp_program(machine: str, pid: int) -> list[tuple[int, int, int, int]]:
 
     # glibc falls back to clone, whose flags a filter can read.
     rule("clone3", [(_RET, 0, 0, _ERRNO | _ENOSYS)])
-    rule("clone", [(_LOAD, 0, 0, _arg(0)), (_JSET, 0, 1, _CLONE_THREAD), allow, deny])
+    rule(
+        "clone",  # a thread, never a process or a namespace
+        [
+            (_LOAD, 0, 0, _arg(0)),
+            (_JSET, 2, 0, _CLONE_NAMESPACES),
+            (_JSET, 0, 1, _CLONE_THREAD),
+            allow,
+            deny,
+        ],
+    )
+    # The parent-death signal must stay.
+    rule("prctl", [(_LOAD, 0, 0, _arg(0)), (_JEQ, 0, 1, _PR_SET_PDEATHSIG), deny, allow])
     rule(
         "socketpair",  # AF_UNIX stream only: asyncio needs it; a datagram one reaches syslog
         [
@@ -426,12 +474,38 @@ def _apply_seccomp() -> None:
     _prctl(22, (ctypes.c_ulong(2), ctypes.byref(prog)), "prctl(PR_SET_SECCOMP)")
 
 
-def _engage_linux(read_roots: list[str], write_roots: list[str]) -> None:
+_SYS_CAPSET = {"x86_64": 126, "aarch64": 91}
+
+
+def _drop_capabilities() -> None:
+    """Empty every capability set, the bounding set included where we may: a
+    child that runs as root keeps only what its uid owns."""
+    libc = _libc()
+    zero = ctypes.c_ulong(0)
+    for capability in range(64):  # PR_CAPBSET_DROP; refused without CAP_SETPCAP
+        libc.prctl(24, ctypes.c_ulong(capability), zero, zero, zero)
+    libc.prctl(47, ctypes.c_ulong(4), zero, zero, zero)  # PR_CAP_AMBIENT_CLEAR_ALL
+    header = ctypes.create_string_buffer(struct.pack("=Ii", 0x20080522, 0), 8)
+    data = ctypes.create_string_buffer(24)
+    number = ctypes.c_long(_SYS_CAPSET[platform.machine()])
+    _checked(libc.syscall(number, header, data), "capset")
+    with open("/proc/self/status", encoding="ascii") as handle:
+        sets = dict(line.split(":", 1) for line in handle if line.startswith("Cap"))
+    for name in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+        if int(sets[name], 16):
+            raise RuntimeError(f"could not drop capabilities: {name} is {sets[name].strip()}")
+
+
+def _engage_linux(read_roots: list[str], write_roots: list[str], parent_pid: int) -> None:
     if platform.machine() not in SECCOMP_ARCHES or sys.maxsize <= 2**32:
         raise RuntimeError(f"no seccomp filter for architecture {platform.machine()!r}")
     if len(os.listdir("/proc/self/task")) != 1:
         raise RuntimeError("the process is not single-threaded, so it cannot confine itself")
     one, zero = ctypes.c_ulong(1), ctypes.c_ulong(0)
+    _drop_capabilities()  # first: a change of credentials clears the death signal
+    _prctl(_PR_SET_PDEATHSIG, (ctypes.c_ulong(9), zero), "prctl(PR_SET_PDEATHSIG)")  # SIGKILL
+    if os.getppid() != parent_pid:
+        raise RuntimeError("the parent is already gone")
     _prctl(38, (one, zero), "prctl(PR_SET_NO_NEW_PRIVS)")
     _apply_landlock(read_roots, write_roots)
     _apply_seccomp()
@@ -479,6 +553,22 @@ def _set_rlimits(cpu_seconds: int) -> None:
         if hard != resource.RLIM_INFINITY:
             value = min(value, hard)
         resource.setrlimit(limit, (value, value))
+
+
+def _exit_with_parent(parent_pid: int) -> None:
+    """Where the kernel cannot be asked to (macOS), watch from a thread. It is
+    started before the agent's guard, and keeps the real `sleep`."""
+    import threading
+    import time
+
+    sleep = time.sleep
+
+    def watch() -> None:
+        while os.getppid() == parent_pid:
+            sleep(0.2)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="tracefork-parent-watch", daemon=True).start()
 
 
 class _Channel:
@@ -543,23 +633,27 @@ def _run_agent(channel: _Channel, init: dict[str, Any]) -> None:
     import httpx2
 
     from tracefork.boundary_guard import BoundaryGuard, ConfinementSpec
+    from tracefork.nondet import BranchNondet, run_with_nondet, takes_nondet
 
     lock = threading.Lock()
+    sent = 0
 
     class PipeTransport(httpx2.BaseTransport):
         def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+            nonlocal sent
             header = {
                 "kind": "request",
                 "method": request.method,
                 "url": str(request.url),
                 "headers": [
                     [name, request.headers[name]]
-                    for name in ("accept", "content-type", "anthropic-version", "anthropic-beta")
+                    for name in ("anthropic-beta",)
                     if name in request.headers
                 ],
             }
             with lock:
                 channel.send(header, request.read())
+                sent += 1
                 reply, body = channel.receive()
             if reply["kind"] == "connect_error":
                 raise httpx2.ConnectError("the parent could not reach the model", request=request)
@@ -583,8 +677,45 @@ def _run_agent(channel: _Channel, init: dict[str, Any]) -> None:
     spec = ConfinementSpec(
         writable_roots=tuple(init["writable_roots"]), allowed_hosts=tuple(init["allowed_hosts"])
     )
+    nondet = None
+    draws = init["draws"]
+    if draws is not None:
+        passed = set(init["pass_env"])
+
+        class ChildNondet(BranchNondet):
+            def get_env(self, name: str, default: str | None = None) -> str | None:
+                # This environment is not the parent's: a fresh draw of a
+                # variable that was not passed in would silently differ.
+                if self._diverged() and not (
+                    name in passed or name in ("LANG", "TZ") or name.startswith("LC_")
+                ):
+                    raise RuntimeError(
+                        f"the sandbox has no environment variable {name!r}: add it to "
+                        "pass_env (--sandbox-env)"
+                    )
+                return super().get_env(name, default)
+
+        source = ChildNondet(
+            [(kind, value) for kind, value in draws["recorded"]],
+            draws["provenance"],
+            diverged=lambda: sent > draws["step"],  # as `ForkTransport` counts
+        )
+        if source.sdk_ids_excluded or takes_nondet(agent, marked=False):
+            nondet = source
     with BoundaryGuard(confinement=spec):
-        agent(client)
+        if nondet is None:
+            agent(client)
+        else:
+            run_with_nondet(
+                agent, client, nondet=nondet, patch_uuid=nondet.sdk_ids_excluded, scoped=True
+            )
+    if nondet is None:
+        channel.send({"kind": "done", "served": None})
+    else:
+        channel.send(
+            {"kind": "done", "served": nondet.prefix_draws},
+            json.dumps(nondet.draws).encode(),
+        )
 
 
 def main(argv: list[str]) -> int:
@@ -593,7 +724,7 @@ def main(argv: list[str]) -> int:
     try:
         _set_rlimits(init["cpu_seconds"])
         if init["backend"] == "landlock":
-            _engage_linux(init["read_roots"], init["writable_roots"])
+            _engage_linux(init["read_roots"], init["writable_roots"], init["parent_pid"])
         # "seatbelt" was applied by sandbox-exec; anything else confines nothing
         # and fails the self-check.
         _self_check([*init["read_roots"], *init["writable_roots"]])
@@ -602,6 +733,8 @@ def main(argv: list[str]) -> int:
         return 1
     channel.send({"kind": "ready"})
     try:
+        if init["backend"] != "landlock":
+            _exit_with_parent(init["parent_pid"])
         import site
 
         site.main()  # .pth files run here, inside the sandbox
@@ -617,7 +750,6 @@ def main(argv: list[str]) -> int:
         return 1
     finally:
         sys.stdout.flush()
-    channel.send({"kind": "done"})
     return 0
 
 

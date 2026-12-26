@@ -485,7 +485,8 @@ _SANDBOX_OPTION: bool = typer.Option(
     "--sandbox",
     help="Run the agent in an OS-sandboxed child process (macOS Seatbelt, Linux Landlock "
     "+ seccomp) with no network and no credentials; fails if that is unavailable. "
-    "--allowed-host then limits the live model calls",
+    "--allowed-host then limits the live model calls. The agent also runs under "
+    "BoundaryGuard (no threads, time.sleep or direct random)",
 )
 _READABLE_ROOT_OPTION: list[str] = typer.Option(
     [],
@@ -502,6 +503,17 @@ _SANDBOX_TIMEOUT_OPTION: float | None = typer.Option(
     "--sandbox-timeout",
     help="With --sandbox: seconds the agent may run, not counting model calls (default 600)",
 )
+_SANDBOX_SERVER_SIDE_OPTION: bool = typer.Option(
+    False,
+    "--sandbox-allow-server-side",
+    help="With --sandbox: let the agent's live calls use server-side tools, MCP servers, "
+    "provider-fetched URLs, file ids and request keys the recorded run did not",
+)
+_SANDBOX_BETA_OPTION: list[str] = typer.Option(
+    [],
+    "--sandbox-beta",
+    help="With --sandbox: an anthropic-beta value the agent may send (repeatable)",
+)
 
 
 def _sandbox_options_or_exit(
@@ -509,15 +521,28 @@ def _sandbox_options_or_exit(
     readable_root: list[str],
     sandbox_env: list[str],
     sandbox_timeout: float | None,
+    allow_server_side: bool,
+    betas: list[str],
+    store: Path,
 ) -> SandboxOptions | None:
     if not sandbox:
-        if readable_root or sandbox_env or sandbox_timeout is not None:
-            _err("--readable-root, --sandbox-env and --sandbox-timeout need --sandbox")
+        extras = (readable_root, sandbox_env, allow_server_side, betas)
+        if any(extras) or sandbox_timeout is not None:
+            _err(
+                "--readable-root, --sandbox-env, --sandbox-timeout, --sandbox-beta and "
+                "--sandbox-allow-server-side need --sandbox"
+            )
             raise typer.Exit(1)
         return None
     from tracefork.sandbox import SandboxError, SandboxOptions
 
-    options = SandboxOptions(readable_roots=tuple(readable_root), pass_env=tuple(sandbox_env))
+    options = SandboxOptions(
+        readable_roots=tuple(readable_root),
+        pass_env=tuple(sandbox_env),
+        allow_server_side=allow_server_side,
+        allowed_betas=tuple(betas),
+        protected_paths=(str(store),),
+    )
     if sandbox_timeout is None:
         return options
     try:
@@ -829,6 +854,8 @@ def fork(
     readable_root: list[str] = _READABLE_ROOT_OPTION,
     sandbox_env: list[str] = _SANDBOX_ENV_OPTION,
     sandbox_timeout: float | None = _SANDBOX_TIMEOUT_OPTION,
+    sandbox_allow_server_side: bool = _SANDBOX_SERVER_SIDE_OPTION,
+    sandbox_beta: list[str] = _SANDBOX_BETA_OPTION,
 ) -> None:
     """Fork a run at a step with a mutated response, record the new branch."""
 
@@ -854,7 +881,15 @@ def fork(
 
         mutated_response = response_file.read_bytes()
 
-        box = _sandbox_options_or_exit(sandbox, readable_root, sandbox_env, sandbox_timeout)
+        box = _sandbox_options_or_exit(
+            sandbox,
+            readable_root,
+            sandbox_env,
+            sandbox_timeout,
+            sandbox_allow_server_side,
+            sandbox_beta,
+            store,
+        )
         # Sandboxed, only the child imports the agent's module.
         agent_fn = agent if box else _resolve_agent(agent)
 
@@ -957,6 +992,8 @@ def coalition_fork(
     readable_root: list[str] = _READABLE_ROOT_OPTION,
     sandbox_env: list[str] = _SANDBOX_ENV_OPTION,
     sandbox_timeout: float | None = _SANDBOX_TIMEOUT_OPTION,
+    sandbox_allow_server_side: bool = _SANDBOX_SERVER_SIDE_OPTION,
+    sandbox_beta: list[str] = _SANDBOX_BETA_OPTION,
 ) -> None:
     """Fork a run at a SET of steps forced jointly, record the new branch.
 
@@ -1021,7 +1058,15 @@ def coalition_fork(
         live_calls = n - 1 - spec_obj.first_step - (len(spec_obj.steps) - 1)
         _gate_fork_spend(parent_tape, n - 1 - live_calls, live_calls, budget)
 
-        box = _sandbox_options_or_exit(sandbox, readable_root, sandbox_env, sandbox_timeout)
+        box = _sandbox_options_or_exit(
+            sandbox,
+            readable_root,
+            sandbox_env,
+            sandbox_timeout,
+            sandbox_allow_server_side,
+            sandbox_beta,
+            store,
+        )
         # Sandboxed, only the child imports the agent's module.
         agent_fn = agent if box else _resolve_agent(agent)
 
@@ -3924,6 +3969,8 @@ def session_fork(
     readable_root: list[str] = _READABLE_ROOT_OPTION,
     sandbox_env: list[str] = _SANDBOX_ENV_OPTION,
     sandbox_timeout: float | None = _SANDBOX_TIMEOUT_OPTION,
+    sandbox_allow_server_side: bool = _SANDBOX_SERVER_SIDE_OPTION,
+    sandbox_beta: list[str] = _SANDBOX_BETA_OPTION,
 ) -> None:
     """Fork RUN_ID within SESSION_ID, guarding session membership first.
 
@@ -3958,6 +4005,8 @@ def session_fork(
         readable_root=readable_root,
         sandbox_env=sandbox_env,
         sandbox_timeout=sandbox_timeout,
+        sandbox_allow_server_side=sandbox_allow_server_side,
+        sandbox_beta=sandbox_beta,
     )
 
 

@@ -21,6 +21,25 @@ the home directory or an ancestor of it, so `~/.ssh` and `~/.aws` stay closed.
 
 * macOS uses `sandbox-exec`, which Apple has deprecated. If a release rejects the
   profile, the fork fails.
+* A sandboxed agent also runs under `BoundaryGuard`, as with `confinement=`:
+  threads, `time.sleep`, `time.monotonic` and direct `random` are refused.
+* The parent sends the child's model calls with your credential. It refuses
+  server-side tools, MCP servers, provider-fetched URLs, file ids, other body
+  keys and `anthropic-beta` values that the parent tape did not use
+  (`allow_server_side`, `allowed_betas`). What remains is the request text: the
+  child chooses the model, `max_tokens` and the prompt, so anything it can read
+  reaches the provider, and a server tool the recorded run used can be steered
+  by that prompt to fetch or search.
+* A writable root must be a data directory (see `check_writable_root`). Treat
+  what the agent leaves there as untrusted: a new `conftest.py`, say, would be
+  run by the next `pytest`.
+* Recorded `clock`, `uuid` and `random` draws are served in the child. A recorded
+  `get_env` or `read_file` draw is served only if the child could make it itself
+  (`pass_env`, the readable roots); otherwise the fork is refused. After the
+  divergence the child draws from its own, empty, environment.
+* If the parent dies, Linux kills the child (`PR_SET_PDEATHSIG`). On macOS the
+  child watches for it from a thread, which hostile code can defeat; a child
+  left behind stays confined and has no network.
 * The kernel is shared, so a kernel bug escapes. Memory and CPU are not strongly
   limited.
 * The project is readable, including its `.env` and `store.db`. The agent can
@@ -35,8 +54,8 @@ the home directory or an ancestor of it, so `~/.ssh` and `~/.aws` stay closed.
 * The child has no network at all: `allowed_hosts` governs only the parent's
   model calls, which are limited to the Messages endpoints.
 * The agent must be an importable module-level function: parent globals and
-  `NondetSource` closures do not reach the child, and what it prints is shown
-  only when it crashes.
+  closures do not reach the child, and what it prints is shown only when it
+  crashes.
 * gVisor is not a backend here: it is a separate container runtime that needs its
   own install and an OCI image, which suits a hosted service rather than a local
   CLI.
@@ -52,7 +71,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -70,10 +89,12 @@ from ._sandbox_child import (
 from .boundary_guard import ConfinementSpec, ConfinementViolationError
 from .constants import CONFINEMENT_TIER_LANDLOCK, CONFINEMENT_TIER_SEATBELT
 from .errors import TraceforkError
+from .nondet import DivergenceError, _unpack_env, check_draw, redact_draw
 from .redact import DEFAULT_SECRET_ENV_VARS
+from .sandbox_policy import BETA_EXTENSION, check_writable_root, within
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 __all__ = [
     "SandboxError",
@@ -84,6 +105,7 @@ __all__ = [
     "ConfinementBackend",
     "SandboxPlan",
     "SandboxOptions",
+    "SandboxDraws",
     "SeatbeltBackend",
     "LandlockBackend",
     "default_backend",
@@ -95,7 +117,7 @@ _CHILD = Path(__file__).resolve().parent / "_sandbox_child.py"
 _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 _OUTPUT_TAIL_BYTES = 8 * 1024
 _MAX_TIMEOUT_S = 7 * 24 * 3600.0
-_FORWARDED_HEADERS = ("accept", "content-type", "anthropic-version", "anthropic-beta")
+_MAX_DRAWS = 100_000
 
 
 class SandboxError(RuntimeError, TraceforkError):
@@ -256,6 +278,11 @@ class SandboxOptions:
     `readable_roots` adds to what the child can read; `pass_env` names
     environment variables to copy into its otherwise empty environment.
     `timeout_s` counts time spent waiting on the child, not on model calls.
+    `allow_server_side` lets a live call use server-side tools, MCP servers,
+    provider-fetched URLs, file ids and body keys that the parent tape did not;
+    `allowed_betas` lists the `anthropic-beta` values the child may send.
+    `protected_paths` (a trace store, say) may not be inside, or hold, a
+    writable root.
     """
 
     readable_roots: tuple[str, ...] = ()
@@ -263,10 +290,27 @@ class SandboxOptions:
     timeout_s: float = 600.0
     max_requests: int = 1000
     backend: ConfinementBackend | None = None
+    allow_server_side: bool = False
+    allowed_betas: tuple[str, ...] = ()
+    protected_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not 0 < self.timeout_s <= _MAX_TIMEOUT_S:  # also refuses NaN
             raise SandboxError(f"timeout_s must be between 0 and {_MAX_TIMEOUT_S:g} seconds")
+
+
+@dataclass
+class SandboxDraws:
+    """A fork's nondeterminism: the parent tape's draws and the divergence step
+    go to the child, which reports what it used (see `nondet.BranchNondet`)."""
+
+    recorded: list[tuple[str, str]]
+    provenance: Mapping[str, str]
+    step: int
+    redact_fn: Callable[[bytes], bytes] | None = None
+    applied: bool = False  # the agent ran with these draws
+    served: int = 0  # recorded draws used before the divergence
+    fresh: list[tuple[str, str]] = field(default_factory=list)
 
 
 def agent_spec(agent: str | Callable[..., Any]) -> str:
@@ -300,34 +344,31 @@ def agent_spec(agent: str | Callable[..., Any]) -> str:
     return f"{module_name}:{qualname}"
 
 
-def _inside(path: str, root: str) -> bool:
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
-
-
 def _check_not_home(path: str, what: str) -> None:
     home = os.path.realpath(os.path.expanduser("~"))
-    if path == os.sep or _inside(home, path):
+    if path == os.sep or within(home, path):
         raise SandboxError(
             f"refusing {what} {path!r}: it is /, your home directory or above it, which would "
             "expose your credentials. Run from a project directory."
         )
 
 
-def _write_roots(spec: ConfinementSpec) -> tuple[str, ...]:
-    package = str(_CHILD.parent)
-    protected = [os.path.realpath(p) for p in (sys.prefix, sys.base_prefix)] + [package]
+def _write_roots(spec: ConfinementSpec, options: SandboxOptions) -> tuple[str, ...]:
+    stores = ["store.db", *options.protected_paths]  # the default store, and any named
+    protected = [str(_CHILD.parent)]
+    protected += [f"{p}{suffix}" for p in stores for suffix in ("", "-wal", "-shm", "-journal")]
     roots = []
     for declared in spec.writable_roots:
         path = os.path.realpath(declared)
         if not os.path.exists(path):
             raise SandboxError(f"writable root {declared!r} does not exist; create it first")
         _check_not_home(path, "writable root")
-        for other in protected:
-            if _inside(other, path) or _inside(path, other):
-                raise SandboxError(
-                    f"refusing writable root {declared!r}: it overlaps {other!r}, so the agent "
-                    "could plant code that you later run. Declare a subdirectory instead."
-                )
+        reason = check_writable_root(path, protected)
+        if reason is not None:
+            raise SandboxError(
+                f"refusing writable root {declared!r}: {reason}, so the agent could change "
+                "what you later run. Declare a data directory instead."
+            )
         roots.append(path)
     return tuple(roots)
 
@@ -342,7 +383,7 @@ def _read_roots(options: SandboxOptions) -> tuple[str, ...]:
             prefixes.append(real)
     base = os.path.realpath(sys.base_prefix)
     for brew in ("/opt/homebrew", "/usr/local"):
-        if _inside(base, os.path.join(brew, "Cellar")):
+        if within(base, os.path.join(brew, "Cellar")):
             prefixes += [os.path.join(brew, name) for name in ("Cellar", "opt", "lib")]
     for declared in options.readable_roots:
         if not os.path.exists(declared):
@@ -356,11 +397,37 @@ def _read_roots(options: SandboxOptions) -> tuple[str, ...]:
     return tuple(dict.fromkeys(p for p in [*roots, interpreter] if os.path.exists(p)))
 
 
+def _passed(name: str, pass_env: tuple[str, ...]) -> bool:
+    """Whether the child's environment holds the parent's `name`."""
+    return name in pass_env or name in ("LANG", "TZ") or name.startswith("LC_")
+
+
+def _check_recorded_draws(
+    draws: SandboxDraws, pass_env: tuple[str, ...], roots: tuple[str, ...]
+) -> None:
+    """Refuse to hand the child an env value or file it could not get itself."""
+    for kind, value in draws.recorded:
+        if kind == "env":
+            name, _ = _unpack_env(value)
+            if not _passed(name, pass_env):
+                raise SandboxError(
+                    f"the parent tape holds a recorded get_env({name!r}), and the child is not "
+                    "given that variable: add it to pass_env (--sandbox-env) to share it"
+                )
+        elif kind == "read_file":
+            path = json.loads(value)["path"]
+            if not any(within(os.path.realpath(path), root) for root in roots):
+                raise SandboxError(
+                    f"the parent tape holds a recorded read_file({path!r}), outside what the "
+                    "child can read: add it to readable_roots (--readable-root) to share it"
+                )
+
+
 def _environment(pass_env: tuple[str, ...]) -> dict[str, str]:
     """Built from nothing: the child inherits no credential."""
     env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
     for name, value in os.environ.items():
-        if name in ("LANG", "TZ") or name.startswith("LC_"):
+        if _passed(name, ()):
             env[name] = value
     secrets = {*DEFAULT_SECRET_ENV_VARS, "ANTHROPIC_CUSTOM_HEADERS"}
     for name in pass_env:
@@ -389,7 +456,7 @@ def _parse(header: bytes) -> dict[str, Any]:
     """Validate one header from the child: known kind, exact keys, bounded types."""
     keys = {
         "ready": set[str](),
-        "done": set[str](),
+        "done": {"served"},
         "request": {"method", "url", "headers"},
         "error": {"type", "message", "status", "violation"},
     }
@@ -400,9 +467,13 @@ def _parse(header: bytes) -> dict[str, Any]:
     kind = frame.get("kind") if isinstance(frame, dict) else None
     if not isinstance(kind, str) or kind not in keys or set(frame) != keys[kind] | {"kind"}:
         raise _malformed("unknown kind or keys")
-    if kind == "request":
-        _text(frame["method"], 16)
-        _text(frame["url"], 8192)
+    if kind == "done":
+        if frame["served"] is not None and type(frame["served"]) is not int:
+            raise _malformed("served")
+    elif kind == "request":
+        for key, limit in (("method", 16), ("url", 8192)):
+            if not (_text(frame[key], limit).isascii() and frame[key].isprintable()):
+                raise _malformed(f"{key} characters")
         headers = frame["headers"]
         if not isinstance(headers, list) or len(headers) > 16:
             raise _malformed("headers")
@@ -428,6 +499,22 @@ def _parse(header: bytes) -> dict[str, Any]:
     return checked
 
 
+def _parse_draws(body: bytes) -> list[tuple[str, str]]:
+    """The child's fresh draws, each checked to be what replay can serve."""
+    try:
+        entries = json.loads(body.decode("utf-8"))
+        if not isinstance(entries, list) or len(entries) > _MAX_DRAWS:
+            raise ValueError("not a bounded list")
+        draws = []
+        for entry in entries:
+            kind, value = entry
+            check_draw(kind, value)
+            draws.append((kind, value))
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise _malformed(f"draws ({type(exc).__name__})") from None
+    return draws
+
+
 class _Broker:
     """The parent's half of one sandboxed run."""
 
@@ -440,7 +527,9 @@ class _Broker:
         transport: httpx2.BaseTransport,
         spec: ConfinementSpec,
         options: SandboxOptions,
+        draws: SandboxDraws | None = None,
     ) -> None:
+        self._draws = draws
         self._proc = proc
         self._read_fd = read_fd
         self._write_fd = write_fd
@@ -513,7 +602,11 @@ class _Broker:
             how = "closed its pipe without finishing"
         else:
             if code < 0:
-                how = f"was killed by {signal.Signals(-code).name}"
+                try:
+                    name = signal.Signals(-code).name
+                except ValueError:  # most Linux real-time signals have no name
+                    name = f"signal {-code}"
+                how = f"was killed by {name}"
             else:
                 how = f"stopped with exit code {code}"
             self._output = (self._output + self._proc.stdout.read())[-_OUTPUT_TAIL_BYTES:]
@@ -546,12 +639,27 @@ class _Broker:
             elif kind == "ready":
                 raise SandboxProtocolError("the sandboxed agent sent ready twice")
             elif kind == "done":
+                self._finish(frame, body)
                 return True
             elif kind == "error":
                 self._raise_agent_error(frame)
             else:
                 self._forward(frame, body)
         return False
+
+    def _finish(self, frame: dict[str, Any], body: bytes) -> None:
+        served = frame["served"]
+        if served is None:
+            if body:
+                raise _malformed("draws")
+            return
+        draws = self._draws
+        if draws is None or not 0 <= served <= len(draws.recorded):
+            raise _malformed("served")
+        fresh = _parse_draws(body)
+        if draws.redact_fn is not None:
+            fresh = [(kind, redact_draw(kind, value, draws.redact_fn)) for kind, value in fresh]
+        draws.applied, draws.served, draws.fresh = True, served, fresh
 
     def _raise_agent_error(self, frame: dict[str, Any]) -> None:
         violation = frame["violation"]
@@ -568,6 +676,8 @@ class _Broker:
             )
         name, status = _printable(frame["type"]), frame["status"]
         message = _printable(frame["message"])
+        if name == "DivergenceError" and status is None:  # as an unsandboxed fork raises it
+            raise DivergenceError(message)
         if status is not None:
             detail = f" (HTTP {status})"
         elif message:
@@ -623,16 +733,21 @@ class _Broker:
         headers = httpx2.Headers(
             {k: v for k, v in self._client.default_headers.items() if isinstance(v, str)}
         )
-        for name, value in frame["headers"]:
-            if name.lower() in _FORWARDED_HEADERS:
-                headers[name] = value
+        # Of the child's headers only `anthropic-beta` is used; the fork's
+        # `RequestPolicy` checks it before anything leaves this machine.
+        beta = ",".join(v for k, v in frame["headers"] if k.lower() == "anthropic-beta")
+        if beta:
+            headers["anthropic-beta"] = beta
         return httpx2.Request(
             frame["method"],
             target,
             headers=headers,
             content=body,
             # Without it a live call could hang forever.
-            extensions={"timeout": httpx2.Timeout(self._client.timeout).as_dict()},
+            extensions={
+                "timeout": httpx2.Timeout(self._client.timeout).as_dict(),
+                BETA_EXTENSION: beta,
+            },
         )
 
 
@@ -643,17 +758,21 @@ def run_sandboxed(
     transport: httpx2.BaseTransport,
     confinement: ConfinementSpec,
     options: SandboxOptions,
+    draws: SandboxDraws | None = None,
 ) -> str:
     """Run `agent` in an OS-confined child, serving its requests through
     `transport` with `client`'s base URL and headers. Returns the confinement
-    tier, which the caller may record only because this returned."""
+    tier, which the caller may record only because this returned. `draws` gives
+    the agent its nondeterminism and receives what it used."""
     spec_text = agent_spec(agent)
     backend = options.backend or default_backend()
     reason = backend.unavailable_reason()
     if reason is not None:
         raise SandboxUnavailableError(f"OS sandbox unavailable: {reason}")
-    plan = SandboxPlan(sys.executable, _read_roots(options), _write_roots(confinement))
+    plan = SandboxPlan(sys.executable, _read_roots(options), _write_roots(confinement, options))
     env = _environment(options.pass_env)
+    if draws is not None:
+        _check_recorded_draws(draws, options.pass_env, (*plan.read_roots, *plan.write_roots))
 
     to_child_read, to_child_write = os.pipe()
     from_child_read, from_child_write = os.pipe()
@@ -678,7 +797,7 @@ def run_sandboxed(
             os.close(theirs.pop())
         os.set_blocking(to_child_write, False)
         broker = _Broker(
-            proc, from_child_read, to_child_write, client, transport, confinement, options
+            proc, from_child_read, to_child_write, client, transport, confinement, options, draws
         )
         broker.send(
             {
@@ -689,7 +808,17 @@ def run_sandboxed(
                 "read_roots": list(plan.read_roots),
                 "writable_roots": list(plan.write_roots),
                 "allowed_hosts": list(confinement.allowed_hosts),
-                "cpu_seconds": int(options.timeout_s) + 5,  # an orphan dies
+                # A backstop for a child that spins after its parent is gone.
+                "cpu_seconds": int(options.timeout_s) + 5,
+                "parent_pid": os.getpid(),
+                "pass_env": list(options.pass_env),
+                "draws": None
+                if draws is None
+                else {
+                    "recorded": draws.recorded,
+                    "provenance": dict(draws.provenance),
+                    "step": draws.step,
+                },
             }
         )
         broker.run()

@@ -67,6 +67,21 @@ def assert_all_reaped(started: list[subprocess.Popen]) -> None:
             os.killpg(proc.pid, 0)
 
 
+class StandIn:
+    """A backend that runs `sandbox_hostile.py` in place of the child: the
+    parent's half is what is under test, and nothing needs confining."""
+
+    name = "stand-in"
+    tier = "os-stand-in"
+
+    def unavailable_reason(self) -> None:
+        return None
+
+    def command(self, plan: sandbox.SandboxPlan, argv: list[str]) -> list[str]:
+        script = os.path.join(os.path.dirname(__file__), "sandbox_hostile.py")
+        return [plan.python, "-I", "-S", script, *argv[-2:]]
+
+
 class ModelServer:
     """A loopback stand-in for the Messages API that records what reaches it."""
 

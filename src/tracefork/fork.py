@@ -113,7 +113,8 @@ from .nondet import (
 )
 from .observability import instrument
 from .redact import capture_redactor, mark_derived, stored_response
-from .sandbox import SandboxOptions, run_sandboxed
+from .sandbox import SandboxDraws, SandboxOptions, run_sandboxed
+from .sandbox_policy import RequestPolicy
 from .tape import Tape, sha256_hex
 
 __all__ = [
@@ -159,30 +160,22 @@ class _LiveTail(httpx2.BaseTransport):
         self._inner = httpx2.HTTPTransport()
         self.refused = False
         self._hosts: tuple[str, ...] | None = None
-        self._paths: tuple[bytes, ...] = ()
 
-    def restrict(self, allowed_hosts: tuple[str, ...], base_url: httpx2.URL) -> None:
+    def restrict(self, allowed_hosts: tuple[str, ...]) -> None:
         """For a sandboxed agent, which is spending the user's credential from
-        outside this process: a declared host and the Messages endpoints only."""
-        base = base_url.raw_path.rstrip(b"/")
+        outside this process: a declared host only."""
         self._hosts = allowed_hosts
-        self._paths = (base + b"/v1/messages", base + b"/v1/messages/count_tokens")
 
     def _check_restriction(self, request: httpx2.Request) -> None:
         if self._hosts is None:
             return
         host = request.url.host
-        if _normalize_host(host) not in {_normalize_host(h) for h in self._hosts}:
-            problem, attempted = f"host {host!r} is not in allowed_hosts", host
-        elif request.method != "POST" or request.url.raw_path.split(b"?")[0] not in self._paths:
-            attempted = f"{request.method} {request.url.path}"
-            problem = f"{attempted!r}: only POST to the Messages endpoints is allowed"
-        else:
+        if _normalize_host(host) in {_normalize_host(h) for h in self._hosts}:
             return
         raise ConfinementViolationError(
-            f"live call from the sandbox denied: {problem}",
+            f"live call from the sandbox denied: host {host!r} is not in allowed_hosts",
             violation_kind="connect",
-            attempted=attempted,
+            attempted=host,
             declared_allowed_hosts=self._hosts,
         )
 
@@ -204,6 +197,17 @@ class _LiveTail(httpx2.BaseTransport):
 
     def close(self) -> None:
         self._inner.close()
+
+
+class _CheckedTail(httpx2.BaseTransport):
+    """A sandboxed agent's tail: nothing reaches `inner` before the policy."""
+
+    def __init__(self, policy: RequestPolicy, inner: httpx2.BaseTransport) -> None:
+        self._policy = policy
+        self._inner = inner
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        return self._inner.handle_request(self._policy.check(request))
 
 
 def find_api_error(exc: BaseException | None) -> anthropic.APIError | None:
@@ -252,30 +256,72 @@ def _require_callable(
         raise TypeError("a 'module:fn' agent string is only accepted together with sandbox=")
 
 
+def _run_sandboxed(
+    agent_fn: Callable[..., Any] | str,
+    client: anthropic.Anthropic,
+    transport: ForkTransport | CoalitionForkTransport,
+    parent: Tape,
+    step: int,
+    confinement: ConfinementSpec | None,
+    sandbox: SandboxOptions,
+) -> str:
+    """Run the agent in an OS-confined child whose requests come back through
+    `transport`, and return the confinement tier that engaged."""
+    spec = confinement or ConfinementSpec()
+    if isinstance(transport.inner, _LiveTail):
+        transport.inner.restrict(spec.allowed_hosts)
+    policy = RequestPolicy(
+        (request for request, _ in parent.exchanges),
+        client.base_url,
+        allow_server_side=sandbox.allow_server_side,
+        allowed_betas=sandbox.allowed_betas,
+    )
+    transport.inner = _CheckedTail(policy, transport.inner)
+    capture = capture_redactor(transport.matcher)
+    draws = SandboxDraws(
+        parent.draws,
+        parent.provenance,
+        step,
+        redact_fn=capture.apply_request if capture is not None else None,
+    )
+    tier = run_sandboxed(
+        agent_fn,
+        client=client,
+        transport=transport,
+        confinement=spec,
+        options=sandbox,
+        draws=draws,
+    )
+    if draws.applied:
+        marked = parent.provenance.get(SDK_IDS_PROVENANCE_KEY) == "true"
+        _record_draws(transport.delta, parent, step, draws.served, draws.fresh, marked)
+    return tier
+
+
+def _record_draws(
+    delta: Tape,
+    parent: Tape,
+    step: int,
+    served: int,
+    fresh: list[tuple[str, str]],
+    marked: bool,
+) -> None:
+    delta.draws = [*(parent.draws[:served] if step == 0 else ()), *fresh]
+    delta.provenance[_PREFIX_DRAWS_KEY] = str(0 if step == 0 else served)
+    if marked:
+        delta.provenance[SDK_IDS_PROVENANCE_KEY] = "true"
+
+
 def _run_agent(
-    agent_fn: Callable[[anthropic.Anthropic], Any] | str,
+    agent_fn: Callable[[anthropic.Anthropic], Any],
     client: anthropic.Anthropic,
     inner: httpx2.BaseTransport,
     boundary_guard: bool,
     confinement: ConfinementSpec | None,
-    sandbox: SandboxOptions | None = None,
-    transport: httpx2.BaseTransport | None = None,
-) -> str | None:
+) -> None:
     """Run the agent under the requested guard. A refused live call raises
     `MissingCredentialError` even if the agent swallowed it, so a truncated
-    run is never mistaken for a fork.
-
-    With `sandbox`, the agent runs in an OS-confined child whose requests come
-    back through `transport`; the confinement tier that engaged is returned."""
-    if sandbox is not None:
-        assert transport is not None
-        spec = confinement or ConfinementSpec()
-        if isinstance(inner, _LiveTail):
-            inner.restrict(spec.allowed_hosts, client.base_url)
-        return run_sandboxed(
-            agent_fn, client=client, transport=transport, confinement=spec, options=sandbox
-        )
-    assert not isinstance(agent_fn, str)
+    run is never mistaken for a fork."""
     guard: AbstractContextManager[Any] = nullcontext()
     if confinement is not None:
         guard = BoundaryGuard(confinement=confinement)
@@ -290,7 +336,6 @@ def _run_agent(
         raise
     if isinstance(inner, _LiveTail) and inner.refused:
         raise MissingCredentialError(_MISSING_CREDENTIAL)
-    return None
 
 
 #: `delta_tape.provenance` key: how many of the parent's draws the prefix used.
@@ -325,11 +370,7 @@ def _with_draws(
 
     def run(client: anthropic.Anthropic) -> None:
         run_with_nondet(agent_fn, client, nondet=nondet, patch_uuid=marked, scoped=True)
-        served = nondet.prefix_draws
-        delta.draws = [*(parent.draws[:served] if step == 0 else ()), *nondet.draws]
-        delta.provenance[_PREFIX_DRAWS_KEY] = str(0 if step == 0 else served)
-        if marked:
-            delta.provenance[SDK_IDS_PROVENANCE_KEY] = "true"
+        _record_draws(delta, parent, step, nondet.prefix_draws, nondet.draws, marked)
 
     return run
 
@@ -846,8 +887,10 @@ class ForkEngine:
         `sandbox` (default `None`) runs the agent in an OS-confined child
         process instead of this one (see `sandbox.py`). `agent_fn` must then be
         a `"module:fn"` string or an importable module-level function, and the
-        live tail is limited to `confinement.allowed_hosts` and the Messages
-        endpoints. An unavailable or unengaged backend raises
+        live tail is limited to `confinement.allowed_hosts`, the Messages
+        endpoints and what `parent_tape`'s requests already used (see
+        `sandbox.py`, which also lists what a sandboxed agent may not do:
+        it runs under `BoundaryGuard`). An unavailable or unengaged backend raises
         `SandboxUnavailableError`; it never falls back to running here.
 
         Returns a `Branch` whose `delta_tape` holds only the exchanges from the
@@ -870,15 +913,15 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
-        # The sandboxed child gets no draws yet: see `sandbox.py`.
-        agent = (
-            agent_fn
-            if isinstance(agent_fn, str)
-            else _with_draws(agent_fn, fork_transport, parent_tape, step)
-        )
-        sandbox_tier = _run_agent(
-            agent, client, inner, boundary_guard, confinement, sandbox, fork_transport
-        )
+        sandbox_tier = None
+        if sandbox is None:
+            assert not isinstance(agent_fn, str)
+            agent = _with_draws(agent_fn, fork_transport, parent_tape, step)
+            _run_agent(agent, client, inner, boundary_guard, confinement)
+        else:
+            sandbox_tier = _run_sandboxed(
+                agent_fn, client, fork_transport, parent_tape, step, confinement, sandbox
+            )
 
         intervened_steps = (step,)
         divergence_request, _ = parent_tape.exchange(step)
@@ -957,15 +1000,15 @@ class ForkEngine:
         )
 
         client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
-        # The sandboxed child gets no draws yet: see `sandbox.py`.
-        agent = (
-            agent_fn
-            if isinstance(agent_fn, str)
-            else _with_draws(agent_fn, fork_transport, parent_tape, spec.first_step)
-        )
-        sandbox_tier = _run_agent(
-            agent, client, inner, boundary_guard, confinement, sandbox, fork_transport
-        )
+        sandbox_tier = None
+        if sandbox is None:
+            assert not isinstance(agent_fn, str)
+            agent = _with_draws(agent_fn, fork_transport, parent_tape, spec.first_step)
+            _run_agent(agent, client, inner, boundary_guard, confinement)
+        else:
+            sandbox_tier = _run_sandboxed(
+                agent_fn, client, fork_transport, parent_tape, spec.first_step, confinement, sandbox
+            )
 
         first_request, _ = parent_tape.exchange(spec.first_step)
         first_mutated_response = spec.interventions[0].mutated_response

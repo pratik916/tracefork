@@ -87,6 +87,9 @@ SANCTIONED_CALL_SITES: dict[str, tuple[str, ...]] = {
     # out. It runs outside the agent, so neither call can reach a tape.
     "subprocess.Popen.__init__": ("sandbox.py",),
     "time.monotonic": ("sandbox.py",),
+    # The confined child starts one watcher for its parent's death, before the
+    # agent (and any tape-relevant draw) exists.
+    "threading.Thread.start": ("_sandbox_child.py",),
 }
 
 

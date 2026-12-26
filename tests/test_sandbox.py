@@ -19,6 +19,7 @@ from tests.sandbox_support import (
     MUTATED,
     TAIL,
     ModelServer,
+    StandIn,
     assert_all_reaped,
     build_tape,
     read_json,
@@ -205,14 +206,14 @@ def test_api_error_shows_type_and_status_only(backend):
 def test_time_spent_in_model_calls_does_not_count_against_the_timeout(backend):
     class Slow(ScriptedFakeLLM):
         def handle_request(self, request):
-            time.sleep(8)
+            time.sleep(4)
             return super().handle_request(request)
 
     branch = _fork(
         sandbox_agents.conversation_agent,
         step=1,
         post_fork_transport=Slow(list(TAIL)),
-        sandbox=SandboxOptions(timeout_s=6),
+        sandbox=SandboxOptions(timeout_s=3),
     )
     assert branch.tail_recorded == 1
 
@@ -244,14 +245,17 @@ def test_nonsense_timeout_is_refused(seconds):
         ("unknown_kind", SandboxProtocolError, "malformed"),
         ("second_ready", SandboxProtocolError, "ready"),
         ("bad_header_value", SandboxProtocolError, "malformed"),
+        ("surrogate_url", SandboxProtocolError, "malformed"),
+        ("surrogate_method", SandboxProtocolError, "malformed"),
+        ("forged_draws", SandboxProtocolError, "malformed"),
         ("pickle", SandboxProtocolError, "malformed"),
         ("flood", SandboxProtocolError, "more than 3 requests"),
         ("non_reading", SandboxTimeoutError, "timed out"),
     ],
 )
-def test_broken_child_is_an_error_and_leaves_nothing(
-    backend, tmp_path, monkeypatch, mode, error, match
-):
+def test_broken_child_is_an_error_and_leaves_nothing(tmp_path, monkeypatch, mode, error, match):
+    # Only "flood" needs the agent's client, so only it needs a real child.
+    box = require_backend() if mode == "flood" else StandIn()
     started = track_processes(monkeypatch)
     marker = tmp_path / "unpickled"
     monkeypatch.setenv("TF_SB_MODE", mode)
@@ -270,12 +274,26 @@ def test_broken_child_is_an_error_and_leaves_nothing(
             post_fork_transport=ScriptedFakeLLM(list(TAIL)),
             sandbox=SandboxOptions(
                 pass_env=("TF_SB_MODE", "TF_SB_OUT", "TF_SB_BODY"),
-                timeout_s=3 if quick else 60,
+                timeout_s=1 if quick else 60,
                 max_requests=3,
+                backend=box,
             ),
         )
     assert not marker.exists()
     assert len(started) == 1
+    assert_all_reaped(started)
+
+
+@pytest.mark.parametrize("mode", ["exit3", "surrogate_url"])
+def test_a_confined_child_that_breaks_the_protocol_is_an_error(backend, monkeypatch, mode):
+    started = track_processes(monkeypatch)
+    monkeypatch.setenv("TF_SB_MODE", mode)
+    with pytest.raises(SandboxProtocolError):
+        _fork(
+            sandbox_agents.hostile_agent,
+            step=2,
+            sandbox=SandboxOptions(pass_env=("TF_SB_MODE",), timeout_s=60),
+        )
     assert_all_reaped(started)
 
 
@@ -475,6 +493,14 @@ _NUMBERS = {
             "shmget": 29,
             "clone3": 435,
             "io_uring_setup": 425,
+            "unshare": 272,
+            "setns": 308,
+            "personality": 135,
+            "name_to_handle_at": 303,
+            "inotify_add_watch": 254,
+            "prctl": 157,
+            "iopl": 172,
+            "ioperm": 173,
         },
     ),
     "aarch64": (
@@ -496,6 +522,12 @@ _NUMBERS = {
             "shmget": 194,
             "clone3": 435,
             "io_uring_setup": 425,
+            "unshare": 97,
+            "setns": 268,
+            "personality": 92,
+            "name_to_handle_at": 264,
+            "inotify_add_watch": 27,
+            "prctl": 167,
         },
     ),
 }
@@ -520,6 +552,19 @@ def test_seccomp_program(machine):
     assert run("clone3") == _ENOSYS
     assert run("clone", 0x00010000 | 0x100) == _ALLOW
     assert run("clone", 0x00000011) == _EPERM
+    for namespace in (0x20000, 0x10000000, 0x40000000):
+        assert run("clone", 0x00010000 | namespace) == _EPERM
+    for name in ("unshare", "setns", "personality", "name_to_handle_at", "inotify_add_watch"):
+        assert run(name) == _EPERM, name
+    if machine == "x86_64":
+        assert run("iopl") == run("ioperm") == _EPERM
+    assert run("prctl", 1) == _EPERM  # PR_SET_PDEATHSIG
+    assert run("prctl", 15) == _ALLOW  # PR_SET_NAME
+    assert _run_bpf(program, 470, audit_arch) == _ENOSYS  # newer than the filter
+    for cmd in (1024, 1026):
+        assert run("fcntl", 3, cmd) == _EPERM
+    for cmd in (0x40086602, 0x401C5820):
+        assert run("ioctl", 0, cmd) == _EPERM
     assert run("socketpair", 1, 1 | 0o2000000) == _ALLOW
     assert run("socketpair", 1, 2) == _EPERM
     assert run("socketpair", 2, 1) == _EPERM
@@ -568,6 +613,7 @@ def agent(client):
 def cli_run(tmp_path, monkeypatch, server):
     (tmp_path / "sb_cli_agent.py").write_text(_CLI_AGENT)
     monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)  # the project: writable roots are inside it
     out = tmp_path / "out"
     out.mkdir()
     pids = out / "pids"
@@ -607,7 +653,16 @@ def _tiers(db, run_id):
 
 def test_cli_fork_sandbox_never_imports_the_agent_in_the_parent(backend, cli_run, server):
     result = CliRunner().invoke(
-        app, ["fork", cli_run["run_id"], *cli_run["common"], *cli_run["boxed"]]
+        app,
+        [
+            "fork",
+            cli_run["run_id"],
+            *cli_run["common"],
+            *cli_run["boxed"],
+            "--sandbox-allow-server-side",
+            "--sandbox-beta",
+            "some-beta",
+        ],
     )
     assert result.exit_code == 0, result.output
     assert OS_TIER in result.output
@@ -662,13 +717,33 @@ def test_cli_session_fork_without_sandbox_stays_unsandboxed(cli_run, monkeypatch
 
 @pytest.mark.parametrize(
     "extra",
-    [["--readable-root", "."], ["--sandbox-env", "X"], ["--sandbox-timeout", "5"]],
+    [
+        ["--readable-root", "."],
+        ["--sandbox-env", "X"],
+        ["--sandbox-timeout", "5"],
+        ["--sandbox-beta", "b"],
+        ["--sandbox-allow-server-side"],
+    ],
 )
 def test_cli_sandbox_options_need_sandbox(cli_run, extra):
     result = CliRunner().invoke(app, ["fork", cli_run["run_id"], *cli_run["common"], *extra])
     assert result.exit_code == 1
     assert "--sandbox" in result.output
     assert _tiers(cli_run["db"], cli_run["run_id"]) == []
+
+
+def test_cli_sandbox_protects_the_store_it_was_given(cli_run, tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "trace.sqlite"
+    db.write_bytes(cli_run["db"].read_bytes())
+    common = [str(db) if arg == str(cli_run["db"]) else arg for arg in cli_run["common"]]
+    result = CliRunner().invoke(
+        app, ["fork", cli_run["run_id"], *common, "--sandbox", "--writable-root", str(state)]
+    )
+    assert result.exit_code == 1, result.output
+    assert "writable root" in result.output and "Traceback" not in result.output
+    assert _tiers(db, cli_run["run_id"]) == []
 
 
 def test_cli_sandbox_failure_is_one_line_and_saves_nothing(cli_run, monkeypatch):

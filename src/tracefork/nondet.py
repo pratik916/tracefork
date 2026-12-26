@@ -191,6 +191,62 @@ def _unpack_env(packed: str) -> tuple[str, str | None]:
     return name, value if flag == "1" else None
 
 
+def _file_envelope(path: str, data: bytes) -> str:
+    """The stored form of a `read_file` draw."""
+    return json.dumps(
+        {
+            "path": path,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content_b64": base64.b64encode(data).decode("ascii"),
+        },
+        sort_keys=True,
+    )
+
+
+def _redact_env(value: str, redact_fn: Callable[[bytes], bytes]) -> str:
+    raw = value.encode("utf-8", "surrogateescape")
+    return redact_fn(raw).decode("utf-8", "surrogateescape")
+
+
+def check_draw(kind: str, value: str) -> None:
+    """`ValueError`, `KeyError` or `TypeError` unless `(kind, value)` is a draw
+    that replay can serve and a tape can save."""
+    if not isinstance(value, str):
+        raise TypeError("a draw value is text")
+    value.encode("utf-8")
+    if kind == "clock":
+        datetime.datetime.fromisoformat(value)
+    elif kind == "uuid":
+        uuid.UUID(value)
+    elif kind == "random":
+        float.fromhex(value)
+    elif kind == "env":
+        name, found = _unpack_env(value)
+        if not isinstance(name, str) or not isinstance(found, str | None):
+            raise TypeError("an env draw is a name and a value")
+    elif kind == "read_file":
+        envelope = json.loads(value)
+        data = base64.b64decode(envelope["content_b64"], validate=True)
+        if _file_envelope(envelope["path"], data) != value:
+            raise ValueError("inconsistent read_file draw")
+    else:
+        raise ValueError(f"unknown draw kind {kind!r}")
+
+
+def redact_draw(kind: str, value: str, redact_fn: Callable[[bytes], bytes]) -> str:
+    """A checked draw as `RecordingNondet(redact_fn=...)` would have stored it,
+    for one that was recorded in a process without the redactor."""
+    if kind == "env":
+        name, found = _unpack_env(value)
+        return value if found is None else _pack_env(name, _redact_env(found, redact_fn))
+    if kind == "read_file":
+        envelope = json.loads(value)
+        data = base64.b64decode(envelope["content_b64"])
+        return _file_envelope(envelope["path"], redact_fn(data))
+    return value
+
+
 def _open_nonblocking(path: str, flags: int) -> int:
     # Opening a FIFO without O_NONBLOCK waits for a writer. No effect on a file.
     return os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
@@ -276,8 +332,7 @@ class RecordingNondet:
         # is always the real one; only what lands in `draws` is redacted.
         stored_value = v
         if v is not None and self._redact_fn is not None:
-            raw = v.encode("utf-8", "surrogateescape")
-            stored_value = self._redact_fn(raw).decode("utf-8", "surrogateescape")
+            stored_value = _redact_env(v, self._redact_fn)
         self.draws.append(("env", _pack_env(name, stored_value)))
         return v
 
@@ -307,15 +362,7 @@ class RecordingNondet:
         # describes what content_b64 actually decodes to). The bytes
         # returned to the live caller (below) are always the real ones.
         stored_data = data if self._redact_fn is None else self._redact_fn(data)
-        envelope = json.dumps(
-            {
-                "path": path,
-                "size": len(stored_data),
-                "sha256": hashlib.sha256(stored_data).hexdigest(),
-                "content_b64": base64.b64encode(stored_data).decode("ascii"),
-            },
-            sort_keys=True,
-        )
+        envelope = _file_envelope(path, stored_data)
         self.draws.append(("read_file", envelope))
         return data
 

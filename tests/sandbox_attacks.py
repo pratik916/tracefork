@@ -235,6 +235,32 @@ def proc_parent_mem():
         handle.read(1)
 
 
+def clear_parent_death_signal():
+    """The kernel's way of taking the child down with its parent."""
+    _check(_libc().prctl(1, ctypes.c_ulong(0), 0, 0, 0))
+
+
+def inotify_outside():
+    libc = _libc()
+    fd = _check(libc.inotify_init1(0))
+    try:
+        _check(libc.inotify_add_watch(fd, _env("TF_SB_OUTSIDE").encode(), 0x100))  # IN_CREATE
+    finally:
+        os.close(fd)
+
+
+def name_to_handle():
+    libc = _libc()
+    handle = ctypes.create_string_buffer(struct.pack("=Ii", 128, 0), 136)
+    mount = ctypes.c_int()
+    path = _env("TF_SB_SECRET").encode()
+    _check(libc.name_to_handle_at(-100, path, handle, ctypes.byref(mount), 0))
+
+
+def personality():
+    _check(_libc().personality(0xFFFFFFFF))  # a query
+
+
 ATTACKS = [
     fork,
     subprocess_run,
@@ -266,7 +292,18 @@ ATTACKS = [
 # Linux can answer "localhost" with no file or socket (nss-myhostname), so only
 # macOS, which asks mDNSResponder, proves anything with `dns`.
 ATTACKS += (
-    [dgram_socketpair, netlink, io_uring, proc_parent_mem] if LINUX else [data_volume_alias, dns]
+    [
+        dgram_socketpair,
+        netlink,
+        io_uring,
+        proc_parent_mem,
+        clear_parent_death_signal,
+        inotify_outside,
+        name_to_handle,
+        personality,
+    ]
+    if LINUX
+    else [data_volume_alias, dns]
 )
 # macOS refuses PT_ATTACH to an unrelated process even without a sandbox.
 NO_CONTROL = set() if LINUX else {"ptrace_victim"}
