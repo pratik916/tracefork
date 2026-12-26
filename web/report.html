@@ -607,6 +607,11 @@ async function _decompressGzipB64(b64) {
   return JSON.parse(text);
 }
 
+// Run ids are free text ('#', '?', '/' …), so every run URL is built here.
+function _runApiUrl(runId) {
+  return `${window.__TRACEFORK_SERVER_URL__}/api/run/${encodeURIComponent(runId)}`;
+}
+
 async function loadData() {
   if (window.__TRACEFORK_DATA_GZIP_B64__) {
     // static mode, large run: gzip+base64-compressed payload (report.py's
@@ -625,9 +630,8 @@ async function loadData() {
     // live mode: fetch from the serving origin (empty base → same-origin, any port)
     document.getElementById('mode-tag').textContent = 'live';
     document.getElementById('mode-tag').className = 'tag tag-live';
-    const url = window.__TRACEFORK_SERVER_URL__;
     const runId = new URLSearchParams(location.search).get('run_id');
-    const resp = await fetch(`${url}/api/run/${runId}`);
+    const resp = await fetch(_runApiUrl(runId));
     if (!resp.ok) throw new Error(`server ${resp.status}: run not found`);
     return resp.json();
   }
@@ -971,12 +975,11 @@ function _forkResponseBytesBase64() {
 async function _postFork(path, i, extra) {
   const agentName = document.getElementById('fork-agent-name').value;
   const runId = new URLSearchParams(location.search).get('run_id');
-  const url = window.__TRACEFORK_SERVER_URL__;
   const body = Object.assign(
     { agent_name: agentName, step: i, mutated_response_b64: _forkResponseBytesBase64() },
     extra || {}
   );
-  const resp = await fetch(`${url}/api/run/${runId}${path}`, {
+  const resp = await fetch(`${_runApiUrl(runId)}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -1003,8 +1006,7 @@ async function confirmFork(i) {
     resultEl.innerHTML = `forked → branch ${escape(branch.branch_id)}`;
     // Re-fetch the run so the new branch shows up in the fork tree.
     const runId = new URLSearchParams(location.search).get('run_id');
-    const url = window.__TRACEFORK_SERVER_URL__;
-    const runResp = await fetch(`${url}/api/run/${runId}`);
+    const runResp = await fetch(_runApiUrl(runId));
     if (runResp.ok) {
       DATA = await runResp.json();
       renderForkTree(DATA);
@@ -1480,7 +1482,7 @@ function onForkNodeClick(branchId) {
       if (branch.parent_run_id === DATA.run_id) return branch;
       // Nested branch: diff against its own parent tape. A failed fetch is
       // an error -- never fall back to this run's exchanges.
-      return fetch(`${url}/api/run/${encodeURIComponent(branch.parent_run_id)}`)
+      return fetch(_runApiUrl(branch.parent_run_id))
         .then(resp => {
           if (!resp.ok) throw new Error(`server ${resp.status}: parent run not found`);
           return resp.json();

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -193,7 +194,7 @@ def _fork_input(tape: Tape, step: int, mutated_response_b64: str) -> bytes:
         ) from None
 
 
-@app.post("/api/run/{run_id}/fork/estimate")
+@app.post("/api/run/{run_id:path}/fork/estimate")
 async def estimate_fork(run_id: str, body: ForkEstimateRequest) -> JSONResponse:
     """Price ONE targeted fork at `body.step` with no side effects (no fork
     executed, no branch persisted) — see `fork_allowlist.estimate_single_fork_usd`."""
@@ -234,7 +235,7 @@ def _fork_matcher(tape: Tape) -> RequestMatcher | None:
     return matcher
 
 
-@app.post("/api/run/{run_id}/fork")
+@app.post("/api/run/{run_id:path}/fork")
 async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
     """Execute a REAL fork (`fork.ForkEngine.fork`) and persist the branch —
     requires `body.confirm is True` (an explicit cost-confirmation gate,
@@ -364,7 +365,8 @@ async def get_corpus() -> JSONResponse:
     return JSONResponse(data)
 
 
-@app.get("/api/run/{run_id}")
+# `:path` because `%2F` is decoded before routing, and ids may contain `/`.
+@app.get("/api/run/{run_id:path}")
 async def get_run(run_id: str) -> JSONResponse:
     store = get_store()
     try:
@@ -384,7 +386,23 @@ async def get_run(run_id: str) -> JSONResponse:
     return JSONResponse(data)
 
 
-@app.get("/api/branch/{branch_id}")
+@app.get("/api/branch/{run_id:path}/related")
+async def get_branch_related(run_id: str) -> JSONResponse:
+    """Branch DAG relationship queries for RUN_ID -- descendants, ancestors,
+    siblings. No 404: the store methods themselves return empty lists for an
+    unknown/root/leaf id rather than raising, so this always returns 200."""
+    store = get_store()
+    return JSONResponse(
+        {
+            "run_id": run_id,
+            "descendants": store.branch_descendants(run_id),
+            "ancestors": store.branch_ancestors(run_id),
+            "siblings": store.branch_siblings(run_id),
+        }
+    )
+
+
+@app.get("/api/branch/{branch_id:path}")
 async def get_branch(branch_id: str) -> JSONResponse:
     store = get_store()
     try:
@@ -405,22 +423,6 @@ async def get_branch(branch_id: str) -> JSONResponse:
     return JSONResponse(data)
 
 
-@app.get("/api/branch/{run_id}/related")
-async def get_branch_related(run_id: str) -> JSONResponse:
-    """Branch DAG relationship queries for RUN_ID -- descendants, ancestors,
-    siblings. No 404: the store methods themselves return empty lists for an
-    unknown/root/leaf id rather than raising, so this always returns 200."""
-    store = get_store()
-    return JSONResponse(
-        {
-            "run_id": run_id,
-            "descendants": store.branch_descendants(run_id),
-            "ancestors": store.branch_ancestors(run_id),
-            "siblings": store.branch_siblings(run_id),
-        }
-    )
-
-
 @app.get("/otel/{trace_id}")
 async def otel_locate_trace(trace_id: str) -> RedirectResponse:
     """OTel exemplar back-link (tracefork-bge.53): redirect a
@@ -431,7 +433,7 @@ async def otel_locate_trace(trace_id: str) -> RedirectResponse:
     run_id = locate_trace(store, trace_id)
     if run_id is None:
         raise HTTPException(status_code=404, detail=f"trace_id {trace_id!r} not found")
-    return RedirectResponse(url=f"/?run_id={run_id}")
+    return RedirectResponse(url=f"/?run_id={quote(run_id, safe='')}")
 
 
 @app.get("/otel/{trace_id}/{span_id}")
@@ -446,7 +448,7 @@ async def otel_locate_span(trace_id: str, span_id: str) -> RedirectResponse:
         raise HTTPException(status_code=404, detail=f"trace_id {trace_id!r} not found")
     tape = store.load_tape(run_id)
     step = locate_span_step(tape, trace_id, span_id)
-    url = f"/?run_id={run_id}" + (f"&step={step}" if step is not None else "")
+    url = f"/?run_id={quote(run_id, safe='')}" + (f"&step={step}" if step is not None else "")
     return RedirectResponse(url=url)
 
 

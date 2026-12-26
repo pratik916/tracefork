@@ -220,7 +220,8 @@ def test_typing_targets_are_ignored(tmp_path, target):
 def test_composing_and_already_handled_keys_are_ignored(tmp_path):
     out = _report(
         tmp_path,
-        "out = [press('j', { isComposing: true }).log, press('j', { defaultPrevented: true }).log];",
+        "out = [{ isComposing: true }, { defaultPrevented: true }]"
+        ".map(state => press('j', state).log);",
     )
     assert out == [[], []]
 
