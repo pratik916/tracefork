@@ -15,6 +15,7 @@ import pytest
 from tests.fakes import AsyncScriptedFakeLLM, ScriptedFakeLLM, make_text_response
 from tracefork import AsyncRecorder, Recorder
 from tracefork.checkpoint import (
+    CheckpointInUseError,
     CheckpointPathNotAllowedError,
     CheckpointWriter,
     checkpoint_status,
@@ -380,11 +381,89 @@ def test_checkpoint_without_the_flag_row_recovers_as_false(tmp_path):
     assert recover_checkpoint(path)[0].content_redacted is False
 
 
-def test_reusing_a_checkpoint_path_keeps_the_flag_set(tmp_path):
+# ── a reused path never mixes runs ──────────────────────────────────────────
+
+
+def _finished_run(path, *requests, **kwargs):
+    writer = CheckpointWriter(path, **kwargs)
+    tape = Tape()
+    for request in requests:
+        writer.append_exchange(request, b"r")
+        tape.append_exchange(request, b"r")
+    writer.finalize(tape)
+    return tape
+
+
+def test_a_crash_after_reusing_a_finalized_path_recovers_only_the_new_run(tmp_path):
     path = str(tmp_path / "ckpt.db")
-    CheckpointWriter(path, content_redacted=True).append_exchange(b"q", b"r")
+    old = _finished_run(path, b"old1", b"old2")
+    writer = CheckpointWriter(path)
+    # The finished recording stays readable until the new run finalizes.
+    assert Tape.load(path).digest() == old.digest()
+    writer.append_exchange(b"new1", b"r")
+
+    tape, finalized = recover_checkpoint(path)
+
+    assert finalized is False
+    assert tape.exchanges == [(b"new1", b"r")]
+
+
+def test_reusing_an_unrecovered_checkpoint_path_is_refused(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    CheckpointWriter(path, agent_name="first").append_exchange(b"one", b"r")
+
+    with pytest.raises(CheckpointInUseError, match="recover_checkpoint"):
+        CheckpointWriter(path, agent_name="second")
+
+    tape, finalized = recover_checkpoint(path)
+    assert (tape.agent_name, tape.exchanges, finalized) == ("first", [(b"one", b"r")], False)
+
+
+def test_a_run_that_recorded_nothing_can_be_reused(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    CheckpointWriter(path, agent_name="first")
+    CheckpointWriter(path, agent_name="second").append_exchange(b"q", b"r")
+
+    assert recover_checkpoint(path)[0].agent_name == "second"
+
+
+def test_a_redacted_run_does_not_mark_the_next_one(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    _finished_run(path, b"q", content_redacted=True)
     CheckpointWriter(path).append_exchange(b"q2", b"r2")
-    assert recover_checkpoint(path)[0].content_redacted is True
+
+    assert recover_checkpoint(path)[0].content_redacted is False
+
+
+def test_a_superseded_writer_cannot_append_or_finalize(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    first = CheckpointWriter(path)
+    second = CheckpointWriter(path)
+    second.append_exchange(b"q", b"r")
+
+    with pytest.raises(CheckpointInUseError):
+        first.append_exchange(b"x", b"y")
+    with pytest.raises(CheckpointInUseError):
+        first.finalize(Tape())
+
+    assert recover_checkpoint(path)[0].exchanges == [(b"q", b"r")]
+
+
+def test_a_live_tail_position_stays_valid_after_reuse(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    _finished_run(path, b"a", b"b")
+    last = read_new_exchanges(path)[-1][0]
+    CheckpointWriter(path).append_exchange(b"c", b"d")
+
+    assert [row[1:] for row in read_new_exchanges(path, since_seq=last)] == [(b"c", b"d")]
+
+
+def test_async_recorder_refuses_an_unrecovered_path(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    CheckpointWriter(path).append_exchange(b"q", b"r")
+
+    with pytest.raises(CheckpointInUseError):
+        asyncio.run(_async_crash(path))
 
 
 # ── arrival order survives a crash (identical concurrent requests) ───────────
@@ -432,16 +511,6 @@ def test_crash_recovered_duplicate_fan_out_replays_correctly(tmp_path):
     assert asyncio.run(_three(AsyncTraceforkTransport("replay", tape))) == recorded
 
 
-def test_reused_checkpoint_path_keeps_the_runs_arrival_order_apart(tmp_path):
-    path = str(tmp_path / "ckpt.db")
-    _record_fan_out(path)
-    _record_fan_out(path)
-
-    tape, _ = recover_checkpoint(path)
-
-    assert max(tape.arrival_order[:3]) < min(tape.arrival_order[3:])
-
-
 def test_checkpoint_file_without_the_arrival_column_still_opens(tmp_path):
     path = str(tmp_path / "ckpt.db")
     con = sqlite3.connect(path)
@@ -455,8 +524,13 @@ def test_checkpoint_file_without_the_arrival_column_still_opens(tmp_path):
     con.close()
     assert recover_checkpoint(path)[0].arrival_order == [None]
 
+    # A finished file of that age can be reused: the writer adds the column.
+    con = sqlite3.connect(path)
+    con.execute("INSERT INTO checkpoint_meta VALUES ('was_finalized', '1')")
+    con.commit()
+    con.close()
     CheckpointWriter(path).append_exchange(b"c", b"d")
 
     tape, _ = recover_checkpoint(path)
-    assert tape.exchanges == [(b"a", b"b"), (b"c", b"d")]
-    assert tape.arrival_order == [None, None]
+    assert tape.exchanges == [(b"c", b"d")]
+    assert tape.arrival_order == [None]
