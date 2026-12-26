@@ -1513,27 +1513,43 @@ def serve(
         [],
         "--allow-fork-agent",
         help="'name=module:fn', repeatable — allowlists an agent for the "
-        "click-to-fork server endpoints. Omit for today's "
-        "default: no agent allowlisted, every fork endpoint 403s.",
+        "click-to-fork server endpoints, in addition to TRACEFORK_FORK_AGENTS "
+        "(this flag wins on a name clash). With neither set, no agent is "
+        "allowlisted and every fork endpoint 403s.",
     ),
     allow_checkpoint_dir: list[str] = typer.Option(  # noqa: B008
         [],
         "--allow-checkpoint-dir",
         help="Directory path, repeatable — allowlists a directory "
-        "GET /api/checkpoint/tail may read checkpoint files from. Omit for "
-        "today's default: no directory allowlisted, the endpoint 403s every "
+        "GET /api/checkpoint/tail may read checkpoint files from, in addition "
+        "to TRACEFORK_CHECKPOINT_DIRS. With neither set, the endpoint 403s every "
         "request (see checkpoint.py's resolve_confined_checkpoint_path).",
     ),
 ) -> None:
     """Start the tracefork web UI server on 127.0.0.1 (--port, default 7777)."""
     import uvicorn
 
+    from tracefork.checkpoint import parse_checkpoint_dirs_env
+    from tracefork.fork_allowlist import (
+        FORK_AGENTS_ENV,
+        parse_allowlist_entries,
+        parse_allowlist_env,
+    )
     from tracefork.server import app as fastapi_app
     from tracefork.server import init_checkpoint_dirs, init_fork_allowlist, init_store
 
+    source = FORK_AGENTS_ENV
+    try:
+        allowlist = parse_allowlist_env()
+        source = "--allow-fork-agent"
+        allowlist.update(parse_allowlist_entries(allow_fork_agent))
+    except ValueError as exc:
+        _err(f"invalid {source}: {exc}")
+        raise typer.Exit(1) from exc
+
     init_store(str(store))
-    init_fork_allowlist(dict(entry.split("=", 1) for entry in allow_fork_agent if "=" in entry))
-    init_checkpoint_dirs(list(allow_checkpoint_dir))
+    init_fork_allowlist(allowlist)
+    init_checkpoint_dirs([*parse_checkpoint_dirs_env(), *allow_checkpoint_dir])
     typer.echo(f"  tracefork serve → http://127.0.0.1:{port}")
     uvicorn.run(fastapi_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
 

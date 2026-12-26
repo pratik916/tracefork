@@ -758,12 +758,12 @@ The product lives in `src/tracefork/`:
   surface (exit 0 pass/report-only, 1 fail or error, 3 inconclusive).
 - `fork_allowlist.py` — the security gate for `server.py`'s click-to-fork endpoints: nothing
   is fork-able through `POST /api/run/{id}/fork[/estimate]` unless the operator explicitly
-  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable; `parse_allowlist_env`
-  also parses a `TRACEFORK_FORK_AGENTS` env var, but `serve` does not currently call it, so
-  only the flag reaches the server) — the same opt-in-only posture `plugins.py`'s entry-point
+  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable, merged over the
+  comma-separated `TRACEFORK_FORK_AGENTS` env var; the flag wins on a name clash, and a
+  malformed entry from either source stops `serve`) — the same opt-in-only posture `plugins.py`'s entry-point
   registry already establishes; merely running the server must never be enough to let a
-  request re-execute arbitrary agent code. `parse_allowlist_env`/`resolve_agent_fn` parse and
-  resolve it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
+  request re-execute arbitrary agent code. `parse_allowlist_env`/`parse_allowlist_entries`
+  parse it and `resolve_agent_fn` resolves it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
   bare `KeyError`/`ImportError`. `estimate_single_fork_usd(tape, step)` prices ONE targeted
   fork (k=1, only the `n - 1 - step` tail calls a real click-to-fork bills) via the existing
   `providers.get_adapter`/`pricing.get_rates` seams — deliberately not

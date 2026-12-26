@@ -114,11 +114,17 @@ Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tourname
 Run `--help` on any command for details.
 
 With `serve`, the `/runs` page also shows corpus-wide blame and can watch a recording in progress
-(`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`.
+(`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`
+or `TRACEFORK_CHECKPOINT_DIRS`. Click-to-fork is off until an agent is allowed with
+`--allow-fork-agent name=module:fn` or `TRACEFORK_FORK_AGENTS` (comma-separated; the flag wins
+on a name clash, and a malformed entry stops `serve`).
 
-> Replay, verify, fork, and the offline demos need no key. `blame` on a *real* run re-runs
-> the agent's counterfactual tails against the live API, so it's budget-capped — the offline,
-> $0 proof that blame works is `tracefork validate`.
+> Replay, verify, and the offline demos need no key, and neither does a fork at the last step.
+> A fork before the last step records its tail from the live API with your
+> `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (and `ANTHROPIC_BASE_URL`), and is billed.
+> `fork`, `coalition-fork` and `session fork` check the estimated cost against `--budget`; that
+> is an estimate, not a hard cap. `blame` and `tournament` on a *real* run also call the live
+> API and are budget-checked; the offline, $0 proof that blame works is `tracefork validate`.
 
 ### Eval cases from recorded runs
 
