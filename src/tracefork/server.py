@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
+import traceback
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
@@ -76,6 +78,8 @@ __all__ = [
 # binds to 127.0.0.1 (see the `serve` CLI command), so cross-origin access is
 # neither needed nor desirable. That alone does not stop DNS rebinding or a
 # cross-site POST, so `LocalGuard` checks `Host` and `Origin` (see its module).
+_log = logging.getLogger(__name__)
+
 app = FastAPI(title="tracefork", docs_url=None, redoc_url=None)
 app.add_middleware(LocalGuard, check_origin=True)
 
@@ -319,12 +323,14 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
             raise HTTPException(
                 status_code=502, detail=f"live tail failed: {describe_api_error(api_error)}"
             ) from None
-        # The type name only: `str(exc)` may echo what an upstream sent back.
+        # Never the message: `str(exc)` may echo what an upstream sent back.
+        frames = "".join(traceback.format_tb(exc.__traceback__))
+        _log.warning("fork of %r failed: %s\n%s", run_id, type(exc).__name__, frames)
         raise HTTPException(
             status_code=422,
             detail=(
-                f"the agent failed on the replacement response ({type(exc).__name__}); "
-                "check that it is a complete model response"
+                f"the agent failed while running the fork ({type(exc).__name__}); check that "
+                "the replacement is a complete model response, or see the server log"
             ),
         ) from None
     branch_id = store.save_branch(

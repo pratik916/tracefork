@@ -996,7 +996,8 @@ The product lives in `src/tracefork/`:
   skips the check entirely. `replayed_fingerprint` is `Tape.digest()` over the requests
   made (in the matcher's stored form) and responses served, with draws and tool frames
   copied from the recording, so `fingerprints_match` can be false while `bit_exact` is true
-  (a swallowed extra request, or changed bytes a coarse matcher accepted); both HTML
+  (changed bytes a coarse matcher accepted; a refused extra request is a divergence even if
+  the agent swallows the error); both HTML
   templates then show "matched, fingerprint differs". `matcher_for_tape(tape, supplied)` is how the CLI, corpus check
   and session rollup pick the matcher: supplied (names must agree), else registered, else
   an ASSUMED `safe_defaults().matcher()` for a `"redacted"` tape (redactor rules are never

@@ -405,7 +405,8 @@ def test_swallowed_extra_request_changes_the_replayed_fingerprint():
             _ask(client, "EXTRA")
 
     result = ReplayVerifier(tape, swallow).verify()
-    assert result.bit_exact is True
+    assert result.bit_exact is False  # hiding the refusal does not undo it
+    assert result.divergence is not None and result.divergence.step_index == 1
     assert result.fingerprints_match is False
     assert result.replayed_fingerprint not in ("", result.recorded_fingerprint)
 
