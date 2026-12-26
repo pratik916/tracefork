@@ -87,3 +87,58 @@ def test_empty_tape_is_400(db, suffix):
 @pytest.mark.parametrize("suffix", ["/estimate", ""])
 def test_unallowlisted_agent_with_bad_input_is_still_403(db, suffix):
     assert _post(suffix, step=999, b64="a", agent="nope").status_code == 403
+
+
+# ── a replacement that is not a model response (tracefork-68m.65) ────────────
+
+NOT_A_RESPONSE = (
+    "mutated_response_b64 is not a model response (expected a JSON object or an SSE stream)"
+)
+SECRET = "sk-ant-test-echoed-0003"
+
+
+def leaky_agent(client) -> None:
+    raise RuntimeError(f"upstream said {SECRET}")
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode()
+
+
+@pytest.mark.parametrize("suffix", ["/estimate", ""])
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"not json", b"[]", b'"x"', b"null", b"\xff\xfe\x00", b"[" * 100_000],
+    ids=["empty", "text", "array", "string", "null", "bad-utf8", "deep"],
+)
+def test_replacement_that_is_not_an_object_or_sse_is_400(db, suffix, raw):
+    resp = _post(suffix, b64=_b64(raw))
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == NOT_A_RESPONSE
+    assert _branches(db) == []
+
+
+@pytest.mark.parametrize("step", [0, 2])
+@pytest.mark.parametrize("raw", [b"{}", b'{"a":1}'])
+def test_replacement_the_agent_cannot_use_is_422(db, step, raw):
+    resp = _post("", step=step, b64=_b64(raw))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"].startswith("the agent failed on the replacement response (")
+    assert _branches(db) == []
+
+
+def test_agent_error_text_is_not_echoed_or_logged(db, caplog):
+    init_fork_allowlist({"a": "tests.test_fork_validation:leaky_agent"})
+    resp = _post("")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"] == (
+        "the agent failed on the replacement response (RuntimeError); "
+        "check that it is a complete model response"
+    )
+    assert SECRET not in resp.text
+    assert SECRET not in caplog.text
+
+
+def test_sse_replacement_passes_the_estimate(db):
+    resp = _post("/estimate", b64=_b64(b"event: message_start\ndata: {}\n\n"))
+    assert resp.status_code == 200, resp.text

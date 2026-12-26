@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 from urllib.parse import quote
 
@@ -177,8 +178,8 @@ class ForkRequest(BaseModel):
 
 
 def _fork_input(tape: Tape, step: int, mutated_response_b64: str) -> bytes:
-    """The decoded mutated response, or HTTP 400 for a step or encoding no fork
-    could use."""
+    """The decoded mutated response, or HTTP 400 for a step, an encoding or a
+    body no fork could use: it must be a JSON object or an SSE stream."""
     n = len(tape.exchanges)
     if n == 0:
         raise HTTPException(status_code=400, detail="run has no exchanges to fork")
@@ -190,11 +191,31 @@ def _fork_input(tape: Tape, step: int, mutated_response_b64: str) -> bytes:
     try:
         # Whitespace is dropped first so line-wrapped base64 still decodes;
         # validate=True rejects what the default silently discards.
-        return base64.b64decode("".join(mutated_response_b64.split()), validate=True)
+        response = base64.b64decode("".join(mutated_response_b64.split()), validate=True)
     except ValueError:
         raise HTTPException(
             status_code=400, detail="mutated_response_b64 is not valid base64"
         ) from None
+    if not _is_model_response(response):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "mutated_response_b64 is not a model response "
+                "(expected a JSON object or an SSE stream)"
+            ),
+        )
+    return response
+
+
+def _is_model_response(response: bytes) -> bool:
+    """A JSON object, or an SSE body (streaming tapes record those)."""
+    if any(line.startswith(b"data:") for line in response.splitlines()):
+        return True
+    try:
+        return isinstance(json.loads(response), dict)
+    # ValueError covers bad UTF-8; deep nesting raises RecursionError.
+    except (ValueError, RecursionError):
+        return False
 
 
 @app.post("/api/run/{run_id:path}/fork/estimate")
@@ -250,8 +271,10 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
     spends nothing. 409 when the tape cannot be forked safely: it is
     content-redacted, its matcher cannot be resolved, it was recorded with a
     redactor (this endpoint cannot be told which, and a weaker one could persist
-    secrets), or the agent diverges from it. 400 for an out-of-range step or
-    invalid base64. A non-final step records a live, billed tail with the
+    secrets), or the agent diverges from it. 400 for an out-of-range step,
+    invalid base64, or a replacement that is neither a JSON object nor an SSE
+    stream. 422 when the agent fails on the replacement (error type only). A
+    non-final step records a live, billed tail with the
     server's environment credential: 503 when there is none, 502 (error type and
     status only) when the API call fails. Runs the synchronous `ForkEngine.fork` call in a worker
     thread (`asyncio.to_thread`) rather than directly on this coroutine, so
@@ -296,7 +319,14 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
             raise HTTPException(
                 status_code=502, detail=f"live tail failed: {describe_api_error(api_error)}"
             ) from None
-        raise
+        # The type name only: `str(exc)` may echo what an upstream sent back.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"the agent failed on the replacement response ({type(exc).__name__}); "
+                "check that it is a complete model response"
+            ),
+        ) from None
     branch_id = store.save_branch(
         parent_run_id=run_id,
         divergence_step=body.step,
