@@ -135,6 +135,7 @@ def _tape_to_data(
     causal_closure: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
     branch_details_cap_bytes: int = DEFAULT_BRANCH_DETAILS_CAP_BYTES,
+    nested_branches: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Convert a Tape to the JSON shape expected by the web UI.
 
@@ -224,6 +225,11 @@ def _tape_to_data(
         # the tree. `[]` (falsy) when none were passed, the same neutral
         # empty-state pattern `replay={}` already establishes.
         "branches": branches or [],
+        # Fork-of-fork rows below the direct branches (see
+        # `store.nested_branches`): the `branches` summary shape plus
+        # `parent_run_id`, so the fork tree can draw every level. `[]`
+        # (falsy) when none were passed.
+        "nested_branches": nested_branches or [],
         # Persisted causal edges (see `store.causal_edges_for_run`) — blame
         # and Shapley results already computed and saved by `tracefork blame`,
         # a free read with no recompute. `[]` (falsy) when none were passed,
@@ -334,6 +340,7 @@ def generate_report(
     run_id: str | None = None,
     branch_details_cap_bytes: int = DEFAULT_BRANCH_DETAILS_CAP_BYTES,
     compression_step_threshold: int = DEFAULT_COMPRESSION_STEP_THRESHOLD,
+    nested_branches: list[dict[str, Any]] | None = None,
 ) -> None:
     """Write a self-contained HTML report to `output_path`.
 
@@ -345,6 +352,9 @@ def generate_report(
     `tracefork.store.TapeStore.list_branches` returns — rendered as the
     fork-tree panel; `None`/omitted embeds an empty list (see
     `web/report.html`'s `renderForkTree`).
+    `nested_branches` (optional) is every deeper fork-of-fork branch — the
+    shape `tracefork.store.TapeStore.nested_branches` returns — drawn under
+    its `parent_run_id` in the same panel.
     `causal_edges` (optional) is the run's persisted blame/Shapley edges —
     the shape `tracefork.store.TapeStore.causal_edges_for_run` returns —
     cross-referenced against `branches` to highlight causally-significant
@@ -389,6 +399,7 @@ def generate_report(
         causal_closure,
         run_id,
         branch_details_cap_bytes,
+        nested_branches=nested_branches,
     )
     inject = _inject_script(data, compression_step_threshold)
     html = html.replace(_INJECT_MARKER, inject + _INJECT_MARKER, 1)

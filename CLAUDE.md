@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(1650 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(1669 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -29,7 +29,7 @@ record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (1650 tests)
+uv run pytest -q                     # full offline suite (1669 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -744,9 +744,12 @@ The product lives in `src/tracefork/`:
   `branch_digest`) as inline SVG — no new JS library, no CDN — following
   `renderTimeline`'s existing vanilla-JS pattern; a live-mode node click
   fetches `/api/branch/{id}`, a static report shows an honest
-  'live-mode-only' affordance instead. The panel renders one level (a run's
-  direct branches) — a full multi-level fork-of-fork DAG render is future
-  scope (see `store.py`'s `branches_forked_from`). Additive since:
+  'live-mode-only' affordance instead. The panel renders every fork-of-fork
+  level as a collapsible indented tree: `branches` (direct) plus
+  `nested_branches` (`store.py`'s `TapeStore.nested_branches`, deeper rows with
+  `parent_run_id`), with cycle guarding, ARIA tree keyboard support, and causal
+  heatmap classes on direct branches only; a nested branch's diff is taken
+  against its own parent run. Additive since:
   `_tape_to_data`/`generate_report` also accept `causal_edges`/`branch_details`/`shapley`/
   `cost_profile`/`causal_closure`/`run_id` (each falsy-default, same empty-state pattern as
   `branches`) — `causal_edges` (persisted blame/Shapley rows) and `branch_details` (each

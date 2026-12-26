@@ -887,6 +887,24 @@ class TapeStore:
                     frontier.append(branch_id)
         return descendants
 
+    def nested_branches(self, run_id: str) -> list[dict[str, Any]]:
+        """Summary rows for every branch BELOW ``run_id``'s direct branches
+        (depth 2 and deeper): the :meth:`list_branches` shape plus
+        ``parent_run_id``. Direct branches are not repeated here.
+
+        Built only from :meth:`branch_descendants` and :meth:`list_branches`,
+        so no new SQL and no ``delta_tape`` decode. A branch that was never
+        promoted to a tape contributes nothing. A corrupt cycle may return a
+        row whose ``branch_id`` is ``run_id`` itself; a consumer walking the
+        rows must guard against that. ``TapeStore``-only, same precedent as
+        :meth:`prune`.
+        """
+        return [
+            {**branch, "parent_run_id": parent}
+            for parent in self.branch_descendants(run_id)
+            for branch in self.list_branches(parent)
+        ]
+
     def branch_ancestors(self, run_id: str) -> list[str]:
         """Walk upward from ``run_id`` via ``branches.branch_id ->
         parent_run_id``, nearest-parent-first, to the root tape.

@@ -982,6 +982,7 @@ def report(
     )
 
     branches: list[dict[str, Any]] | None = None
+    nested_branches: list[dict[str, Any]] | None = None
     causal_edges: list[dict[str, Any]] | None = None
     branch_details: dict[str, dict[str, Any]] | None = None
     causal_closure: list[dict[str, Any]] | None = None
@@ -995,6 +996,7 @@ def report(
         try:
             tape = _load_run_or_exit(db, run_id, str(store))
             branches = db.list_branches(run_id)
+            nested_branches = db.nested_branches(run_id)
             causal_edges = db.causal_edges_for_run(run_id)
             causal_closure = db.causal_closure(run_id)
             report_run_id = run_id
@@ -1045,6 +1047,7 @@ def report(
         blame=blame_dict,
         replay=replay_data,
         branches=branches,
+        nested_branches=nested_branches,
         causal_edges=causal_edges,
         branch_details=branch_details,
         shapley=shapley_dict,

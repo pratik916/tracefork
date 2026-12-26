@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The architecture self-audit now runs as its own step in `scripts/e2e.sh` and CI
   (`python -m tracefork.selfaudit`, exit 1 on an unsanctioned call or an empty scan).
+- The Forks panel now draws every fork-of-fork level as a collapsible,
+  keyboard-accessible tree instead of only a run's direct branches. A nested
+  branch's step-aligned diff is taken against its own parent run.
+  `GET /api/run/{id}` and `tracefork report <run_id>` gain an additive
+  `nested_branches` key (`TapeStore.nested_branches`). (#54)
 
 ### Fixed
 
