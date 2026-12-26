@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -2438,6 +2439,68 @@ def prune(
     typer.echo("")
 
 
+def _serve_recording(record_app: Any, tape_path: Path, port: int) -> None:
+    """Run the record proxy until SIGINT or SIGTERM, then save what is left.
+
+    uvicorn shuts down on either signal and then raises it again. The default
+    SIGTERM action would kill the process before the save, so it is turned into
+    the `KeyboardInterrupt` that `uvicorn.run` swallows, and re-raised after."""
+    import asyncio
+    import signal
+
+    import uvicorn
+
+    terminated = False
+
+    def on_sigterm(signum: int, frame: Any) -> None:
+        nonlocal terminated
+        terminated = True
+        raise KeyboardInterrupt
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+    signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        uvicorn.run(record_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
+    finally:
+        for sig in signals:  # a second signal must not cut the save short
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            _save_recording(record_app.state.proxy, tape_path)
+            asyncio.run(record_app.state.proxy.aclose())
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler or signal.SIG_DFL)
+            if terminated:  # exit as a supervisor expects: killed by SIGTERM
+                sys.stdout.flush()
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.raise_signal(signal.SIGTERM)
+
+
+def _save_recording(proxy: Any, tape_path: Path) -> None:
+    """Final save. If the tape file cannot take it, write the whole recording to
+    a new file beside it and exit 1; the existing file is never overwritten."""
+    import tempfile
+
+    from tracefork.tape import TapeChangedError
+
+    count = len(proxy.tape.exchanges)
+    try:
+        proxy.save()
+    except (TapeChangedError, sqlite3.Error, OSError) as exc:
+        fd, other = tempfile.mkstemp(
+            prefix=f"{tape_path.name}.", suffix=".tape.sqlite", dir=tape_path.parent
+        )
+        os.close(fd)
+        proxy.tape.save(other)
+        _err(
+            f"could not save to {tape_path} ({exc}); the recording "
+            f"({count} exchange(s)) is in {other}"
+        )
+        raise typer.Exit(1) from exc
+    typer.echo(f"\n  Tape saved to {tape_path} ({count} exchange(s))")
+
+
 @app.command()
 def proxy(
     mode: str = typer.Argument(..., help="record | replay"),
@@ -2462,7 +2525,8 @@ def proxy(
 
     Record mode forwards each request to --upstream over the real network and
     tees request+response bytes into --tape (created fresh if it doesn't exist
-    yet). Replay mode serves recorded bytes from --tape with NO upstream — an
+    yet), each exchange as it completes, so a killed proxy loses only what was
+    in flight; SIGINT and SIGTERM save before exiting. Replay mode serves recorded bytes from --tape with NO upstream — an
     unrecorded request (another method or path, or a real request-body change)
     is a hard error (HTTP 502). The query string is not checked under the
     identity matcher.
@@ -2472,8 +2536,6 @@ def proxy(
     replay depends on the client sending a canonically-identical request each
     time. See the README's proxy section and `proxy.py`'s module docstring.
     """
-    import asyncio
-
     import uvicorn
 
     from tracefork.matcher import get_matcher
@@ -2493,17 +2555,19 @@ def proxy(
         if not upstream:
             _err("record mode requires --upstream <base_url>")
             raise typer.Exit(1)
-        tape = _load_tape_or_exit(tape_path) if tape_path.exists() else Tape()
-        record_app = build_record_app(tape, upstream, matcher=m)
+        new = not tape_path.exists()
+        tape = Tape() if new else _load_tape_or_exit(tape_path)
+        record_app = build_record_app(tape, upstream, matcher=m, tape_path=str(tape_path))
+        if new:  # an unwritable path fails now, not after the session
+            try:
+                record_app.state.proxy.save()
+            except (sqlite3.Error, OSError) as exc:
+                _exit_on_storage_error(exc, f"tape at {str(tape_path)!r}")
+                raise
 
         typer.echo(f"\n  tracefork proxy record -> http://127.0.0.1:{port} -> {upstream}")
         typer.echo(f"  tape: {tape_path}\n")
-        try:
-            uvicorn.run(record_app, host="127.0.0.1", port=port, workers=1, log_level="warning")
-        finally:
-            asyncio.run(record_app.state.proxy.aclose())
-            tape.save(str(tape_path))
-            typer.echo(f"\n  Tape saved to {tape_path} ({len(tape.exchanges)} exchange(s))")
+        _serve_recording(record_app, tape_path, port)
         return
 
     if not tape_path.exists():

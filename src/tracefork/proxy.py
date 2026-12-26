@@ -62,7 +62,10 @@ bytes starting with ``event:``/``data:`` serve as ``text/event-stream``, else
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from collections.abc import AsyncIterator
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import httpx2
@@ -71,11 +74,14 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import Headers
 
 from .constants import PROXY_BOUNDARY
+from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .redact import RedactingMatcher, stored_response, stored_url
 from .tape import Tape
 from .transport import fingerprint_queues
+
+_log = logging.getLogger(__name__)
 
 __all__ = ["RecordProxy", "ReplayProxy", "build_record_app", "build_replay_app"]
 
@@ -177,6 +183,11 @@ class RecordProxy:
     record and a later replay of the same client traffic fingerprint
     identically regardless of what upstream host record mode happened to talk
     to.
+
+    With `tape_path`, each exchange is appended to that file before the client
+    sees the end of its response (`Tape.append_to_file`), so a killed proxy
+    loses at most the exchanges still in flight. A file that already exists
+    must be the one `tape` was loaded from.
     """
 
     def __init__(
@@ -186,11 +197,22 @@ class RecordProxy:
         *,
         matcher: RequestMatcher | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,
+        tape_path: str | None = None,
     ) -> None:
         self.tape = tape
+        self.tape_path = tape_path
+        #: How many of the tape's exchanges `tape_path` already holds.
+        self._saved = len(tape.exchanges) if tape_path and Path(tape_path).exists() else 0
         self.tape.boundary = PROXY_BOUNDARY
         self.matcher: RequestMatcher = matcher or IDENTITY_MATCHER
         self._client = httpx2.AsyncClient(base_url=upstream_base_url, transport=transport)
+
+    def save(self) -> None:
+        """Append what `tape_path` does not hold yet (see `Tape.append_to_file`)."""
+        if self.tape_path is None:
+            return
+        self.tape.append_to_file(self.tape_path, self._saved)
+        self._saved = len(self.tape.exchanges)
 
     async def handle(self, request: Request) -> Response:
         body = await request.body()
@@ -232,6 +254,11 @@ class RecordProxy:
                 request_url=stored_url(str(client_req.url), matcher),
                 request_method=client_req.method,
             )
+            try:
+                self.save()
+            except (OSError, sqlite3.Error, TraceforkError) as exc:
+                # The client still gets its response; the next save retries.
+                _log.warning("tracefork proxy could not save the tape: %s", exc)
 
         return StreamingResponse(body_iterator(), status_code=status_code, media_type=content_type)
 
@@ -324,6 +351,7 @@ def build_record_app(
     *,
     matcher: RequestMatcher | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
+    tape_path: str | None = None,
 ) -> FastAPI:
     """A FastAPI ASGI app implementing the record-mode proxy over `tape`.
 
@@ -332,7 +360,9 @@ def build_record_app(
     should `await app.state.proxy.aclose()` when done (the CLI's `proxy record`
     command does this after `uvicorn.run` returns).
     """
-    proxy = RecordProxy(tape, upstream_base_url, matcher=matcher, transport=transport)
+    proxy = RecordProxy(
+        tape, upstream_base_url, matcher=matcher, transport=transport, tape_path=tape_path
+    )
     app = FastAPI(title="tracefork-proxy-record", docs_url=None, redoc_url=None)
     app.state.proxy = proxy
 

@@ -41,6 +41,7 @@ __all__ = [
     "bare_url",
     "open_sqlite",
     "CorruptTapeError",
+    "TapeChangedError",
     "Tape",
     "TapeSerializer",
     "BinaryTapeSerializer",
@@ -72,6 +73,10 @@ class CorruptTapeError(ValueError, TraceforkError):
     bodies. It does not stop someone who recomputes the hashes, and it does not
     cover draws, exchange order or other metadata: only a digest kept elsewhere
     (``replay --check``, a branch's ``parent_tape_digest``) covers those."""
+
+
+class TapeChangedError(RuntimeError, TraceforkError):
+    """A tape file no longer holds what `Tape.append_to_file` last wrote there."""
 
 
 #: What decoding damaged tape bytes raises, across `struct`, `json`, zstd and lookups.
@@ -371,38 +376,77 @@ class Tape:
         finally:
             con.close()
 
+    def append_to_file(self, path: str, start: int) -> None:
+        """Add `exchanges[start:]` to the tape file at ``path`` in one transaction,
+        so the file is a valid tape after every call. `start` is how many
+        exchanges the file already holds; with 0, a missing tape is written in
+        full. Draws and tool exchanges are only written with a new tape.
+
+        Raises `TapeChangedError`, writing nothing, if the file holds anything
+        else: it is never overwritten."""
+        changed = f"tape at {path!r} was changed or removed by someone else"
+        if start and not Path(path).exists():
+            raise TapeChangedError(changed)
+        con = open_sqlite(path)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if not con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone():
+                if start:
+                    raise TapeChangedError(changed)
+                self._write_tables(con)
+            else:
+                (held,) = con.execute(
+                    "SELECT COUNT(*) FROM events WHERE kind = 'exchange'"
+                ).fetchone()
+                last = con.execute(
+                    "SELECT a, b FROM events WHERE kind = 'exchange' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                expected = (
+                    tuple(map(sha256_hex, self.exchanges[start - 1])) if start else None
+                )
+                if held != start or last != expected:
+                    raise TapeChangedError(changed)
+                if len(self.exchanges) == start:
+                    return  # nothing new: leave the file as it is
+                self._write_exchanges(con, "exchange", self.exchanges[start:])
+                self._write_meta(con)
+            con.execute("COMMIT")
+        finally:
+            con.close()  # rolls back anything not committed
+
     def _write_tables(self, con: sqlite3.Connection) -> None:
         for statement in _TAPE_SCHEMA:
             con.execute(statement)
         for kind, value in self.draws:
             con.execute("INSERT INTO events (kind, a, b) VALUES ('draw', ?, ?)", (kind, value))
-        for req, resp in self.exchanges:
-            rh, sh = sha256_hex(req), sha256_hex(resp)
-            con.execute(
-                "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                (rh, _ZSTD.compress(req)),
-            )
-            con.execute(
-                "INSERT OR IGNORE INTO blobs VALUES (?, ?)",
-                (sh, _ZSTD.compress(resp)),
-            )
-            con.execute("INSERT INTO events (kind, a, b) VALUES ('exchange', ?, ?)", (rh, sh))
-        for req, resp in self.tool_exchanges:
+        self._write_exchanges(con, "exchange", self.exchanges)
+        self._write_exchanges(con, "tool_exchange", self.tool_exchanges)
+        self._write_meta(con)
+
+    @staticmethod
+    def _write_exchanges(
+        con: sqlite3.Connection, kind: str, pairs: list[tuple[bytes, bytes]]
+    ) -> None:
+        for req, resp in pairs:
             rh, sh = sha256_hex(req), sha256_hex(resp)
             con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (rh, _ZSTD.compress(req)))
             con.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?)", (sh, _ZSTD.compress(resp)))
-            con.execute("INSERT INTO events (kind, a, b) VALUES ('tool_exchange', ?, ?)", (rh, sh))
-        con.execute("INSERT INTO meta VALUES ('boundary', ?)", (self.boundary,))
-        con.execute("INSERT INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
-        con.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+            con.execute("INSERT INTO events (kind, a, b) VALUES (?, ?, ?)", (kind, rh, sh))
+
+    def _write_meta(self, con: sqlite3.Connection) -> None:
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('boundary', ?)", (self.boundary,))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', '3')")
         con.execute(
-            "INSERT INTO meta VALUES ('content_redacted', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('content_redacted', ?)",
             (str(int(self.content_redacted)),),
         )
         # Concurrency-batch log as a JSON meta value (structural, not an event
         # stream). Absent on legacy DBs -> loads as empty (see `load`).
         con.execute(
-            "INSERT INTO meta VALUES ('async_batches', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('async_batches', ?)",
             (json.dumps(self.async_batches),),
         )
         # Provenance witness block (v5), request-URL witness log (v6), and
@@ -415,31 +459,31 @@ class Tape:
         # `to_bytes`/`from_bytes` (see `load`). None of these fields feed
         # `digest()` — this is metadata persistence only.
         con.execute(
-            "INSERT INTO meta VALUES ('provenance', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('provenance', ?)",
             (json.dumps(self.provenance),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('request_urls', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('request_urls', ?)",
             (json.dumps(self.request_urls),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('response_status', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('response_status', ?)",
             (json.dumps(self.response_status),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('response_content_type', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('response_content_type', ?)",
             (json.dumps(self.response_content_type),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('arrival_order', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('arrival_order', ?)",
             (json.dumps(self.arrival_order),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('request_methods', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('request_methods', ?)",
             (json.dumps(self.request_methods),),
         )
         con.execute(
-            "INSERT INTO meta VALUES ('response_headers', ?)",
+            "INSERT OR REPLACE INTO meta VALUES ('response_headers', ?)",
             (json.dumps(self.response_headers),),
         )
 
