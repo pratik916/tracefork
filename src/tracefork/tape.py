@@ -436,7 +436,6 @@ class Tape:
     def _write_meta(self, con: sqlite3.Connection) -> None:
         con.execute("INSERT OR REPLACE INTO meta VALUES ('boundary', ?)", (self.boundary,))
         con.execute("INSERT OR REPLACE INTO meta VALUES ('agent_name', ?)", (self.agent_name,))
-        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', '3')")
         con.execute(
             "INSERT OR REPLACE INTO meta VALUES ('content_redacted', ?)",
             (str(int(self.content_redacted)),),
