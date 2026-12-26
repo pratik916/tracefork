@@ -14,12 +14,14 @@ All offline, $0, no network — exact-equality assertions (no float dust).
 from __future__ import annotations
 
 import asyncio
+import warnings
 
 import anthropic
 import httpx2
 import pytest
 
 from tests.fakes import make_text_response
+from tracefork.boundary_guard import warm_anthropic_async_client_platform
 from tracefork.constants import SONNET
 from tracefork.nondet import DivergenceError
 from tracefork.recorder import AsyncRecorder
@@ -322,3 +324,183 @@ async def test_async_recorder_gather_replays_bit_exact_via_sdk():
 
     assert replayed == recorded
     assert replay_transport.fully_consumed()
+
+
+# ── identical concurrent requests: each task keeps its own response ──────────
+
+
+class _ByArrivalInner(httpx2.AsyncBaseTransport):
+    """The n-th request to arrive gets ``sample-n`` after ``delays[n]`` seconds.
+    A request numbered in ``fail`` raises instead."""
+
+    def __init__(self, delays: list[float], fail: tuple[int, ...] = ()) -> None:
+        self._delays = delays
+        self._fail = fail
+        self._n = 0
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        n = self._n
+        self._n += 1
+        await asyncio.sleep(self._delays[n])
+        if n in self._fail:
+            raise httpx2.ConnectError("boom")
+        return httpx2.Response(200, content=f"sample-{n}".encode())
+
+
+async def _send(t: AsyncTraceforkTransport, body: bytes = b"same") -> bytes:
+    resp = await t.handle_async_request(_req(body))
+    return await resp.aread()
+
+
+async def _fan_out(t: AsyncTraceforkTransport, *bodies: bytes) -> list[bytes]:
+    return await asyncio.gather(*(_send(t, b) for b in bodies or (b"same",) * 3))
+
+
+async def _record_duplicates() -> tuple[Tape, list[bytes]]:
+    tape = Tape()
+    t = AsyncTraceforkTransport("record", tape, _ByArrivalInner([0.06, 0.01, 0.03]))
+    return tape, await _fan_out(t)
+
+
+@pytest.mark.parametrize("surface", ["memory", "bytes", "sqlite"])
+async def test_identical_requests_each_get_their_own_response(surface, tmp_path):
+    tape, recorded = await _record_duplicates()
+    if surface == "bytes":
+        tape = Tape.from_bytes(tape.to_bytes())
+    elif surface == "sqlite":
+        tape.save(str(tmp_path / "d.tape.sqlite"))
+        tape = Tape.load(str(tmp_path / "d.tape.sqlite"))
+    rt = AsyncTraceforkTransport("replay", tape)
+
+    assert await _fan_out(rt) == recorded == [b"sample-0", b"sample-1", b"sample-2"]
+    assert rt.fully_consumed()
+
+
+async def test_duplicates_mixed_with_distinct_requests():
+    bodies = (b"same", b"other", b"same")
+    tape = Tape()
+    t = AsyncTraceforkTransport("record", tape, _ByArrivalInner([0.06, 0.03, 0.01]))
+    recorded = await _fan_out(t, *bodies)
+
+    assert await _fan_out(AsyncTraceforkTransport("replay", tape), *bodies) == recorded
+
+
+async def test_partially_overlapping_duplicates_keep_their_own_responses():
+    """A and B are in flight, B completes, B's task sends an identical C, then A
+    completes."""
+
+    async def agent(t: AsyncTraceforkTransport) -> list[bytes]:
+        async def twice() -> list[bytes]:
+            return [await _send(t), await _send(t)]
+
+        a, bc = await asyncio.gather(_send(t), twice())
+        return [a, *bc]
+
+    tape = Tape()
+    t = AsyncTraceforkTransport("record", tape, _ByArrivalInner([0.08, 0.01, 0.01]))
+    recorded = await agent(t)
+
+    assert await agent(AsyncTraceforkTransport("replay", tape)) == recorded
+
+
+async def test_failed_request_leaves_an_arrival_gap():
+    async def agent(t: AsyncTraceforkTransport) -> list[bytes]:
+        return await asyncio.gather(_send(t), _send(t))
+
+    tape = Tape()
+    t = AsyncTraceforkTransport("record", tape, _ByArrivalInner([0.0, 0.05, 0.01], fail=(0,)))
+    results = await asyncio.gather(_send(t), _send(t), _send(t), return_exceptions=True)
+
+    assert isinstance(results[0], httpx2.ConnectError)
+    assert sorted(tape.arrival_order) == [1, 2]
+    assert await agent(AsyncTraceforkTransport("replay", tape)) == results[1:]
+
+
+async def test_duplicates_under_a_chaos_order_keep_their_own_responses():
+    tape, recorded = await _record_duplicates()
+    rt = AsyncTraceforkTransport("replay", tape, release_order=[2, 1, 0])
+
+    assert await _fan_out(rt) == recorded
+
+
+async def test_tape_without_arrival_order_keeps_completion_order_and_warns():
+    tape, _ = await _record_duplicates()
+    tape.arrival_order = [None] * 3
+    rt = AsyncTraceforkTransport("replay", tape)
+
+    with pytest.warns(UserWarning, match="completion order"):
+        assert await _fan_out(rt) == [b"sample-1", b"sample-2", b"sample-0"]
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_no_pairing_warning_when_nothing_is_ambiguous(known):
+    tape = Tape()
+    for _ in range(2):
+        tape.append_exchange(b"same", b"R")
+    tape.async_batches = [[0, 1]]
+    if known:
+        tape, _ = await _record_duplicates()
+    bodies = (b"same",) * len(tape.exchanges)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        await _fan_out(AsyncTraceforkTransport("replay", tape), *bodies)
+
+
+async def test_sequential_duplicates_do_not_warn():
+    tape = Tape()
+    t = AsyncTraceforkTransport("record", tape, _ByArrivalInner([0.0, 0.0]))
+    recorded = [await _send(t), await _send(t)]
+    rt = AsyncTraceforkTransport("replay", tape)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert [await _send(rt), await _send(rt)] == recorded
+
+
+class _SameDelayedAnthropicInner(httpx2.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self._n = 0
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        n = self._n
+        self._n += 1
+        await asyncio.sleep([0.03, 0.005, 0.015, 0.0][n])
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=make_text_response(f"sample-{n}"),
+        )
+
+
+async def _duplicate_agent(client: anthropic.AsyncAnthropic) -> list[str]:
+    async def call(prompt: str) -> str:
+        resp = await client.messages.create(
+            model=SONNET, max_tokens=100, messages=[{"role": "user", "content": prompt}]
+        )
+        return resp.content[0].text
+
+    results = await asyncio.gather(call("same"), call("same"), call("same"))
+    return [*results, await call("best: " + results[0])]
+
+
+async def test_duplicate_fan_out_replays_through_the_sdk():
+    """Repeated because a cold client's platform lookup runs in a worker thread
+    per task and shuffles the order requests reach the transport."""
+    for _ in range(20):
+        rec_client = anthropic.AsyncAnthropic(
+            api_key="sk-ant-fake",
+            http_client=httpx2.AsyncClient(transport=_SameDelayedAnthropicInner()),
+            max_retries=0,
+        )
+        async with AsyncRecorder(rec_client) as rec:
+            recorded = await _duplicate_agent(rec.client)
+
+        rt = AsyncTraceforkTransport("replay", rec.tape)
+        replay_client = anthropic.AsyncAnthropic(
+            api_key="sk-ant-replay",
+            http_client=httpx2.AsyncClient(transport=rt),
+            max_retries=0,
+        )
+        warm_anthropic_async_client_platform(replay_client)
+
+        assert await _duplicate_agent(replay_client) == recorded
+        assert rt.fully_consumed()

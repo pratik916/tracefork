@@ -816,7 +816,7 @@ def test_blame_closes_tapestore_even_on_early_budget_exit(tmp_path, monkeypatch)
     )
 
 
-def test_fork_prints_confinement_diagnostic_not_a_raw_sdk_traceback(tmp_path):
+def test_fork_prints_confinement_diagnostic_not_a_raw_sdk_traceback(tmp_path, monkeypatch):
     """The Anthropic SDK wraps any exception its httpx2 transport raises in
     `APIConnectionError` (the same wrapping `nondet.find_divergence`
     documents and unwraps for `DivergenceError`) -- so a `ConfinementViolationError`
@@ -826,6 +826,7 @@ def test_fork_prints_confinement_diagnostic_not_a_raw_sdk_traceback(tmp_path):
     excluding the real API host reproduces this fully offline/$0."""
     from tracefork.wire import make_text_response
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-fake")
     db_path = tmp_path / "store.db"
     store = TapeStore(str(db_path))
     run_id = store.save_tape(_record_clean_tape(), run_id="testrun")
@@ -885,6 +886,7 @@ def test_fork_closes_tapestore_when_the_tail_record_call_is_confined_offline(tmp
         return real_close(self)
 
     monkeypatch.setattr(TapeStore, "close", _tracking_close)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-fake")
 
     db_path = tmp_path / "store.db"
     store = TapeStore(str(db_path))

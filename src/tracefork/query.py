@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 from .diff import branch_diff, tape_diff
 from .errors import TraceforkError
 from .report import _tape_to_data
+from .store import ForkPointDriftError
 
 if TYPE_CHECKING:
     from .diff import RangeDiff, StepDiff
@@ -127,7 +128,7 @@ def format_diff(store: TapeStore, id_a: str, id_b: str, *, step: int | None = No
         try:
             parent_tape = store.load_tape(id_a)
             branch_row = store.load_branch(id_b)
-        except KeyError as exc:
+        except (KeyError, ForkPointDriftError) as exc:
             raise QueryError(str(exc)) from exc
         range_diff: RangeDiff = branch_diff(
             parent_tape,

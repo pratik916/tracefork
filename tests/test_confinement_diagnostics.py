@@ -272,6 +272,7 @@ def test_confined_fork_records_a_live_tail_from_a_host_allowed_by_name(monkeypat
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://localhost:{server.server_port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-fake")
     try:
         branch = ForkEngine.fork(
             _record_clean_tape(),

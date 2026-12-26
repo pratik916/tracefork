@@ -25,6 +25,7 @@ from tracefork.checkpoint import (
 )
 from tracefork.redact import safe_defaults, with_content_redaction
 from tracefork.tape import Tape
+from tracefork.transport import AsyncTraceforkTransport
 
 TEXT_RESP = make_text_response("hi")
 CALL = {
@@ -384,3 +385,78 @@ def test_reusing_a_checkpoint_path_keeps_the_flag_set(tmp_path):
     CheckpointWriter(path, content_redacted=True).append_exchange(b"q", b"r")
     CheckpointWriter(path).append_exchange(b"q2", b"r2")
     assert recover_checkpoint(path)[0].content_redacted is True
+
+
+# ── arrival order survives a crash (identical concurrent requests) ───────────
+
+
+class _ByArrival(httpx2.AsyncBaseTransport):
+    def __init__(self, delays):
+        self._delays, self._n = delays, 0
+
+    async def handle_async_request(self, request):
+        n = self._n
+        self._n += 1
+        await asyncio.sleep(self._delays[n])
+        return httpx2.Response(200, content=f"sample-{n}".encode())
+
+
+async def _three(transport):
+    client = httpx2.AsyncClient(transport=transport)
+
+    async def one():
+        return (await client.post("http://x/v1", content=b"{}")).content
+
+    return await asyncio.gather(one(), one(), one())
+
+
+def _record_fan_out(path):
+    writer = CheckpointWriter(path)
+    tape = Tape()
+    transport = AsyncTraceforkTransport(
+        "record",
+        tape,
+        _ByArrival([0.06, 0.01, 0.03]),
+        on_exchange=writer.append_exchange,
+    )
+    return asyncio.run(_three(transport))
+
+
+def test_crash_recovered_duplicate_fan_out_replays_correctly(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    recorded = _record_fan_out(path)
+
+    tape, was_finalized = recover_checkpoint(path)
+
+    assert was_finalized is False
+    assert asyncio.run(_three(AsyncTraceforkTransport("replay", tape))) == recorded
+
+
+def test_reused_checkpoint_path_keeps_the_runs_arrival_order_apart(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    _record_fan_out(path)
+    _record_fan_out(path)
+
+    tape, _ = recover_checkpoint(path)
+
+    assert max(tape.arrival_order[:3]) < min(tape.arrival_order[3:])
+
+
+def test_checkpoint_file_without_the_arrival_column_still_opens(tmp_path):
+    path = str(tmp_path / "ckpt.db")
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE checkpoint_exchanges (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " req BLOB NOT NULL, resp BLOB NOT NULL);"
+        "CREATE TABLE checkpoint_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO checkpoint_exchanges (req, resp) VALUES (x'61', x'62');"
+    )
+    con.commit()
+    con.close()
+    assert recover_checkpoint(path)[0].arrival_order == [None]
+
+    CheckpointWriter(path).append_exchange(b"c", b"d")
+
+    tape, _ = recover_checkpoint(path)
+    assert tape.exchanges == [(b"a", b"b"), (b"c", b"d")]
+    assert tape.arrival_order == [None, None]

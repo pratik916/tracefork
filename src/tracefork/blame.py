@@ -58,18 +58,26 @@ from . import pricing
 from .boundary_guard import ConfinementSpec
 from .constants import SONNET
 from .errors import TraceforkError
-from .fork import BranchSpec, CoalitionSpec, ForkEngine, StepIntervention
+from .fork import (
+    BranchSpec,
+    CoalitionSpec,
+    ForkEngine,
+    MissingCredentialError,
+    StepIntervention,
+)
 from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .observability import instrument
 from .plugins import ORACLE_GROUP, Registry
-from .providers import default_adapter, get_adapter, registered_providers
+from .providers import ProviderAdapter, default_adapter, get_adapter, registered_providers
 from .tape import Tape
 
 __all__ = [
     "z_from_confidence",
     "t_from_confidence",
     "binom_sf_ge",
+    "fisher_worse",
+    "fisher_min_p",
     "benjamini_hochberg",
     "CIMethod",
     "wilson_ci",
@@ -90,6 +98,7 @@ __all__ = [
     "ConfinementRisk",
     "BudgetExceededError",
     "BudgetGovernor",
+    "exchange_costs",
     "BlameEngine",
 ]
 
@@ -217,6 +226,22 @@ def binom_sf_ge(k: int, n: int, p: float) -> float:
     for j in range(k, n + 1):
         total += math.comb(n, j) * (p**j) * ((1.0 - p) ** (n - j))
     return min(1.0, max(0.0, total))
+
+
+def fisher_worse(base_successes: int, base_n: int, cand_successes: int, cand_n: int) -> float:
+    """One-sided Fisher exact p-value for H1 "the candidate succeeds less often"."""
+    total = base_successes + cand_successes
+    ways = math.comb(base_n + cand_n, total)
+    tail = sum(
+        math.comb(cand_n, x) * math.comb(base_n, total - x)
+        for x in range(max(0, total - base_n), cand_successes + 1)
+    )
+    return tail / ways
+
+
+def fisher_min_p(base_n: int, cand_n: int) -> float:
+    """The smallest p ``fisher_worse`` can return at these sample sizes."""
+    return 1 / math.comb(base_n + cand_n, base_n)
 
 
 def benjamini_hochberg(pvalues: list[float], q: float) -> tuple[set[int], list[float]]:
@@ -559,6 +584,19 @@ class BudgetExceededError(RuntimeError, TraceforkError):
     """Raised when a blame run's estimated cost exceeds the caller's budget."""
 
 
+def _adapters() -> list[ProviderAdapter]:
+    """Every registered provider adapter, the default (Anthropic) one first."""
+    default = default_adapter()
+    others = [get_adapter(name) for name in registered_providers() if name != default.name]
+    return [default, *others]
+
+
+def _request_model(tape: Tape, i: int, adapter: ProviderAdapter) -> str | None:
+    """The model ``adapter`` reads from exchange ``i``'s request body or URL."""
+    url = tape.request_urls[i] if i < len(tape.request_urls) else None
+    return adapter.detect_model(tape.exchanges[i][0], request_url=url)
+
+
 def _detect_model(tape: Tape) -> str:
     """Best-effort model id from the recorded requests (defaults to Sonnet).
 
@@ -570,66 +608,81 @@ def _detect_model(tape: Tape) -> str:
     tried with the same paired URL), so a Bedrock/Gemini tape — whose model id
     lives in the URL, not the body — can auto-resolve its real model instead
     of silently defaulting to Sonnet pricing."""
-
-    def _url_for(i: int) -> str | None:
-        return tape.request_urls[i] if i < len(tape.request_urls) else None
-
-    default = default_adapter()
-    for i, (req, _resp) in enumerate(tape.exchanges):
-        m = default.detect_model(req, request_url=_url_for(i))
-        if m:
-            return m
-
-    for name in registered_providers():
-        if name == default.name:
-            continue
-        adapter = get_adapter(name)
-        for i, (req, _resp) in enumerate(tape.exchanges):
-            m = adapter.detect_model(req, request_url=_url_for(i))
-            if m:
+    for adapter in _adapters():
+        for i in range(len(tape.exchanges)):
+            if m := _request_model(tape, i, adapter):
                 return m
-
     return SONNET
 
 
-def _avg_tokens(tape: Tape) -> tuple[float, float]:
-    """Average (input, output) tokens per exchange — from recorded ``usage`` when
-    present, else a ~4-bytes-per-token estimate from the raw bytes."""
-    if not tape.exchanges:
-        return (0.0, 0.0)
-    adapter = get_adapter()
-    ins: list[float] = []
-    outs: list[float] = []
-    for req, resp in tape.exchanges:
-        try:
-            norm = adapter.parse_response(resp)
-            in_tok, out_tok = norm.input_tokens, norm.output_tokens
-        except Exception:
-            in_tok = out_tok = None
-        ins.append(in_tok or max(1, len(req) // 4))
-        outs.append(out_tok or max(1, len(resp) // 4))
-    n = len(tape.exchanges)
-    return (sum(ins) / n, sum(outs) / n)
+def exchange_costs(tape: Tape, model: str | None = None) -> list[float]:
+    """USD to make each recorded call again, one figure per exchange, from the
+    usage its own response reported.
+
+    Each exchange's model is the first of: ``model``; the one named by its
+    request body or URL; the one its response names; the tape's. A token count
+    the response never reported falls back to ~4 bytes per token (a recorded 0
+    stays 0). Cache reads and writes are priced as recorded.
+    """
+    adapters = _adapters()
+    tape_model: str | None = None
+    costs: list[float] = []
+    for i, (req, resp) in enumerate(tape.exchanges):
+        usage = pricing.parse_usage(resp)
+        in_tok, out_tok = usage.input_tokens, usage.output_tokens
+        resolved = model or next((m for a in adapters if (m := _request_model(tape, i, a))), None)
+        if resolved is None or in_tok is None or out_tok is None:
+            # Adapters read what `parse_usage` does not know (plugin formats).
+            response_model: str | None = None
+            for adapter in adapters:
+                try:
+                    norm = adapter.parse_response(resp)
+                except Exception:
+                    continue
+                response_model = response_model or norm.model
+                in_tok = norm.input_tokens if in_tok is None else in_tok
+                out_tok = norm.output_tokens if out_tok is None else out_tok
+            resolved = resolved or response_model
+        if resolved is None:
+            tape_model = tape_model or _detect_model(tape)
+            resolved = tape_model
+        in_tok = max(1, len(req) // 4) if in_tok is None else in_tok
+        out_tok = max(1, len(resp) // 4) if out_tok is None else out_tok
+
+        in_rate, out_rate = pricing.get_rates(resolved)
+        read_rate, write_rate = pricing.get_cache_rates(resolved)
+        one_hour = usage.cache_write_1h_tokens
+        costs.append(
+            in_tok * in_rate
+            + out_tok * out_rate
+            + usage.cache_read_tokens * read_rate
+            + (usage.cache_write_tokens - one_hour) * write_rate
+            + one_hour * in_rate * pricing.CACHE_WRITE_MULTIPLIER_1H
+        )
+    return costs
 
 
-def _avg_cache_tokens(tape: Tape) -> tuple[float, float]:
-    """Average (cache_read, cache_creation) input tokens per exchange —
-    parsed directly from each recorded response's ``usage`` block via
-    ``pricing.parse_cache_tokens`` (0, 0) per exchange with no cache activity,
-    e.g. a tape recorded before prompt caching was in play). A separate
-    function from ``_avg_tokens`` rather than an extended return tuple: that
-    function's 2-tuple return shape is depended on directly by
-    ``tests/test_providers.py``, outside this change's scope to alter."""
-    if not tape.exchanges:
-        return (0.0, 0.0)
-    reads: list[int] = []
-    creations: list[int] = []
-    for _req, resp in tape.exchanges:
-        r, c = pricing.parse_cache_tokens(resp)
-        reads.append(r)
-        creations.append(c)
-    n = len(tape.exchanges)
-    return (sum(reads) / n, sum(creations) / n)
+def _pass_costs(costs: list[float], blocks: list[list[int]]) -> tuple[float, float]:
+    """``(one walk, worst but-for repeat)`` in USD over ``blocks``.
+
+    The walk bills, for each member joining a block's coalition, every later
+    block plus the block's not-yet-joined members (on average half of the
+    others), for one join order; `_block_cost_factor` accounts for the rest.
+    All-singleton blocks give ``sum_i`` of the cost of the steps after ``i``,
+    which is also one `rank()` pass. A but-for repeat makes at most ``c + 1``
+    evaluations over a failing prefix of ``c >= 2`` steps, each billing at
+    most the steps after it.
+    """
+    after = total = worst = 0.0
+    seen = len(costs)
+    for block in reversed(blocks):
+        own = sum(costs[s] for s in block)
+        total += len(block) * after + (len(block) - 1) / 2 * own
+        if seen >= 2:
+            worst = max(worst, (seen + 1) * after)
+        after += own
+        seen -= len(block)
+    return total, worst
 
 
 class BudgetGovernor:
@@ -648,10 +701,17 @@ class BudgetGovernor:
 
         Only the counterfactual *tail* hits the API — the replayed prefix and the
         mutated step itself cost $0. Forking step ``i`` records ``n-1-i`` tail
-        calls, so total billed calls = ``sum_i (n-1-i) * k``. Each call is priced
-        with the model's real per-token rates (``pricing.get_rates``, backed by the
-        bundled offline snapshot) against the tape's recorded token usage. Pass
+        calls, and each is priced by what ITS OWN step recorded
+        (`exchange_costs`), so step ``j`` is billed ``j * k`` times. Pass
         ``cost_per_fork_usd`` to override with a flat per-fork figure instead.
+
+        This is an upper-leaning estimate from the recording, not a hard cap. A
+        counterfactual tail can make more calls, write longer outputs or grow
+        larger contexts than were recorded, and nothing re-checks spend mid-run.
+        Cache reads are priced as recorded, though a fork's first live call may
+        find a cold cache and pay the write rate. Long-context price tiers,
+        regional surcharges and server-tool fees are not modelled, and an
+        exchange with no recorded usage is sized at ~4 bytes per token.
 
         ``coalition_samples`` prices ``BlameEngine.shapley_rank``'s temporal
         Shapley walk: each of its ``m_samples`` repeats re-evaluates a prefix
@@ -681,8 +741,9 @@ class BudgetGovernor:
         most ``c + 1`` coalition evaluations (a control plus one per candidate),
         each with at most ``n - c`` tail calls. The pivot is unknown before the
         run, so the term takes the worst ``c``: ``(n + 1)`` evaluations for the
-        fork count and ``max((c + 1) * (n - c))`` billed calls, both times
-        ``coalition_samples * k``. It is not multiplied by the batch factor.
+        fork count and, for cost, the largest ``(c + 1)`` times the cost of the
+        steps after the prefix, both times ``coalition_samples * k``.
+        It is not multiplied by the batch factor.
         """
         n_candidates = len(tape.exchanges)
         multiplier = 1 + max(0, coalition_samples) * _block_cost_factor(async_batches)
@@ -694,22 +755,13 @@ class BudgetGovernor:
         if cost_per_fork_usd is not None:
             est_usd = n_forks * cost_per_fork_usd
         else:
-            billed_calls = sum(n_candidates - 1 - i for i in range(n_candidates)) * k * multiplier
-            if but_for_trials:
-                billed_calls += but_for_trials * max(
-                    (c + 1) * (n_candidates - c) for c in range(2, n_candidates + 1)
-                )
-            resolved_model = model or _detect_model(tape)
-            in_rate, out_rate = pricing.get_rates(resolved_model)
-            cache_read_rate, cache_write_rate = pricing.get_cache_rates(resolved_model)
-            avg_in, avg_out = _avg_tokens(tape)
-            avg_cache_read, avg_cache_creation = _avg_cache_tokens(tape)
-            est_usd = billed_calls * (
-                avg_in * in_rate
-                + avg_out * out_rate
-                + avg_cache_read * cache_read_rate
-                + avg_cache_creation * cache_write_rate
-            )
+            costs = exchange_costs(tape, model)
+            single, _ = _pass_costs(costs, _batch_blocks(n_candidates, None))
+            est_usd = k * single
+            if coalition_samples > 0:
+                walk, worst = _pass_costs(costs, _batch_blocks(n_candidates, async_batches))
+                est_usd += k * coalition_samples * _block_cost_factor(async_batches) * walk
+                est_usd += but_for_trials * worst
         return BlameEstimate(n_candidates=n_candidates, n_forks=n_forks, est_usd=est_usd)
 
     @staticmethod
@@ -914,7 +966,7 @@ class BlameEngine:
         perturb_factory: Callable[[int], tuple[bytes, object]],
         k: int = 10,
         budget_usd: float = 5.0,
-        api_key: str = "sk-ant-blame",
+        api_key: str | None = None,
         ci_method: CIMethod = CIMethod.WILSON,
         confidence: float = 0.95,
         ci_z: float | None = None,
@@ -1083,7 +1135,7 @@ class BlameEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],
         oracle: Oracle,
         parent_outcome: bool | None,
-        api_key: str,
+        api_key: str | None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
@@ -1118,6 +1170,8 @@ class BlameEngine:
                 confinement=confinement,
                 matcher=matcher,
             )
+        except MissingCredentialError:
+            raise  # not a trial outcome: every live trial would fail the same way
         except Exception as exc:
             # A diverged (agent not deterministic up to the step) or otherwise
             # errored fork is UNDEFINED — never counted as a non-flip. Divergence
@@ -1142,7 +1196,7 @@ class BlameEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],
         oracle: Oracle,
         parent_outcome: bool | None,
-        api_key: str,
+        api_key: str | None,
         k: int,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
@@ -1199,6 +1253,8 @@ class BlameEngine:
                         confinement=confinement,
                         matcher=matcher,
                     )
+                except MissingCredentialError:
+                    raise
                 except Exception as exc:
                     tally.undefined += 1
                     if find_divergence(exc) is not None:
@@ -1232,7 +1288,7 @@ class BlameEngine:
         k: int = 5,
         m_samples: int = 3,
         budget_usd: float = 5.0,
-        api_key: str = "sk-ant-shapley",
+        api_key: str | None = None,
         confidence: float = 0.95,
         necessity_threshold: float = 0.5,
         sufficiency_threshold: float = 0.5,
@@ -1420,7 +1476,7 @@ class BlameEngine:
             perturb_factory=perturb_factory,
             k=k,
             budget_usd=math.inf,
-            api_key=f"{api_key}-sufficiency",
+            api_key=api_key,
             boundary_guard=boundary_guard,
             confinement=confinement,
             matcher=matcher,

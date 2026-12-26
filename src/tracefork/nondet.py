@@ -65,6 +65,17 @@ content. `nondet.py` deliberately takes a plain `Callable`, not `redact.py`'s
 otherwise), reusing the exact same pipeline `tools.py`'s non-httpx JSON-RPC
 seam already applies directly for the same reason.
 
+**SDK-internal ids.** While ``uuid.uuid4`` is patched (``UuidPatch``), the SDK
+draws one for each POST's idempotency key, a header that is never matched or
+stored. A source with ``sdk_ids_excluded`` set leaves that one draw real and
+unrecorded, so the log holds only the agent's own draws and does not depend on
+how many an SDK version makes. ``Recorder`` marks such a tape
+(``provenance["sdk_ids_excluded"]``); replay it with ``replay_nondet`` so both
+sides agree. A tape without the marker has the SDK's ids mixed in with the
+agent's: they cannot be told apart, so it can only be replayed through a uuid
+patch that consumes them in step, and re-recording is the remedy for reading it
+directly.
+
 The SDK masks transport exceptions as `APIConnectionError`; `find_divergence`
 unwraps `__cause__`/`__context__` to recover a `DivergenceError`.
 """
@@ -77,8 +88,10 @@ import hashlib
 import json
 import os
 import random
+import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import FrameType
 from typing import Protocol
 
 from .errors import TraceforkError
@@ -92,7 +105,14 @@ __all__ = [
     "RecordingNondet",
     "ReplayNondet",
     "DriftingNondet",
+    "SDK_IDS_PROVENANCE_KEY",
+    "replay_nondet",
+    "UuidPatch",
 ]
+
+
+#: `Tape.provenance` key saying the SDK's idempotency-key uuids are not in `draws`.
+SDK_IDS_PROVENANCE_KEY = "sdk_ids_excluded"
 
 
 #: Default cap for `RecordingNondet.read_file` (256 KiB). `read_file` is
@@ -143,7 +163,11 @@ class RecordingNondet:
         *,
         max_read_file_bytes: int = DEFAULT_MAX_READ_FILE_BYTES,
         redact_fn: Callable[[bytes], bytes] | None = None,
+        sdk_ids_excluded: bool = False,
     ) -> None:
+        #: Read by `UuidPatch` (see the module docstring). Whoever sets it must
+        #: also mark the tape with `SDK_IDS_PROVENANCE_KEY`, or replay misaligns.
+        self.sdk_ids_excluded = sdk_ids_excluded
         # Capture the real datetime.now, uuid.uuid4, and random.random at init
         # time, before Recorder.__enter__ patches uuid.uuid4 (datetime and
         # random are not patched by Recorder; capturing them is harmless).
@@ -226,9 +250,13 @@ class RecordingNondet:
 
 
 class ReplayNondet:
-    """Serves recorded draws back in order; errors on kind/order mismatch."""
+    """Serves recorded draws back in order; errors on kind/order mismatch.
 
-    def __init__(self, draws: list[tuple[str, str]]) -> None:
+    ``sdk_ids_excluded`` must match how the draws were recorded; use
+    ``replay_nondet`` to set it from a tape's provenance."""
+
+    def __init__(self, draws: list[tuple[str, str]], *, sdk_ids_excluded: bool = False) -> None:
+        self.sdk_ids_excluded = sdk_ids_excluded
         self._draws = list(draws)
         self._i = 0
 
@@ -277,6 +305,53 @@ class ReplayNondet:
 
     def fully_consumed(self) -> bool:
         return self._i == len(self._draws)
+
+
+def replay_nondet(draws: list[tuple[str, str]], provenance: Mapping[str, str]) -> ReplayNondet:
+    """The `ReplayNondet` for a tape's `draws`, configured from its `provenance`."""
+    return ReplayNondet(draws, sdk_ids_excluded=provenance.get(SDK_IDS_PROVENANCE_KEY) == "true")
+
+
+def _is_sdk_idempotency_key(frame: FrameType) -> bool:
+    """Whether `frame` is the SDK's idempotency-key helper (the Anthropic and
+    OpenAI SDKs share its shape). Its other `uuid4` calls stay recorded."""
+    return frame.f_code.co_name == "_idempotency_key" and str(
+        frame.f_globals.get("__name__", "")
+    ).endswith("._base_client")
+
+
+class UuidPatch:
+    """Route ``uuid.uuid4`` through a ``NondetSource`` until ``restore``.
+
+    Agents and frameworks call ``uuid.uuid4()`` directly (run ids, message ids)
+    and never read a ``NondetSource``; record and replay both need those draws
+    on the tape or request bytes diverge. A no-op until ``install``, and always
+    reversible.
+    """
+
+    def __init__(self, nondet: NondetSource) -> None:
+        self._nondet = nondet
+        self._orig: Callable[[], uuid.UUID] | None = None
+
+    def install(self) -> None:
+        if self._orig is not None:
+            return
+        orig = self._orig = uuid.uuid4
+        nondet = self._nondet
+        excluded = getattr(nondet, "sdk_ids_excluded", False)
+
+        def _patched_uuid4() -> uuid.UUID:
+            if excluded and _is_sdk_idempotency_key(sys._getframe(1)):
+                return orig()
+            return uuid.UUID(nondet.new_uuid_hex())
+
+        uuid.uuid4 = _patched_uuid4
+
+    def restore(self) -> None:
+        if self._orig is None:
+            return
+        uuid.uuid4 = self._orig
+        self._orig = None
 
 
 class DriftingNondet(RecordingNondet):

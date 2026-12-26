@@ -25,11 +25,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import anthropic
+import httpx2
 import uvicorn as uvicorn_module
 from typer.testing import CliRunner
 
-from tests.fakes import make_text_response
+from tests.fakes import ScriptedFakeLLM, make_text_response
 from tracefork.cli import app
+from tracefork.recorder import Recorder
 from tracefork.store import TapeStore
 from tracefork.tape import Tape
 from tracefork.validate import _record_clean_tape
@@ -1043,3 +1046,31 @@ def test_cli_empty_corpus_is_nonzero_exit(tmp_path):
         result = runner.invoke(app, argv)
         assert result.exit_code == 1, result.output
         assert "lists no fixtures" in result.output
+
+
+def nondet_cli_agent(client, nondet):
+    """An agent that stamps its prompt with a recorded clock draw."""
+    client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=10,
+        messages=[{"role": "user", "content": f"at {nondet.now_iso()}"}],
+    )
+
+
+def test_cli_replay_hands_a_nondet_agent_its_recorded_draws(tmp_path):
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake",
+        http_client=httpx2.Client(transport=ScriptedFakeLLM([make_text_response("ok")])),
+        max_retries=0,
+    )
+    with Recorder(client) as rec:
+        nondet_cli_agent(rec.client, nondet=rec.nondet)
+    tape_path = tmp_path / "nondet.tape.sqlite"
+    rec.tape.save(str(tape_path))
+
+    result = runner.invoke(
+        app,
+        ["replay", str(tape_path), "--agent", "tests.test_cli_smoke:nondet_cli_agent"],
+    )
+
+    assert result.exit_code == 0, result.output

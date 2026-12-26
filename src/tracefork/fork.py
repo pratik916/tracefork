@@ -73,8 +73,10 @@ static method.
 
 from __future__ import annotations
 
+import os
 from collections import deque
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -87,6 +89,7 @@ from .constants import (
     CONFINEMENT_TIER_GUARDED,
     CONFINEMENT_TIER_NONE,
 )
+from .errors import TraceforkError
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .observability import instrument
@@ -105,7 +108,119 @@ __all__ = [
     "CoalitionForkTransport",
     "RebaseTransport",
     "ForkEngine",
+    "MissingCredentialError",
+    "find_api_error",
+    "describe_api_error",
 ]
+
+# Sent when there is no credential to send. `_LiveTail` refuses to let it leave.
+_PLACEHOLDER_KEY = "sk-ant-fork"
+
+_MISSING_CREDENTIAL = (
+    "this fork needs a live API call but no credential is set; export ANTHROPIC_API_KEY "
+    "or ANTHROPIC_AUTH_TOKEN (forking the last step needs none)"
+)
+
+
+class MissingCredentialError(RuntimeError, TraceforkError):
+    """A fork reached its live tail with no API credential to send."""
+
+
+class _LiveTail(httpx2.BaseTransport):
+    """The real network transport for a counterfactual tail.
+
+    It checks the outgoing header rather than the environment, so a gateway
+    set up through `ANTHROPIC_CUSTOM_HEADERS` (or an agent with its own
+    client) still works, and a fork that never reaches the tail needs no
+    credential at all.
+    """
+
+    def __init__(self) -> None:
+        self._inner = httpx2.HTTPTransport()
+        self.refused = False
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        sent = {
+            name: _PLACEHOLDER_KEY in request.headers[name]
+            for name in ("authorization", "x-api-key")
+            if name in request.headers
+        }
+        if sent and all(sent.values()):
+            self.refused = True
+            raise MissingCredentialError(_MISSING_CREDENTIAL)
+        # A custom header carries the real credential: never send the placeholder.
+        for name, is_placeholder in sent.items():
+            if is_placeholder:
+                del request.headers[name]
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def find_api_error(exc: BaseException | None) -> anthropic.APIError | None:
+    """The API error in an exception's cause/context chain, for a caller that
+    must not print the chain: an upstream may echo the credential back."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, anthropic.APIError):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def describe_api_error(error: anthropic.APIError) -> str:
+    """Type and status only, never the body."""
+    status = getattr(error, "status_code", None)
+    return type(error).__name__ + (f" (HTTP {status})" if status is not None else "")
+
+
+def _fork_client(
+    transport: httpx2.BaseTransport, api_key: str | None, *, live: bool
+) -> anthropic.Anthropic:
+    """The client the re-executed agent gets.
+
+    With no explicit key and a live tail, the SDK resolves the credential and
+    base URL from the environment. An environment credential is never handed to
+    a caller-supplied tail transport.
+    """
+    http_client = httpx2.Client(transport=transport)
+    if (
+        not api_key
+        and live
+        and (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    ):
+        return anthropic.Anthropic(http_client=http_client, max_retries=0)
+    return anthropic.Anthropic(
+        api_key=api_key or _PLACEHOLDER_KEY, http_client=http_client, max_retries=0
+    )
+
+
+def _run_agent(
+    agent_fn: Callable[[anthropic.Anthropic], Any],
+    client: anthropic.Anthropic,
+    inner: httpx2.BaseTransport,
+    boundary_guard: bool,
+    confinement: ConfinementSpec | None,
+) -> None:
+    """Run the agent under the requested guard. A refused live call raises
+    `MissingCredentialError` even if the agent swallowed it, so a truncated
+    run is never mistaken for a fork."""
+    guard: AbstractContextManager[Any] = nullcontext()
+    if confinement is not None:
+        guard = BoundaryGuard(confinement=confinement)
+    elif boundary_guard:
+        guard = BoundaryGuard()
+    try:
+        with guard:
+            agent_fn(client)
+    except Exception:
+        if isinstance(inner, _LiveTail) and inner.refused:
+            raise MissingCredentialError(_MISSING_CREDENTIAL) from None
+        raise
+    if isinstance(inner, _LiveTail) and inner.refused:
+        raise MissingCredentialError(_MISSING_CREDENTIAL)
 
 
 @dataclass
@@ -568,7 +683,7 @@ class ForkEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
-        api_key: str = "sk-ant-fork",
+        api_key: str | None = None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
@@ -580,6 +695,12 @@ class ForkEngine:
         response at the divergence step swapped for `spec.mutated_response`,
         and the counterfactual tail recorded via `post_fork_transport` (or the
         real Anthropic API if None).
+
+        With no `post_fork_transport` and no `api_key`, the SDK resolves the
+        credential from `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, so the tail
+        is billed to that account. A tail call with no credential raises
+        `MissingCredentialError` before anything is sent; a fork that makes no
+        tail call needs none.
 
         `boundary_guard` (default `False`, byte-identical to before when left
         off) wraps *only* the `agent_fn(client)` call in a fresh `BoundaryGuard`
@@ -614,24 +735,13 @@ class ForkEngine:
             agent_name=parent_tape.agent_name,
             content_redacted=parent_tape.content_redacted,
         )
-        inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
+        inner = post_fork_transport if post_fork_transport is not None else _LiveTail()
         fork_transport = ForkTransport(
             parent_tape, step, spec.mutated_response, delta_tape, inner, matcher=matcher
         )
 
-        client = anthropic.Anthropic(
-            api_key=api_key,
-            http_client=httpx2.Client(transport=fork_transport),
-            max_retries=0,
-        )
-        if confinement is not None:
-            with BoundaryGuard(confinement=confinement):
-                agent_fn(client)
-        elif boundary_guard:
-            with BoundaryGuard():
-                agent_fn(client)
-        else:
-            agent_fn(client)
+        client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
+        _run_agent(agent_fn, client, inner, boundary_guard, confinement)
 
         intervened_steps = (step,)
         divergence_request, _ = parent_tape.exchange(step)
@@ -659,7 +769,7 @@ class ForkEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
-        api_key: str = "sk-ant-fork",
+        api_key: str | None = None,
         boundary_guard: bool = False,
         confinement: ConfinementSpec | None = None,
         matcher: RequestMatcher | None = None,
@@ -699,24 +809,13 @@ class ForkEngine:
             agent_name=parent_tape.agent_name,
             content_redacted=parent_tape.content_redacted,
         )
-        inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
+        inner = post_fork_transport if post_fork_transport is not None else _LiveTail()
         fork_transport = CoalitionForkTransport(
             parent_tape, spec, delta_tape, inner, matcher=matcher
         )
 
-        client = anthropic.Anthropic(
-            api_key=api_key,
-            http_client=httpx2.Client(transport=fork_transport),
-            max_retries=0,
-        )
-        if confinement is not None:
-            with BoundaryGuard(confinement=confinement):
-                agent_fn(client)
-        elif boundary_guard:
-            with BoundaryGuard():
-                agent_fn(client)
-        else:
-            agent_fn(client)
+        client = _fork_client(fork_transport, api_key, live=post_fork_transport is None)
+        _run_agent(agent_fn, client, inner, boundary_guard, confinement)
 
         first_request, _ = parent_tape.exchange(spec.first_step)
         first_mutated_response = spec.interventions[0].mutated_response
@@ -744,7 +843,7 @@ class ForkEngine:
         agent_fn: Callable[[anthropic.Anthropic], Any],  # the SAME agent
         *,
         post_fork_transport: httpx2.BaseTransport | None = None,
-        api_key: str = "sk-ant-fork",
+        api_key: str | None = None,
         boundary_guard: bool = False,
         matcher: RequestMatcher | None = None,
     ) -> Branch:
@@ -791,21 +890,13 @@ class ForkEngine:
             agent_name=new_parent_tape.agent_name,
             content_redacted=new_parent_tape.content_redacted,
         )
-        inner = post_fork_transport if post_fork_transport is not None else httpx2.HTTPTransport()
+        inner = post_fork_transport if post_fork_transport is not None else _LiveTail()
         rebase_transport = RebaseTransport(
             old_branch, new_parent_tape, delta_tape, inner, matcher=matcher
         )
 
-        client = anthropic.Anthropic(
-            api_key=api_key,
-            http_client=httpx2.Client(transport=rebase_transport),
-            max_retries=0,
-        )
-        if boundary_guard:
-            with BoundaryGuard():
-                agent_fn(client)
-        else:
-            agent_fn(client)
+        client = _fork_client(rebase_transport, api_key, live=post_fork_transport is None)
+        _run_agent(agent_fn, client, inner, boundary_guard, None)
 
         # The fork point's own (request, forced-response) pair — same shape
         # as fork()/fork_coalition()'s divergence_exchange_digest input — is

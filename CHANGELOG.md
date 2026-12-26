@@ -44,6 +44,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `fork`, `coalition-fork`, `session fork` and click-to-fork now use your `ANTHROPIC_API_KEY` or
+  `ANTHROPIC_AUTH_TOKEN` for the live tail instead of a placeholder, so **forking before the last
+  step now bills your account**. A new `--budget` option checks the estimate first (it is not a
+  hard cap). `ForkEngine` calls that omit both `api_key` and `post_fork_transport` do the same.
+  With no credential they raise `MissingCredentialError` before sending anything. `blame`,
+  `tournament` and `shapley_rank` no longer send placeholder or altered keys.
+- Identical concurrent requests now replay with the response each task got at record time, in the
+  async transport, the proxy and crash recovery. Tape format v8 records request arrival order;
+  older tapes keep completion order.
+- An agent's own draws now replay: `Recorder` and `AsyncRecorder` leave out the SDK's
+  idempotency-key uuids and expose `nondet`, and `replay`/`verify` supply it.
+- `tournament` no longer declares a significant winner between identically performing variants.
+- Pre-flight cost estimates price each tail call by its own recorded usage, on Anthropic, OpenAI,
+  Gemini and Bedrock, streamed or not. Some runs are now refused by their budget.
+- The fork endpoints return 400, not 200 or 500, for a bad step, an empty run or invalid base64.
+- Forks persist all branch metadata, which turns on the parent-drift check (HTTP 409) for new
+  branches. (#68)
+- `serve` reads `TRACEFORK_FORK_AGENTS` and `TRACEFORK_CHECKPOINT_DIRS`; a malformed agent entry
+  is now an error. (#69)
 - Security: request URLs are stored without userinfo, query or fragment, and a `Redactor` also
   scrubs secrets from the path, percent-encoded ones included. Older tapes are not rewritten:
   rotate any key that was recorded in a URL.

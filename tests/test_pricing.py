@@ -4,9 +4,12 @@ bundled offline snapshot, with Anthropic rates byte-identical to constants.
 Offline, zero API keys, no network.
 """
 
+import base64
+import json
+
 import pytest
 
-from tracefork import pricing
+from tracefork import eventstream, pricing
 from tracefork.blame import BudgetGovernor
 from tracefork.constants import (
     HAIKU,
@@ -19,7 +22,9 @@ from tracefork.constants import (
     SONNET_INPUT_PER_TOKEN,
     SONNET_OUTPUT_PER_TOKEN,
 )
+from tracefork.fork_allowlist import estimate_single_fork_usd
 from tracefork.tape import Tape
+from tracefork.tournament import TournamentEngine
 from tracefork.wire import make_text_response
 
 _MILLION = 1_000_000
@@ -290,3 +295,251 @@ def test_budget_governor_estimate_unchanged_when_no_cache_tokens_present():
     est = BudgetGovernor.estimate(tape, k=1)
     expected = 1 * (100 * SONNET_INPUT_PER_TOKEN + 20 * SONNET_OUTPUT_PER_TOKEN)
     assert est.est_usd == pytest.approx(expected)
+
+
+# ── parse_usage: recorded usage across providers and stream framings ─────────
+
+
+def _j(obj) -> bytes:
+    return json.dumps(obj).encode()
+
+
+def _sse(*events, sep: str = "data: ") -> bytes:
+    return "".join(f"{sep}{json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+
+
+def _event_stream(*payloads) -> bytes:
+    return b"".join(eventstream.encode_message({":message-type": "event"}, _j(p)) for p in payloads)
+
+
+_ANTHROPIC_EVENTS = (
+    {
+        "type": "message_start",
+        "message": {
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 700,
+                "cache_creation_input_tokens": 300,
+            }
+        },
+    },
+    {"type": "message_delta", "usage": {"output_tokens": 500}},
+    {"type": "message_stop"},
+)
+_GEMINI_EVENTS = (
+    {"usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 4}},
+    {
+        "usageMetadata": {
+            "promptTokenCount": 1000,
+            "toolUsePromptTokenCount": 50,
+            "candidatesTokenCount": 10,
+            "thoughtsTokenCount": 5000,
+            "cachedContentTokenCount": 900,
+        }
+    },
+)
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (_j({"usage": {"input_tokens": 1000, "output_tokens": 500}}), (1000, 500, 0, 0, 0)),
+        (
+            _j(
+                {
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "completion_tokens": 500,
+                        "prompt_tokens_details": {"cached_tokens": 800},
+                    }
+                }
+            ),
+            (1000, 500, 0, 0, 0),  # cached tokens are already inside the prompt count
+        ),
+        (_j(_GEMINI_EVENTS[1]), (1050, 5010, 0, 0, 0)),
+        (
+            _j(
+                {
+                    "usage": {
+                        "inputTokens": 1000,
+                        "outputTokens": 500,
+                        "cacheReadInputTokens": 700,
+                        "cacheWriteInputTokens": 300,
+                    }
+                }
+            ),
+            (1000, 500, 700, 300, 0),
+        ),
+        (
+            _j(
+                {
+                    "usage": {
+                        "input_tokens": 1,
+                        "output_tokens": 2,
+                        "cache_creation_input_tokens": 300,
+                        "cache_creation": {"ephemeral_1h_input_tokens": 200},
+                    }
+                }
+            ),
+            (1, 2, 0, 300, 200),
+        ),
+        (_sse(*_ANTHROPIC_EVENTS), (1000, 500, 700, 300, 0)),
+        (
+            _sse(
+                {"choices": [{"delta": {"content": "x"}}], "usage": None},
+                {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 500}},
+            ),
+            (1000, 500, 0, 0, 0),
+        ),
+        (
+            _sse({"response": {"usage": {"input_tokens": 7, "output_tokens": 8}}}, sep="data:"),
+            (7, 8, 0, 0, 0),
+        ),
+        (_sse(*_GEMINI_EVENTS), (1050, 5010, 0, 0, 0)),
+        (_j(list(_GEMINI_EVENTS)), (1050, 5010, 0, 0, 0)),
+        (
+            _event_stream({"metadata": 1}, {"usage": {"inputTokens": 1000, "outputTokens": 500}}),
+            (1000, 500, 0, 0, 0),
+        ),
+        (
+            _event_stream(
+                *({"bytes": base64.b64encode(_j(e)).decode()} for e in _ANTHROPIC_EVENTS)
+            ),
+            (1000, 500, 700, 300, 0),
+        ),
+        # A truncated stream keeps what arrived.
+        (_sse(*_ANTHROPIC_EVENTS)[:-60], (1000, 1, 700, 300, 0)),
+        (_j({"usage": {"input_tokens": 0, "output_tokens": 0}}), (0, 0, 0, 0, 0)),
+        (_j({"usage": {"input_tokens": True, "output_tokens": -3}}), (None, None, 0, 0, 0)),
+        (
+            _j({"content": [{"type": "tool_use", "input": {"usage": {"input_tokens": 9}}}]}),
+            (None, None, 0, 0, 0),
+        ),
+        (b"", (None, None, 0, 0, 0)),
+        (b"not json", (None, None, 0, 0, 0)),
+        (b'{"usage": {"input_tokens": 5', (None, None, 0, 0, 0)),
+        (b"data: {broken\n\n", (None, None, 0, 0, 0)),
+        (b"[" * 100_000, (None, None, 0, 0, 0)),
+        (
+            'data: {"text": "a\u2028b\u0085c", "usageMetadata": {"promptTokenCount": 7, '
+            '"candidatesTokenCount": 8, "thoughtsTokenCount": 9000}}\r\n\r\n'.encode(),
+            (7, 9008, 0, 0, 0),
+        ),
+        (
+            _j(
+                {
+                    "usage": {
+                        "inputTokens": 1,
+                        "outputTokens": 2,
+                        "cacheWriteInputTokens": 50,
+                        "cacheDetails": [
+                            {"ttl": "1h", "inputTokens": 30},
+                            {"ttl": "5m", "inputTokens": 20},
+                        ],
+                    }
+                }
+            ),
+            (1, 2, 0, 50, 30),
+        ),
+        (_event_stream({"usage": {"inputTokens": 3}})[:-2], (None, None, 0, 0, 0)),
+    ],
+    ids=[
+        "anthropic-json",
+        "openai-json",
+        "gemini-json",
+        "converse-json",
+        "one-hour-write",
+        "anthropic-sse",
+        "openai-sse",
+        "responses-sse",
+        "gemini-sse",
+        "gemini-array",
+        "converse-event-stream",
+        "invoke-event-stream",
+        "truncated-sse",
+        "recorded-zero",
+        "bool-and-negative",
+        "usage-inside-content",
+        "empty",
+        "garbage",
+        "truncated-json",
+        "broken-sse",
+        "deeply-nested",
+        "unicode-separators-in-sse",
+        "converse-one-hour-write",
+        "truncated-event-stream",
+    ],
+)
+def test_parse_usage(body, expected):
+    assert pricing.parse_usage(body) == pricing.RecordedUsage(*expected)
+
+
+# ── estimates price recorded usage on every provider ────────────────────────
+
+_PROVIDER_EXCHANGES = {
+    "anthropic": (
+        _j({"model": "claude-sonnet-4-6"}),
+        _j({"usage": {"input_tokens": 1000, "output_tokens": 1000}}),
+        "",
+        "claude-sonnet-4-6",
+    ),
+    "openai": (
+        _j({"model": "gpt-4o"}),
+        _j({"usage": {"prompt_tokens": 1000, "completion_tokens": 1000}}),
+        "",
+        "gpt-4o",
+    ),
+    "gemini": (
+        _j({"contents": []}),
+        _j({"usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 1000}}),
+        "https://example.invalid/v1beta/models/gemini-1.5-pro:generateContent",
+        "gemini-1.5-pro",
+    ),
+    "bedrock": (
+        _j({"messages": []}),
+        _j({"usage": {"inputTokens": 1000, "outputTokens": 1000}}),
+        "https://example.invalid/model/anthropic.claude-opus-4-8/converse",
+        "anthropic.claude-opus-4-8",
+    ),
+}
+
+
+@pytest.mark.parametrize("provider", sorted(_PROVIDER_EXCHANGES))
+def test_every_estimate_prices_recorded_usage_for_each_provider(provider):
+    req, resp, url, model = _PROVIDER_EXCHANGES[provider]
+    tape = Tape()
+    for _ in range(3):
+        tape.append_exchange(req, resp, request_url=url)
+    in_rate, out_rate = pricing.get_rates(model)
+    call = 1000 * in_rate + 1000 * out_rate
+
+    assert BudgetGovernor.estimate(tape, k=2).est_usd == pytest.approx(2 * 3 * call)
+    tourney = TournamentEngine.estimate(tape, step_index=0, n_variants=2, k=5)
+    assert tourney.est_usd == pytest.approx(2 * 5 * 2 * call)
+    assert estimate_single_fork_usd(tape, 0) == pytest.approx(2 * call)
+
+
+def test_streamed_cache_usage_is_priced():
+    tape = Tape()
+    req = _j({"model": "claude-sonnet-4-6"})
+    for _ in range(2):
+        tape.append_exchange(req, _sse(*_ANTHROPIC_EVENTS))
+    in_rate, out_rate = pricing.get_rates(SONNET)
+    read, write = pricing.get_cache_rates(SONNET)
+    expected = 1000 * in_rate + 500 * out_rate + 700 * read + 300 * write
+    assert estimate_single_fork_usd(tape, 0) == pytest.approx(expected)
+
+
+def test_one_hour_cache_writes_are_priced_at_their_own_rate():
+    tape = Tape()
+    usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 300,
+        "cache_creation": {"ephemeral_1h_input_tokens": 200},
+    }
+    for _ in range(2):
+        tape.append_exchange(_j({"model": "claude-sonnet-4-6"}), _j({"usage": usage}))
+    in_rate, _ = pricing.get_rates(SONNET)
+    assert estimate_single_fork_usd(tape, 0) == pytest.approx(in_rate * (100 * 1.25 + 200 * 2.0))

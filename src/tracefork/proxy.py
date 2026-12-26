@@ -51,7 +51,6 @@ bytes starting with ``event:``/``data:`` serve as ``text/event-stream``, else
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import AsyncIterator
 
 import httpx2
@@ -64,6 +63,7 @@ from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
 from .redact import stored_response
 from .tape import Tape
+from .transport import fingerprint_queues
 
 __all__ = ["RecordProxy", "ReplayProxy", "build_record_app", "build_replay_app"]
 
@@ -157,6 +157,7 @@ class RecordProxy:
 
     async def handle(self, request: Request) -> Response:
         body = await request.body()
+        arrival = self.tape.next_arrival()
         client_req = _matcher_request_view(request, body)
 
         upstream_req = self._client.build_request(
@@ -188,6 +189,7 @@ class RecordProxy:
             tape.append_exchange(
                 matcher.stored_request(client_req),
                 stored_response(tape, b"".join(chunks), matcher, content_type=content_type),
+                arrival=arrival,
             )
 
         return StreamingResponse(body_iterator(), status_code=status_code, media_type=content_type)
@@ -200,10 +202,14 @@ class ReplayProxy:
     """Replay-mode proxy body: serves recorded bytes for each request from
     `tape`, with NO upstream.
 
-    Requests are correlated to their recorded exchange by matcher fingerprint —
-    a FIFO queue per fingerprint, so repeated identical requests replay in
-    their originally-recorded order — rather than by arrival order, since an
-    HTTP server can see independent client connections arrive in any order. A
+    Requests are correlated to their recorded exchange by matcher fingerprint,
+    not position, since an HTTP server can see independent client connections
+    arrive in any order. Identical requests are served in the order they arrived
+    at record time (see `transport.fingerprint_queues`); separate connections
+    can still arrive in a different order at replay, which the proxy cannot
+    detect, and completion order is not reproduced. A proxy tape recorded before
+    format v8 holds neither arrival order nor a concurrency log, so its identical
+    requests are served in completion order with no warning. A
     request whose fingerprint has no (remaining) recorded match — an
     unrecorded request, or a real body/field change the matcher does not
     normalize away — is a hard error (`DivergenceError`, surfaced as HTTP 502).
@@ -216,10 +222,7 @@ class ReplayProxy:
         self.tape = tape
         self.matcher: RequestMatcher = matcher or IDENTITY_MATCHER
         self.matched = 0
-        self._fp_queue: dict[str, deque[int]] = {}
-        for idx, (req, _resp) in enumerate(tape.exchanges):
-            fp = self.matcher.stored_fingerprint(req)
-            self._fp_queue.setdefault(fp, deque()).append(idx)
+        self._fp_queue = fingerprint_queues(tape, self.matcher)
 
     async def handle(self, request: Request) -> Response:
         body = await request.body()

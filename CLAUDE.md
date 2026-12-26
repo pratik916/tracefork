@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(2092 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(2294 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -24,12 +24,13 @@ spike finding: `SPIKE0.md`.
 ## Commands
 
 Python is **3.12 via uv**. The tests, the spike, `validate`, the demo, and
-record/replay/fork are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**. Only
-`blame` against a *real* run hits the live API (budget-capped). Always prefix `uv run`.
+record/replay are offline and $0 — **no `ANTHROPIC_API_KEY`, no network**, as is a fork at the
+last step. A fork before the last step, `blame` and `tournament` against a *real* run hit the
+live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (2092 tests)
+uv run pytest -q                     # full offline suite (2294 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -63,7 +64,12 @@ The product lives in `src/tracefork/`:
   is the negative control (fresh values → forced divergence). `random_float()` logs the exact
   `float.hex()` string (lossless round-trip, no float-formatting dust) and, like `now_iso()`,
   is additive/opt-in — an agent must be handed the active `NondetSource` explicitly; nothing
-  patches `random` globally the way `Recorder` patches `uuid.uuid4`. `get_env(name,
+  patches `random` globally the way `Recorder` patches `uuid.uuid4`. `UuidPatch` (re-exported
+  by `adapters/`) is that one patch; for a source with `sdk_ids_excluded` it leaves the SDK's
+  `_idempotency_key` uuid real and unrecorded (a header, never matched or stored), so the log
+  holds only the agent's draws. `replay_nondet(draws, provenance)` sets the flag from the
+  tape's `sdk_ids_excluded` marker; unmarked (older) tapes keep the mixed log and its in-step
+  consumption, and cannot be read directly with `ReplayNondet`. `get_env(name,
   default=None)` logs a NUL-joined `"{flag}\0{name}\0{value}"` string so an unset variable
   round-trips distinctly from `""` and `ReplayNondet.get_env` can assert the replayed call
   names the SAME variable the tape recorded. `read_file(path)` pre-checks
@@ -78,7 +84,7 @@ The product lives in `src/tracefork/`:
   (`redact.py`) is in use, `None` otherwise (byte-identical to before). `nondet.py` stays a
   zero-internal-import leaf module (it takes a plain `Callable`, not `redact.py`'s
   `Redactor` type) — the same non-httpx-redaction pattern `tools.py` already established. A
-  redacted draw still replays deterministically (`ReplayNondet` is unmodified) but replays
+  redacted draw still replays deterministically (no redaction step on replay) but replays
   AS the placeholder, never the live secret. The size cap remains the pre-redaction
   mitigating control (it gates on the real file size before any redaction runs).
   `find_divergence()` unwraps a
@@ -147,6 +153,12 @@ The product lives in `src/tracefork/`:
   fully-overlapping batch to `tape.async_batches` — and on replay **correlates each request
   to its recorded exchange by fingerprint (not positional arrival) and releases responses in
   the recorded completion order** via an ordered gate, so a fan-out agent replays bit-exact.
+  Identical requests share a fingerprint and are told apart by recorded ARRIVAL order
+  (`tape.arrival_order`, via `fingerprint_queues`, shared with `proxy.py`). That assumes they
+  reach the transport in the same order at replay, so warm a replay `AsyncAnthropic` with
+  `boundary_guard.warm_anthropic_async_client_platform` (`AsyncRecorder` warms its own). A
+  pre-v8 tape keeps completion order and warns (`UserWarning`) when a recorded batch is
+  ambiguous; partial overlaps on such a tape cannot be detected.
   A strictly-sequential async run never waits at the gate → byte-identical to before; the
   sync transport is untouched (stays positional). `chaos_release_order(tape, seed)` derives a
   seeded, physically-possible reordering of a recorded schedule (chaos-mode replay) for
@@ -176,12 +188,15 @@ The product lives in `src/tracefork/`:
   `request_url` fallback and its downstream consumers (`blame.py`'s `_detect_model`,
   `interop.py`); like `async_batches`/`provenance` it is metadata only, **never** fed into
   `digest()`, so every tape's digest is unchanged and a pre-v6 tape upcasts to
-  `[""] * len(exchanges)`. **v7** (current, `constants.TAPE_FORMAT_VERSION`) adds
+  `[""] * len(exchanges)`. **v7** adds
   `response_status`/`response_content_type` (parallel-indexed to `exchanges`: the real HTTP
   status and content-type captured at each exchange's capture seam, so a recorded non-2xx
   response replays with the SAME status instead of a hard-coded 200/`application/json`); same
   metadata-only discipline, **never** fed into `digest()`, and pre-v7 tapes upcast to
-  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. It's a JSON
+  `[200] * len(exchanges)` / `["application/json"] * len(exchanges)`. **v8** (current,
+  `constants.TAPE_FORMAT_VERSION`) adds `arrival_order` (parallel-indexed to `exchanges`: each
+  request's arrival ordinal at the async transport or record proxy, `None` when unknown);
+  metadata only, **never** fed into `digest()`, and pre-v8 tapes upcast to `[None]`. It's a JSON
   header + zstd blobs, **not pickle** — no
   arbitrary-code-execution risk. `open_sqlite()` is the one hardened connection factory
   (WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys=ON`); writers take `BEGIN
@@ -198,6 +213,10 @@ The product lives in `src/tracefork/`:
   returns the half-open `[start, end)` range as `ExchangeView` tuples (clamps out-of-range
   bounds like list-slicing, but raises on `start > end`). No new decode logic, no
   `digest()`/`to_bytes()` interaction, no CLI wiring yet.
+- `pricing.py` — the offline rate snapshot (`get_rates`/`get_cache_rates`) and
+  `parse_usage(response_bytes) -> RecordedUsage`, which never raises, reads only the usage
+  objects (never message content) from a JSON body, JSON array, SSE stream or AWS event
+  stream, and leaves a count `None` when the response never reported it.
 - `providers/` — the `ProviderAdapter` protocol (`detect_model`/`parse_response`/build
   helpers) plus `AnthropicAdapter`/`OpenAIAdapter`/`GeminiAdapter`/`BedrockAdapter`,
   registered via `register_adapter`/`get_adapter`/`registered_providers`. `detect_model
@@ -216,9 +235,11 @@ The product lives in `src/tracefork/`:
   its real model instead of silently defaulting to Sonnet pricing.
 - `recorder.py` — `Recorder` context manager wraps a real `anthropic.Anthropic` at its
   `_client._transport` seam (via `client.copy(http_client=...)`, so base_url / auth_token /
-  default headers are preserved). Patches `uuid.uuid4` globally; **does not** patch
+  default headers are preserved). Patches `uuid.uuid4` globally (`UuidPatch`), marks the tape
+  `sdk_ids_excluded`, and exposes its `NondetSource` as `rec.nondet`; **does not** patch
   `datetime.datetime` (immutable C type in 3.12+, and a subclass breaks the SDK's pydantic
-  schema builder) — agents needing deterministic clocks/random read `NondetSource` directly.
+  schema builder) — agents needing deterministic clocks/random take `rec.nondet`. The `with`
+  block should hold only the agent: draws made outside it will not line up on replay.
   Optionally wraps the recording window in a `BoundaryGuard` (see `boundary_guard.py`).
   An opt-in `checkpoint_path=` wires a `CheckpointWriter` (see `checkpoint.py`) into
   the transport's `on_exchange` hook so each exchange is durably committed as it
@@ -245,7 +266,9 @@ The product lives in `src/tracefork/`:
   only, not draws — a narrower-than-ideal but honest, documented boundary. The tape's
   `provenance` and `content_redacted` are persisted by `mark_tape` (the transports call it
   before the hook when `on_exchange` is a writer's bound method; a wrapping lambda loses
-  them), so recovery keeps the redaction marker. Wired
+  them), so recovery keeps the redaction marker. `mark_tape` also carries each exchange's
+  arrival ordinal into a nullable `arrival` column (added to older files by
+  `_ensure_schema`), so a recovered async fan-out keeps its pairing. Wired
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
@@ -265,7 +288,15 @@ The product lives in `src/tracefork/`:
 - `fork.py` — `ForkTransport` runs three phases: prefix-replay ($0, request asserted to
   match the parent), mutation-injection (same request, swapped response), tail-record (the
   counterfactual continuation). `Branch` carries `prefix_replayed`/`tail_recorded` counts.
-  `ForkEngine.fork()` re-runs the **same** agent that produced the tape. Every `Branch` also
+  `ForkEngine.fork()` re-runs the **same** agent that produced the tape. With no
+  `post_fork_transport` and no `api_key` (default `None`), the SDK resolves
+  `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` and the base URL, so the tail is billed; an
+  environment credential is never handed to a supplied transport. With no credential the
+  client carries a placeholder that `_LiveTail` refuses to send, raising
+  `MissingCredentialError` (also when the agent swallows the error), so a fork with no tail
+  call stays $0 and key-free. Error output for a failed tail carries the type and status only.
+  The CLI fork commands check `fork_allowlist.estimate_single_fork_usd` against `--budget`
+  first. Every `Branch` also
   carries a content-addressed `branch_digest` (`compute_branch_digest`): `sha256(parent_tape
   .digest() + delta_tape.digest() + repr(intervened_steps))`, computed in `fork()`/
   `fork_coalition()` right before constructing the returned `Branch` — Merkle-DAG identity
@@ -592,8 +623,14 @@ The product lives in `src/tracefork/`:
   exclusive with `--corpus`.
 - `blame.py` — `BlameEngine.rank()` forks each step `k` times, re-runs the agent, grades
   via an `Oracle`, counts flips vs. the parent outcome; `wilson_ci()` for intervals;
-  `BudgetGovernor` estimates tail-call cost from `constants.PRICING_TABLE` before spend and
-  `rank()` raises `BudgetExceededError` if the estimate exceeds `budget_usd`.
+  `BudgetGovernor` estimates tail-call cost before spend and `rank()` raises
+  `BudgetExceededError` if the estimate exceeds `budget_usd`. `exchange_costs(tape, model=)`
+  is the one per-exchange pricing function (shared by the tournament, single-fork and evals
+  estimators): each recorded call is priced by its own model and its own recorded usage
+  (`pricing.parse_usage`: Anthropic, OpenAI, Gemini and Bedrock, streamed or not, cache
+  reads and 5-minute/1-hour writes included; ~4 bytes per token only where nothing was
+  recorded), and each tail step is billed at that figure. The estimate leans high but is
+  not a cap: a counterfactual tail can run longer or larger than the recording.
   `BudgetGovernor.confinement_risk(tape, k=, coalition_samples=, async_batches=,
   confinement=)` is pure disclosure (never a gate, unlike `estimate()`'s cost check): a
   `ConfinementRisk(projected_trials, confined, note)` naming how many trials a
@@ -715,27 +752,24 @@ The product lives in `src/tracefork/`:
   (n_branches=)` sweeps every branch position plus a negative control, mirroring
   `validate.py`'s top-1-precision-plus-negative-control shape. Zero-diff over the engines,
   offline/$0; no CLI wiring yet.
-- `tournament.py` — `TournamentEngine.run()` ranks N pre-specified `Variant`
-  candidate continuations at ONE fixed `step_index` (a different axis from
-  `blame.py`'s per-step-across-runs comparison): each variant is forked `k`
-  times via `ForkEngine.fork` (unchanged, zero-diff), graded by an `Oracle`,
-  and scored by its own success rate (no baseline to flip away from) with a
-  Wilson CI (`blame.proportion_ci`, reused). `TournamentEngine.estimate`
-  prices the run via `BudgetGovernor.estimate` (never a parallel cost model,
-  reused verbatim via probe tapes shaped for this engine's "N variants at one
-  step" cost, unlike blame's "every step once") BEFORE any trial runs, and
-  `run()` raises `blame.py`'s own `BudgetExceededError` if that estimate
-  exceeds `budget_usd`. Forking the tape's LAST exchange has an empty tail —
-  `ForkTransport` never calls its inner transport there — so the common
-  "best-of-N final answers" comparison is genuinely $0. A winner is declared
-  only when the top variant is significantly better than EVERY runner-up:
-  each runner-up's trial count is tested one-sided (`blame.binom_sf_ge`,
-  reused) against the top's observed rate as the null, and the p-values are
-  jointly corrected via Benjamini-Hochberg (`blame.benjamini_hochberg`,
-  reused) at `fdr_q` — so two variants with the same underlying success
-  probability don't produce a spurious winner. `tracefork tournament` is the
-  CLI surface (new command only; `report.py`/`server.py` untouched — a
-  tournament result is a new artifact, not yet wired into the report UI).
+- `tournament.py` — `TournamentEngine.run()` ranks N pre-specified `Variant` candidate
+  continuations at ONE fixed `step_index` (a different axis from `blame.py`'s
+  per-step-across-runs comparison): each variant is forked `k` times via `ForkEngine.fork`
+  (unchanged, zero-diff), graded by an `Oracle`, and scored by its own success rate (no
+  baseline to flip away from) with a Wilson CI (`blame.proportion_ci`, reused).
+  `TournamentEngine.estimate` prices each trial as the calls after `step_index`, each by its own recorded usage (`blame.exchange_costs`;
+  `cost_per_fork_usd` overrides with a flat fee) BEFORE any trial runs, and `run()` raises
+  `blame.py`'s own `BudgetExceededError` if that estimate exceeds `budget_usd`. Forking the
+  tape's LAST exchange has an empty tail — `ForkTransport` never calls its inner transport
+  there — so the common "best-of-N final answers" comparison is genuinely $0. A winner is
+  declared only when the top variant is significantly better than EVERY runner-up: each is
+  compared with the top by a one-sided Fisher exact test (`blame.fisher_worse`), doubled
+  because the top was picked after looking, and every doubled p-value must be at most `fdr_q`.
+  Ungraded trials are imputed against the winner. The test suite checks by exact enumeration
+  and simulation that identical variants get a winner with probability at most `fdr_q`; at
+  `fdr_q=0.10` `k` must be at least 3 for any winner (the CLI says so). `tracefork tournament`
+  is the CLI surface (new command only; `report.py`/`server.py` untouched — a tournament
+  result is a new artifact, not yet wired into the report UI).
 - `evals.py` — eval datasets (`dataset.json` + `tapes/`, versioned plain data, no code
   names) and their runner. `add_case` saves only a minimised tape (`_minimise_tape`:
   exchanges, status/content type, URLs without query/fragment/userinfo, matcher name,
@@ -743,28 +777,28 @@ The product lives in `src/tracefork/`:
   content-redacted tapes. Comparison tests successes out of `k`, so undefined trials count
   against their version. A trial reuses `TraceforkTransport("new_episodes")` on a fresh
   copy of the tape prefix `[:start_step]`; oracles are a closed set (`string_match`,
-  `field_diff`); budget math goes through `BudgetGovernor.estimate`; comparison is per-case
+  `field_diff`); budget math goes through `blame.exchange_costs`; comparison is per-case
   Fisher plus a sign test in one `benjamini_hochberg` family. `propose_case` reads stored
   `causal_edges` and only ever writes drafts. `tracefork eval run|propose` is the CLI
   surface (exit 0 pass/report-only, 1 fail or error, 3 inconclusive).
 - `fork_allowlist.py` — the security gate for `server.py`'s click-to-fork endpoints: nothing
   is fork-able through `POST /api/run/{id}/fork[/estimate]` unless the operator explicitly
-  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable; `parse_allowlist_env`
-  also parses a `TRACEFORK_FORK_AGENTS` env var, but `serve` does not currently call it, so
-  only the flag reaches the server) — the same opt-in-only posture `plugins.py`'s entry-point
+  allowlists it (`serve --allow-fork-agent name=module:fn`, repeatable, merged over the
+  comma-separated `TRACEFORK_FORK_AGENTS` env var; the flag wins on a name clash, and a
+  malformed entry from either source stops `serve`) — the same opt-in-only posture `plugins.py`'s entry-point
   registry already establishes; merely running the server must never be enough to let a
-  request re-execute arbitrary agent code. `parse_allowlist_env`/`resolve_agent_fn` parse and
-  resolve it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
+  request re-execute arbitrary agent code. `parse_allowlist_env`/`parse_allowlist_entries`
+  parse it and `resolve_agent_fn` resolves it, raising `AgentNotAllowlistedError` (naming what IS allowlisted) rather than a
   bare `KeyError`/`ImportError`. `estimate_single_fork_usd(tape, step)` prices ONE targeted
-  fork (k=1, only the `n - 1 - step` tail calls a real click-to-fork bills) via the existing
-  `providers.get_adapter`/`pricing.get_rates` seams — deliberately not
-  `BudgetGovernor.estimate`, which prices a full multi-step sweep and would badly overstate a
-  single fork's cost.
+  fork (k=1): the sum of `blame.exchange_costs` over the steps after `step` — deliberately
+  not `BudgetGovernor.estimate`, which prices a full multi-step sweep and would badly
+  overstate a single fork's cost.
 - `cost_profile.py` — `compute_cost_profile(tape, provider=)` aggregates a tape's exchanges
   into per-model (`ModelCost`) and per-tool (`ToolCost`) cost rows for the report's cost
   dashboard panel, built entirely on the existing `providers.get_adapter`/`pricing.get_rates`
   seams `blame.BudgetGovernor.estimate` already uses — no new pricing logic.
-  `_normalize_exchange` mirrors `blame._avg_tokens`'s exact fallback (adapter
+  `_normalize_exchange` reads one provider's whole-JSON usage only, unlike
+  `blame.exchange_costs` (adapter
   `parse_response`, filling missing model/token fields via `detect_model`/`constants.SONNET`
   and a ~4-bytes-per-token estimate on parse failure). Per-tool cost attribution is an honest
   over-count for multi-tool exchanges: Anthropic bills per-exchange, not per-tool-call, so an
@@ -822,7 +856,8 @@ The product lives in `src/tracefork/`:
   [/estimate]` (gated by `fork_allowlist.py`'s allowlist plus an explicit `confirm: true` and a
   `max_usd` cap, default 5.0, checked against the single-fork estimate -> HTTP 402 if exceeded;
   409 for a content-redacted or redactor-recorded tape, an unresolvable matcher or a diverging
-  agent; never on by default); `GET /api/branch/{run_id}/related` (`store.py`'s
+  agent; never on by default; 400 for an out-of-range step or invalid base64, 503 with no credential for
+  a live tail, 502 with type and status only when that API call fails); `GET /api/branch/{run_id}/related` (`store.py`'s
   `branch_descendants`/`branch_ancestors`/`branch_siblings`); `GET /otel/{trace_id}
   [/{span_id}]` (`interop.py`'s `locate_trace`/`locate_span_step` — an OTel exemplar
   back-link redirecting to the report view, localhost-only); `GET /api/checkpoint/tail`
@@ -863,7 +898,12 @@ The product lives in `src/tracefork/`:
   and a `digest()` match per fixture — `tracefork replay --check <dir>` (an empty corpus fails). `fixtures.py` holds
   the tiny deterministic agents the corpus is built from (kept out of `validate.py` so the
   corpus doesn't couple to fault-testing concerns); `scripts/gen_replay_fixtures.py`
-  (re)generates the corpus offline. `ReplayVerifier.verify()` also runs an opt-in provenance
+  (re)generates the corpus offline. For a marked tape with draws, `verify()` serves
+  `uuid.uuid4` from them while the agent runs, and passes `nondet=` (the tape's
+  `ReplayNondet`) to an agent that declares it (on an unmarked tape only if required);
+  `bit_exact` still speaks of requests only. `fork`/`blame`/`tournament`/`evals` do not do
+  this yet: they call `agent_fn(client)`, so an agent with a required `nondet` cannot be
+  forked. `ReplayVerifier.verify()` also runs an opt-in provenance
   check: if the tape's `provenance` (see `tape.py`) is non-empty and recorded a
   `matcher_name`, a mismatch against the matcher actually used at replay raises a distinct
   `ProvenanceMismatchError` instead of a generic byte-diff divergence; empty provenance
@@ -929,7 +969,9 @@ The product lives in `src/tracefork/`:
   bytes into a `Tape`, streaming SSE chunk-by-chunk while forwarding; replay serves recorded
   bytes with **no upstream**, matching each request to its recorded exchange by
   `matcher.py`'s existing `RequestMatcher` fingerprint (an unrecorded request, or a real
-  body change, is a hard HTTP 502). Reuses `tape.py`/`matcher.py` unchanged — no in-process
+  body change, is a hard HTTP 502). Identical requests are served in recorded arrival order
+  (separate connections can still arrive differently; completion order is not reproduced).
+  Reuses `tape.py`/`matcher.py` unchanged — no in-process
   `NondetSource` exists on this path, so a proxy-recorded tape (`Tape.boundary =
   constants.PROXY_BOUNDARY`) sits outside the full single-process determinism boundary; see
   the module docstring and README → Localhost record/replay proxy.
@@ -998,7 +1040,8 @@ The product lives in `src/tracefork/`:
   plus the `branch` sub-app (`descendants`/`ancestors`/`siblings`, see `store.py`) and the
   `session` sub-app (`create`/`spawn`/`show`/`board`/`cost`/`divergence`/`record`/`replay`/
   `fork`/`blame`/`cross-blame`/`chaos`/`serve`) for `store.py`'s orchestration-session/
-  spawn-lineage schema. `fork`/`coalition-fork` gain repeatable `--writable-root`/
+  spawn-lineage schema. `fork`/`coalition-fork`/`session fork` take `--budget` (an estimate
+  check run before the agent, not a hard cap). `fork`/`coalition-fork` gain repeatable `--writable-root`/
   `--allowed-host` flags building a `ConfinementSpec` (forwarded as `confinement=`), catching
   `ConfinementViolationError` and printing `confinement_diagnostics.diagnose_confinement`'s
   fields before exiting 1. `blame` gains `--field <path>` (routes to
@@ -1066,7 +1109,7 @@ change, or the sentinel correctly starts failing.
 - **Offline and $0 is non-negotiable** for the whole test suite, the spike, `validate`,
   and the demo — no key, no network. The synthetic transports (`synthetic.py`) are the
   seam; add to them rather than reaching for the real API. Two documented exceptions:
-  `blame` on a real run (budget-capped), and `tests/test_wheel_smoke.py` (no key, but a
+  a real run's live tail (`blame`, `tournament`, a fork before the last step), and `tests/test_wheel_smoke.py` (no key, but a
   real `pip install` of the wheel's dependencies by design — see
   `scripts/wheel_smoke.py`'s module docstring for why `--offline` doesn't work there).
 - **The agent must read time/ids/random only through `NondetSource`** — any direct

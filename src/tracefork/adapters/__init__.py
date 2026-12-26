@@ -15,6 +15,7 @@ guard: it is an unpublished codebase, not a published package (see
 
 from __future__ import annotations
 
+from ..nondet import UuidPatch
 from . import adk as _adk  # noqa: F401  (side effect: registers "adk")
 from . import autogen as _autogen  # noqa: F401  (side effect: registers "autogen")
 from . import crewai as _crewai  # noqa: F401  (side effect: registers "crewai")
@@ -46,7 +47,6 @@ from .base import (
     FrameworkAdapter,
     Step,
     StepDAG,
-    UuidPatch,
     build_http_clients,
     get_framework_adapter,
     load_adapter_entry_points,

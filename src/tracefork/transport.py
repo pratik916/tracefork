@@ -37,7 +37,19 @@ is appended at completion; a genuinely-concurrent, fully-overlapping batch is
 additionally logged to ``tape.async_batches`` for chaos scheduling) and, on
 replay, **correlates each request to its recorded exchange by fingerprint (not by
 positional arrival) and releases responses in the recorded completion order**
-through an ordered gate. A strictly-sequential async run (one await at a time)
+through an ordered gate. Identical requests share a fingerprint, so they are told
+apart by the order in which they ARRIVED at record time (``tape.arrival_order``,
+see ``fingerprint_queues``). That pairing assumes identical requests reach the
+transport in the same order at replay; if they do not, body hashes cannot show
+it. A cold ``AsyncAnthropic`` breaks the assumption (each task resolves the
+platform headers in a worker thread), so call
+``boundary_guard.warm_anthropic_async_client_platform`` on a replay client.
+``AsyncRecorder`` warms the one it wraps. A tape without arrival order (recorded
+before v8) pairs identical requests in completion order, with a ``UserWarning``
+where a recorded concurrent batch makes that ambiguous; partially overlapping
+duplicates leave no batch entry and cannot be detected.
+
+A strictly-sequential async run (one await at a time)
 hits the gate with the condition already satisfied, so it is byte-identical to
 before this seam existed; the sync ``TraceforkTransport`` is unaffected and stays
 positional. ``chaos_release_order`` derives a seeded, physically-possible
@@ -48,6 +60,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import warnings
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -64,6 +77,7 @@ __all__ = [
     "DEFAULT_ORDERED_RELEASE_TIMEOUT_S",
     "AsyncTraceforkTransport",
     "chaos_release_order",
+    "fingerprint_queues",
 ]
 
 
@@ -78,6 +92,41 @@ def _checkpoint(
     if mark is not None:
         mark(tape)
     on_exchange(req, resp)
+
+
+def fingerprint_queues(tape: Tape, matcher: RequestMatcher) -> dict[str, deque[int]]:
+    """For each request fingerprint, the `exchanges` indices to hand out in turn.
+
+    Entries with a recorded arrival are put in arrival order within the places
+    they already occupy; entries without one stay where they are, so a pre-v8
+    tape keeps completion order and a tape mixing both stays correct."""
+    by_fp: dict[str, list[int]] = {}
+    for idx, (req, _resp) in enumerate(tape.exchanges):
+        by_fp.setdefault(matcher.stored_fingerprint(req), []).append(idx)
+    queues: dict[str, deque[int]] = {}
+    for fp, indices in by_fp.items():
+        arrived = {i: a for i in indices if (a := tape.exchange_arrival(i)) is not None}
+        in_order = iter(sorted(arrived, key=lambda i: arrived[i]))
+        queues[fp] = deque(next(in_order) if i in arrived else i for i in indices)
+    return queues
+
+
+def _warn_unpaired_duplicates(tape: Tape, matcher: RequestMatcher) -> None:
+    for batch in tape.async_batches:
+        responses: dict[str, set[bytes]] = {}
+        for idx in batch:
+            if tape.exchange_arrival(idx) is None:
+                req, resp = tape.exchange(idx)
+                responses.setdefault(matcher.stored_fingerprint(req), set()).add(resp)
+        if any(len(found) > 1 for found in responses.values()):
+            warnings.warn(
+                "this tape holds identical concurrent requests with different responses "
+                "and did not record which task got which; replaying them in completion "
+                "order, which may swap them. Re-record to fix.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return
 
 
 class TraceforkTransport(httpx2.BaseTransport):
@@ -255,9 +304,11 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
 
     Record and replay of a strictly-sequential async run are byte-identical to
     the sync ``TraceforkTransport``. The addition is fan-out handling: record
-    logs the completion order of genuinely-concurrent batches, and replay serves
-    each request its own recorded response (correlated by fingerprint) while
-    releasing them in that recorded order. ``release_order`` (opt-in) overrides
+    logs each request's arrival order and the completion order of
+    genuinely-concurrent batches, and replay correlates requests to responses by
+    fingerprint (identical requests by arrival order, under the limits in the
+    module docstring) while releasing them in the recorded completion order.
+    ``release_order`` (opt-in) overrides
     the replay release order with a caller-supplied permutation of the recorded
     completion order — the chaos-scheduling hook (see ``chaos_release_order``).
 
@@ -342,6 +393,8 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
             # A request entered after another in this episode already completed,
             # so the batch is not fully overlapping — unsafe to reorder in chaos.
             self._episode_permutable = False
+        # Taken before the first await, so it is the order requests got here.
+        arrival = self.tape.next_arrival()
 
         inner_resp = await self.inner.handle_async_request(request)  # type: ignore[union-attr]
         resp_body = await inner_resp.aread()
@@ -357,6 +410,7 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
             request_url=stored_url(str(request.url), self.matcher, self.redactor),
             response_status=inner_resp.status_code,
             response_content_type=resp_content_type,
+            arrival=arrival,
         )
         _checkpoint(self.on_exchange, self.tape, stored_req, stored_resp)
         idx = len(self.tape.exchanges) - 1
@@ -384,11 +438,11 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
         )
 
     def _prepare_replay(self) -> None:
-        """Index recorded exchanges by request fingerprint (FIFO per fingerprint
-        for duplicate requests) and fix the release order (recorded completion
+        """Index recorded exchanges by request fingerprint (duplicates in recorded
+        arrival order, see `fingerprint_queues`) and fix the release order (recorded completion
         order by default, or the caller's chaos permutation)."""
-        for idx, (req, _resp) in enumerate(self.tape.exchanges):
-            self._fp_queue.setdefault(self.matcher.stored_fingerprint(req), deque()).append(idx)
+        self._fp_queue = fingerprint_queues(self.tape, self.matcher)
+        _warn_unpaired_duplicates(self.tape, self.matcher)
         n = len(self.tape.exchanges)
         if self._release_order_param is None:
             self._release_order = list(range(n))

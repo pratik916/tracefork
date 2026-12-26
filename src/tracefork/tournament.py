@@ -12,9 +12,9 @@ Each `Variant` is forked `k` times at the same `step_index` via
 replayed for $0, the fixed step forced to the variant's response, any tail
 recorded fresh), graded by an `Oracle`, and ranked by its own success rate
 (not a flip-rate against a baseline — a tournament has no baseline run to
-flip away from). `TournamentEngine.estimate` prices the run via
-`BudgetGovernor.estimate` (never a parallel cost model) before any trial
-runs; `TournamentEngine.run` raises `blame.py`'s own `BudgetExceededError` if
+flip away from). `TournamentEngine.estimate` prices the run from
+`blame.exchange_costs` (the same per-exchange figures blame uses) before any
+trial runs; `TournamentEngine.run` raises `blame.py`'s own `BudgetExceededError` if
 that estimate exceeds `budget_usd`.
 
 When `step_index` is the tape's LAST exchange, forking it has an EMPTY tail —
@@ -25,14 +25,18 @@ earlier, each variant's `tail_transport` (scripted offline, or `None` for the
 real API) determines how its candidate's downstream continuation plays out.
 
 A winner is declared only when the top-scoring variant is significantly
-better than EVERY other variant: each runner-up's own trial counts are tested
-one-sided (`binom_sf_ge`, reused from `blame.py`) against the top variant's
-observed rate as the null, and the resulting p-values are corrected jointly
-via Benjamini-Hochberg (`benjamini_hochberg`, also reused from `blame.py`) at
-`fdr_q` — the "BH across pairwise/vs-baseline comparisons for >2 candidates"
-idea, rather than an uncorrected per-arm check that inflates the false-winner
-rate as N grows. Two variants with the same underlying success probability
-will not, in general, all clear that bar, so no spurious winner is declared.
+better than EVERY other variant. Each runner-up is compared with the top by a
+one-sided Fisher exact test (`blame.fisher_worse`), which counts the sampling
+noise of BOTH sides, and that p-value is doubled (capped at 1) because the top
+was picked after looking: either of two equal variants could have come out
+ahead. Every doubled p-value must be at most `fdr_q`; no further correction
+for the number of variants is needed, since the winner has to beat all of them
+at once (for equal sample sizes this is the winner-versus-runner-up rank
+verification of Hung and Fithian, 2019). Unequal trial counts rest on the
+exact enumeration and simulation in `tests/test_tournament.py`, not on that
+result. Ungraded trials are imputed against the winner: the top counts them as
+failures, each runner-up as successes. So for identical variants a winner is
+declared with probability at most `fdr_q`.
 
 (SOTA ideas noted, not implemented here: Sequential-Halving / LUCB fixed-
 budget or fixed-confidence racers that stop early instead of spending a fixed
@@ -51,15 +55,15 @@ from typing import TYPE_CHECKING, Any
 from .blame import (
     BlameEstimate,
     BudgetExceededError,
-    BudgetGovernor,
     CIMethod,
     Oracle,
     _outcome_text,
     benjamini_hochberg,
-    binom_sf_ge,
+    exchange_costs,
+    fisher_worse,
     proportion_ci,
 )
-from .fork import BranchSpec, ForkEngine
+from .fork import BranchSpec, ForkEngine, MissingCredentialError
 from .matcher import RequestMatcher
 from .nondet import find_divergence
 from .observability import instrument
@@ -108,8 +112,8 @@ class VariantResult:
     valid_trials: int = 0
     undefined: int = 0
     divergences: int = 0
-    # Set only for non-top results: the BH-adjusted q-value of "this variant
-    # is at least as good as the top variant" (small => significantly worse).
+    # Set only for non-top results: the BH-adjusted, doubled Fisher p-value of
+    # "this variant is at least as good as the top" (small => significantly worse).
     q_value: float = 1.0
     # Set only on the top (index 0) result: True iff EVERY other variant
     # cleared the FDR bar above.
@@ -161,27 +165,14 @@ class TournamentEngine:
         model: str | None = None,
         cost_per_fork_usd: float | None = None,
     ) -> BlameEstimate:
-        """Estimate the dollar cost of a tournament run — always via
-        `BudgetGovernor.estimate` (never a parallel cost model), adapted to
-        this engine's "N variants at ONE step" shape rather than blame's
-        "every step once" shape.
+        """Estimate the dollar cost of a tournament run.
 
-        A fork at the tape's LAST exchange has an empty tail (no downstream
-        API call is ever made), so that case is priced at exactly `$0`
-        without calling the governor at all.
-
-        Otherwise, when `cost_per_fork_usd` is a flat per-fork fee (not a
-        per-downstream-call fee), a single-exchange probe tape collapses
-        `BudgetGovernor.estimate`'s own `n_forks = n_candidates * k *
-        multiplier` to exactly `n_variants * k` — reused verbatim. For the
-        real per-token pricing model, a 2-exchange probe (the fixed step plus
-        its immediate successor) contributes exactly ONE nonzero `(n-1-i)`
-        term per trial to the governor's billed-call sum;
-        `coalition_samples=tail_length - 1` (the same `(1 + coalition_samples)`
-        multiplier `shapley_rank` already uses to reprice a repeated sweep)
-        scales that single term up to this tournament's real `tail_length`
-        downstream calls per trial, without re-deriving the dollar-per-call
-        math a second time.
+        Every trial re-makes the calls after `step_index`, so each is priced by
+        what its own step recorded (`blame.exchange_costs`), or by the flat
+        `cost_per_fork_usd` per trial. A fork at the tape's LAST exchange makes
+        no calls and costs exactly `$0`. As with `BudgetGovernor.estimate`,
+        this is an upper-leaning estimate, not a cap: a counterfactual tail can
+        run longer than the recorded one.
         """
         n = len(tape.exchanges)
         if step_index < 0 or step_index >= n:
@@ -190,34 +181,13 @@ class TournamentEngine:
             raise ValueError("n_variants must be >= 1")
 
         trials = n_variants * k
-        tail_length = max(0, n - 1 - step_index)
-
-        if tail_length == 0:
-            return BlameEstimate(n_candidates=n_variants, n_forks=trials, est_usd=0.0)
-
-        if cost_per_fork_usd is not None:
-            probe = Tape(
-                exchanges=[tape.exchanges[step_index]],
-                boundary=tape.boundary,
-                agent_name=tape.agent_name,
-            )
-            probe_est = BudgetGovernor.estimate(
-                probe, k=trials, model=model, cost_per_fork_usd=cost_per_fork_usd
-            )
+        if step_index == n - 1:
+            est_usd = 0.0
+        elif cost_per_fork_usd is not None:
+            est_usd = trials * cost_per_fork_usd
         else:
-            probe = Tape(
-                exchanges=[
-                    tape.exchanges[step_index],
-                    tape.exchanges[min(step_index + 1, n - 1)],
-                ],
-                boundary=tape.boundary,
-                agent_name=tape.agent_name,
-            )
-            probe_est = BudgetGovernor.estimate(
-                probe, k=trials, model=model, coalition_samples=tail_length - 1
-            )
-
-        return BlameEstimate(n_candidates=n_variants, n_forks=trials, est_usd=probe_est.est_usd)
+            est_usd = trials * sum(exchange_costs(tape, model)[step_index + 1 :])
+        return BlameEstimate(n_candidates=n_variants, n_forks=trials, est_usd=est_usd)
 
     @staticmethod
     @instrument("tracefork.tournament.run")
@@ -230,7 +200,7 @@ class TournamentEngine:
         oracle: Oracle,
         k: int = 10,
         budget_usd: float = 5.0,
-        api_key: str = "sk-ant-tournament",
+        api_key: str | None = None,
         ci_method: CIMethod = CIMethod.WILSON,
         confidence: float = 0.95,
         ci_z: float | None = None,
@@ -340,17 +310,13 @@ class TournamentEngine:
 
     @staticmethod
     def _mark_significant_winner(results: list[VariantResult], fdr_q: float) -> None:
-        """Test the top result against every runner-up, BH-corrected.
+        """Test the top result against every runner-up.
 
-        Each runner-up's p-value is the one-sided binomial probability
-        (`binom_sf_ge`, reused from `blame.py`) that its OWN observed success
-        count is as low as it is, or lower, if its true rate equalled the
-        top's observed rate — small means "this variant's own data is
-        inconsistent with matching the top", i.e. significant evidence it is
-        worse. A runner-up with zero valid trials never occupies a
-        correction slot (mirrors `blame.py`'s untrustworthy-step exclusion)
-        and can never be counted as significantly worse, so its presence
-        blocks a winner from being declared.
+        Each runner-up's p-value is a doubled one-sided Fisher exact test
+        against the top, with its ungraded trials counted as successes while
+        the top's count as failures (see the module docstring). A runner-up
+        with zero valid trials takes no correction slot, keeps `q_value=1.0`
+        and blocks a winner.
         """
         if not results:
             return
@@ -363,17 +329,19 @@ class TournamentEngine:
             return
 
         trustworthy_idx = [i for i, r in enumerate(others) if r.valid_trials > 0]
-        pvalues = [
-            1.0 - binom_sf_ge(others[i].successes + 1, others[i].valid_trials, top.score)
-            for i in trustworthy_idx
-        ]
-        selected, qvals = benjamini_hochberg(pvalues, fdr_q)
+        pvalues = []
+        for i in trustworthy_idx:
+            other = others[i]
+            worse = fisher_worse(
+                top.successes, top.trials, other.successes + other.undefined, other.trials
+            )
+            pvalues.append(min(1.0, 2.0 * worse))
+        _selected, qvals = benjamini_hochberg(pvalues, fdr_q)
         for local_i, global_i in enumerate(trustworthy_idx):
             others[global_i].q_value = qvals[local_i]
-        all_significantly_worse = (
-            len(trustworthy_idx) == len(others) and set(range(len(trustworthy_idx))) == selected
-        )
-        top.significant_winner = all_significantly_worse
+        # Decided on the raw p-values: mathematically the same as BH selecting
+        # every runner-up, without its `p * m / rank` float error at p == q.
+        top.significant_winner = len(trustworthy_idx) == len(others) and max(pvalues) <= fdr_q
 
     @staticmethod
     def _run_variant_trial(
@@ -382,7 +350,7 @@ class TournamentEngine:
         variant: Variant,
         agent_fn: Callable[[anthropic.Anthropic], Any],
         oracle: Oracle,
-        api_key: str,
+        api_key: str | None,
         boundary_guard: bool,
         matcher: RequestMatcher | None,
     ) -> tuple[bool | None, bool]:
@@ -408,6 +376,8 @@ class TournamentEngine:
                 boundary_guard=boundary_guard,
                 matcher=matcher,
             )
+        except MissingCredentialError:
+            raise
         except Exception as exc:
             return None, find_divergence(exc) is not None
 

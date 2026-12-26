@@ -5,10 +5,11 @@ Built on the existing `providers.get_adapter`/`pricing.get_rates` seams
 `blame.BudgetGovernor.estimate` already uses, plus `pricing.get_cache_rates`/
 `pricing.parse_cache_tokens` (tracefork-sis.66) for prompt-cache token
 accounting. Walks `tape.exchanges` (the same `(req_bytes, resp_bytes)` pairs
-`report._tape_to_data`/`blame._avg_tokens`/`blame._detect_model` already
+`report._tape_to_data`/`blame.exchange_costs`/`blame._detect_model` already
 iterate), normalizes each response via the adapter (falling back to
 `detect_model`/`constants.SONNET` and a len(bytes)//4 token estimate on parse
-failure — mirroring `blame._avg_tokens`'s exact fallback), and groups the
+failure — unlike `blame.exchange_costs`, it reads one provider's whole-JSON
+usage only), and groups the
 priced exchanges into per-model (`ModelCost`) and per-tool (`ToolCost`) rows.
 `ModelCost.total_cost_usd` (and `ToolCost.total_cost_usd`) fold in each
 exchange's cache-read/cache-creation cost at the cached rate — a tape with no
@@ -69,9 +70,7 @@ class CostProfile:
 
 
 def _normalize_exchange(adapter: ProviderAdapter, req: bytes, resp: bytes) -> NormalizedResponse:
-    """Best-effort `NormalizedResponse` for one exchange.
-
-    Mirrors `blame._avg_tokens`'s exact fallback: try the adapter's
+    """Best-effort `NormalizedResponse` for one exchange: try the adapter's
     `parse_response`, filling any missing model/token fields via
     `detect_model`/`constants.SONNET` and a ~4-bytes-per-token estimate; a
     hard parse failure (e.g. a streaming/opaque marker) falls all the way

@@ -1,6 +1,7 @@
 """Blame engine tests — all offline, zero API spend."""
 
 import itertools
+import json
 import math
 import threading
 import uuid
@@ -10,6 +11,7 @@ import httpx2
 import pytest
 
 from tests.fakes import FaultAwareFakeLLM, ScriptedFakeLLM, make_text_response
+from tracefork import pricing
 from tracefork.blame import (
     BlameEngine,
     BudgetExceededError,
@@ -26,6 +28,7 @@ from tracefork.blame import (
     wilson_ci,
     z_from_confidence,
 )
+from tracefork.constants import OPUS, SONNET
 from tracefork.faults import FAULT_MARKER, FAULT_MARKER_BYTES
 from tracefork.matcher import redacting_matcher
 from tracefork.tape import Tape
@@ -1228,7 +1231,8 @@ class _RuleTail(httpx2.BaseTransport):
         self._calls = calls
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        self._calls.append(1)
+        messages = json.loads(request.content)["messages"]
+        self._calls.append(sum(m["role"] == "assistant" for m in messages))  # turn index
         content = FAIL_RESP if self._fails(request.content) else SUCCESS_RESP
         return httpx2.Response(200, headers={"content-type": "application/json"}, content=content)
 
@@ -1248,8 +1252,9 @@ def _all_marks(*steps: int):
 def _chain_report(n: int, marked: tuple[int, ...], fails, calls: list[int], **kwargs):
     kwargs.setdefault("k", 1)
     kwargs.setdefault("m_samples", 2)
+    tape = kwargs.pop("tape", None) or _record_chain(n)
     return BlameEngine.shapley_rank(
-        _record_chain(n),
+        tape,
         _chain_agent(n),
         StringMatchOracle(success_re=r"SUCCESS", failure_re=r"FAIL"),
         perturb_factory=_chain_factory(marked, fails, calls),
@@ -1525,3 +1530,79 @@ def test_blame_rank_matcher_none_default_preserves_existing_behavior():
     top = max(report.results, key=lambda r: r.flip_rate)
     assert top.step_index == 1
     assert top.flip_rate == 1.0
+
+
+# ── estimates price each tail call by its own recorded usage ────────────────
+
+
+def _usage_tape(inputs: list[int], models: list[str] | None = None) -> Tape:
+    tape = Tape()
+    for i, tokens in enumerate(inputs):
+        model = models[i] if models else SONNET
+        tape.append_exchange(
+            json.dumps({"model": model}).encode(),
+            make_text_response("x", input_tokens=tokens, output_tokens=0),
+        )
+    return tape
+
+
+@pytest.mark.parametrize(
+    "inputs", [[1000 * (1 + 10 * i) for i in range(20)], [1000 * (20 - i) for i in range(20)]]
+)
+def test_estimate_weights_each_tail_call_by_its_own_usage(inputs):
+    """Forking step i bills steps after i, so step j is billed j times per k."""
+    in_rate, _ = pricing.get_rates(SONNET)
+    expected = 3 * sum(j * tokens * in_rate for j, tokens in enumerate(inputs))
+    assert BudgetGovernor.estimate(_usage_tape(inputs), k=3).est_usd == pytest.approx(expected)
+
+
+def test_estimate_prices_each_step_by_its_own_model():
+    tape = _usage_tape([1000, 1000, 1000], models=[SONNET, SONNET, OPUS])
+    sonnet, _ = pricing.get_rates(SONNET)
+    opus, _ = pricing.get_rates(OPUS)
+    expected = 1000 * sonnet + 2 * 1000 * opus
+    assert BudgetGovernor.estimate(tape, k=1).est_usd == pytest.approx(expected)
+
+
+def test_a_recorded_zero_is_not_replaced_by_a_byte_estimate():
+    assert BudgetGovernor.estimate(_usage_tape([0, 0, 0]), k=1).est_usd == 0.0
+
+
+@pytest.mark.parametrize(
+    "inputs,batches",
+    [
+        ([5000, 100, 100, 100, 90_000, 100], None),
+        ([100, 90_000, 100, 100, 100, 100], [[1, 2]]),  # expensive first member
+        ([100, 100, 100, 100, 100, 90_000], [[2, 3, 4]]),
+        ([90_000, 100, 100, 100, 100, 100], [[0, 1]]),
+        ([100, 90_000, 100, 80_000, 100, 100], [[1, 3]]),
+    ],
+)
+def test_shapley_estimate_covers_billed_cost_with_uneven_usage(inputs, batches):
+    """Price every real tail call at its own step's cost, for the sufficiency
+    pass, the (batch-averaged) walk and the but-for phase together."""
+    n = len(inputs)
+    tape = _record_chain(n)
+    for i, tokens in enumerate(inputs):  # same content, different recorded usage
+        req, resp = tape.exchange(i)
+        data = json.loads(resp)
+        data["usage"] = {"input_tokens": tokens, "output_tokens": 0}
+        tape.exchanges[i] = (req, json.dumps(data).encode())
+    in_rate, _ = pricing.get_rates(SONNET)
+
+    calls: list[int] = []
+    _chain_report(
+        n,
+        (0, 3),
+        _all_marks(0, 3),
+        calls,
+        k=2,
+        tape=tape,
+        async_batches=batches,
+        detect_conjunctions=True,
+    )
+    billed = sum(inputs[turn] * in_rate for turn in calls)
+    estimate = BudgetGovernor.estimate(
+        tape, k=2, coalition_samples=2, async_batches=batches, detect_conjunctions=True
+    )
+    assert billed <= estimate.est_usd * (1 + 1e-9)

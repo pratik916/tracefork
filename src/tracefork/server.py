@@ -23,7 +23,13 @@ from pydantic import BaseModel
 from .checkpoint import CheckpointPathNotAllowedError, resolve_confined_checkpoint_path
 from .corpus import build_corpus_blame_index, corpus_report_to_dict, detect_regressions
 from .cost_profile import compute_cost_profile, cost_profile_to_dict
-from .fork import BranchSpec, ForkEngine
+from .fork import (
+    BranchSpec,
+    ForkEngine,
+    MissingCredentialError,
+    describe_api_error,
+    find_api_error,
+)
 from .fork_allowlist import AgentNotAllowlistedError, estimate_single_fork_usd, resolve_agent_fn
 from .interop import locate_span_step, locate_trace
 from .live import tail_checkpoint
@@ -163,6 +169,27 @@ class ForkRequest(BaseModel):
     max_usd: float = 5.0
 
 
+def _fork_input(tape: Tape, step: int, mutated_response_b64: str) -> bytes:
+    """The decoded mutated response, or HTTP 400 for a step or encoding no fork
+    could use."""
+    n = len(tape.exchanges)
+    if n == 0:
+        raise HTTPException(status_code=400, detail="run has no exchanges to fork")
+    if not 0 <= step < n:
+        raise HTTPException(
+            status_code=400,
+            detail=f"step {step} is out of range; this run has steps 0 to {n - 1}",
+        )
+    try:
+        # Whitespace is dropped first so line-wrapped base64 still decodes;
+        # validate=True rejects what the default silently discards.
+        return base64.b64decode("".join(mutated_response_b64.split()), validate=True)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail="mutated_response_b64 is not valid base64"
+        ) from None
+
+
 @app.post("/api/run/{run_id}/fork/estimate")
 async def estimate_fork(run_id: str, body: ForkEstimateRequest) -> JSONResponse:
     """Price ONE targeted fork at `body.step` with no side effects (no fork
@@ -176,7 +203,7 @@ async def estimate_fork(run_id: str, body: ForkEstimateRequest) -> JSONResponse:
         resolve_agent_fn(body.agent_name, _fork_allowlist)
     except AgentNotAllowlistedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
-    base64.b64decode(body.mutated_response_b64)  # validate the encoding up front
+    _fork_input(tape, body.step, body.mutated_response_b64)
     est_usd = estimate_single_fork_usd(tape, body.step)
     return JSONResponse({"agent_name": body.agent_name, "step": body.step, "est_usd": est_usd})
 
@@ -216,7 +243,10 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
     spends nothing. 409 when the tape cannot be forked safely: it is
     content-redacted, its matcher cannot be resolved, it was recorded with a
     redactor (this endpoint cannot be told which, and a weaker one could persist
-    secrets), or the agent diverges from it. Runs the synchronous `ForkEngine.fork` call in a worker
+    secrets), or the agent diverges from it. 400 for an out-of-range step or
+    invalid base64. A non-final step records a live, billed tail with the
+    server's environment credential: 503 when there is none, 502 (error type and
+    status only) when the API call fails. Runs the synchronous `ForkEngine.fork` call in a worker
     thread (`asyncio.to_thread`) rather than directly on this coroutine, so
     this single-worker server's one event loop — including its own SSE
     stream — doesn't freeze for the fork's duration."""
@@ -231,6 +261,7 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
         raise HTTPException(status_code=403, detail=str(exc)) from None
     if not body.confirm:
         raise HTTPException(status_code=400, detail="confirm must be true to execute a real fork")
+    mutated_response = _fork_input(tape, body.step, body.mutated_response_b64)
 
     est_usd = estimate_single_fork_usd(tape, body.step)
     if est_usd > body.max_usd:
@@ -240,7 +271,6 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
         )
 
     matcher = _fork_matcher(tape)
-    mutated_response = base64.b64decode(body.mutated_response_b64)
     spec = BranchSpec(
         divergence_step=body.step,
         mutated_response=mutated_response,
@@ -250,15 +280,26 @@ async def do_fork(run_id: str, body: ForkRequest) -> JSONResponse:
         branch = await asyncio.to_thread(ForkEngine.fork, tape, spec, agent_fn, matcher=matcher)
     except Exception as exc:
         divergence = find_divergence(exc)
-        if divergence is None:
-            raise
-        raise HTTPException(status_code=409, detail=str(divergence)) from None
+        if divergence is not None:
+            raise HTTPException(status_code=409, detail=str(divergence)) from None
+        if isinstance(exc, MissingCredentialError):
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        api_error = find_api_error(exc)
+        if api_error is not None:
+            raise HTTPException(
+                status_code=502, detail=f"live tail failed: {describe_api_error(api_error)}"
+            ) from None
+        raise
     branch_id = store.save_branch(
         parent_run_id=run_id,
         divergence_step=body.step,
         delta_tape=branch.delta_tape,
         mutation_desc=body.mutation_desc,
         branch_digest=branch.branch_digest,
+        parent_tape_digest=branch.parent_tape_digest,
+        divergence_exchange_digest=branch.divergence_exchange_digest,
+        intervened_steps=branch.intervened_steps,
+        confinement_tier=branch.confinement_tier,
     )
     return JSONResponse(
         {

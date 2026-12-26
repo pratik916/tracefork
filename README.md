@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (2092 tests, $0)
+uv run pytest -q                       # full offline suite (2294 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -100,7 +100,7 @@ uv run tracefork --help
 |---|---|
 | `replay <tape> --agent pkg:fn` | Replay a tape and print the bit-exact verification receipt. |
 | `verify <tape> --agent pkg:fn` | Verify replay; exit non-zero on drift (CI gate). Also `--corpus` (fixture-corpus gate) and `--store` (structural fsck). |
-| `fork <run_id> --step N --response f --agent pkg:fn` | Fork a run at step N with a mutated response; record the counterfactual branch. |
+| `fork <run_id> --step N --response f --agent pkg:fn` | Fork a run at step N with a mutated response; record the counterfactual branch (live and billed before the last step; `--budget`). |
 | `blame <run_id> --agent pkg:fn [--k 10] [--budget 5.0]` | Rank every step by causal flip-rate with 95% CIs (re-runs the agent; budget-capped). |
 | `validate` / `bench` | Self-validation against injected faults / competing-cause benchmark. |
 | `report <run_id> -o out.html` / `serve` | Render the self-contained HTML report, or serve the live UI (127.0.0.1). |
@@ -114,11 +114,17 @@ Also available: `eval run` / `eval propose` (below), `coalition-fork`, `tourname
 Run `--help` on any command for details.
 
 With `serve`, the `/runs` page also shows corpus-wide blame and can watch a recording in progress
-(`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`.
+(`/?checkpoint=<path>`, read-only) once its directory is allowed with `--allow-checkpoint-dir`
+or `TRACEFORK_CHECKPOINT_DIRS`. Click-to-fork is off until an agent is allowed with
+`--allow-fork-agent name=module:fn` or `TRACEFORK_FORK_AGENTS` (comma-separated; the flag wins
+on a name clash, and a malformed entry stops `serve`).
 
-> Replay, verify, fork, and the offline demos need no key. `blame` on a *real* run re-runs
-> the agent's counterfactual tails against the live API, so it's budget-capped — the offline,
-> $0 proof that blame works is `tracefork validate`.
+> Replay, verify, and the offline demos need no key, and neither does a fork at the last step.
+> A fork before the last step records its tail from the live API with your
+> `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (and `ANTHROPIC_BASE_URL`), and is billed.
+> `fork`, `coalition-fork` and `session fork` check the estimated cost against `--budget`; that
+> is an estimate, not a hard cap. `blame` and `tournament` on a *real* run also call the live
+> API and are budget-checked; the offline, $0 proof that blame works is `tracefork validate`.
 
 ### Eval cases from recorded runs
 
@@ -250,6 +256,23 @@ that reads `datetime.now()`/`uuid`/`random` directly, or spans threads/subproces
 outside it — and the verifier *detects* the resulting drift rather than papering over it. An
 opt-in `BoundaryGuard` turns the catchable violations into a loud error at record time. See
 [`SPIKE0.md`](https://github.com/pratik916/tracefork/blob/main/SPIKE0.md) for how the boundary was de-risked.
+
+**Your agent's own draws.** Take the recorder's source as `rec.nondet` and declare it on the
+agent, `def agent(client, nondet): ...`; `replay` and `verify` then pass the recorded draws
+back as `nondet=`, and serve direct `uuid.uuid4()` calls from the tape too. Keep only the agent
+inside the `with` block. `fork`, `blame`, `tournament` and `eval` do not supply a source yet, so
+an agent that requires `nondet` cannot be forked. To read a tape's draws yourself, use
+`tracefork.nondet.replay_nondet(tape.draws, tape.provenance)`. Tapes recorded before the SDK's
+idempotency-key uuids were left out mix them with yours; re-record to read those directly.
+
+**Identical concurrent requests** have the same body, so they are matched to their responses
+by the order in which they reached the transport when recorded. Replay assumes the same order,
+and body hashes cannot show when it differs. A cold `AsyncAnthropic` resolves its platform
+headers in a worker thread per task and does shuffle it, so warm a replay client first with
+`tracefork.boundary_guard.warm_anthropic_async_client_platform(client)` (`AsyncRecorder` does
+this for the client it wraps). Tapes recorded before format v8 did not store that order: they
+replay in completion order, with a warning where a concurrent batch makes this ambiguous
+(proxy tapes that old hold no concurrency log, so they get no warning).
 
 **Headers are out of scope by default.** The bit-exactness claim is asserted on the request
 *body* only: the default matcher fingerprints `sha256(request.content)` and never looks at a
@@ -415,14 +438,14 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
-tests/                2092 offline tests ($0, no key)
+tests/                2294 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 2092 offline tests
+uv run pytest -q                       # all 2294 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

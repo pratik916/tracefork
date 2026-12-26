@@ -21,14 +21,14 @@ concrete adapters (``adapters/langchain.py``, ``openai_agents.py``,
 from __future__ import annotations
 
 import uuid as _uuid_module
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 import httpx2
 
 from ..matcher import RequestMatcher
-from ..nondet import NondetSource, ReplayNondet
+from ..nondet import NondetSource, ReplayNondet, UuidPatch, replay_nondet
 from ..plugins import ADAPTER_GROUP, Registry
 from ..redact import Redactor
 from ..tape import Tape
@@ -40,7 +40,6 @@ __all__ = [
     "StepDAG",
     "BindResult",
     "build_http_clients",
-    "UuidPatch",
     "FrameworkAdapter",
     "BaseFrameworkAdapter",
     "register_framework_adapter",
@@ -310,40 +309,6 @@ def build_http_clients(
     )
 
 
-class UuidPatch:
-    """Globally serve tape-recorded uuids on replay (mirrors ``recorder.py``).
-
-    Frameworks call ``uuid.uuid4()`` internally (run ids, message ids) and never
-    read tracefork's ``NondetSource``; on replay those ids must match the tape or
-    request bytes diverge. This patches ``uuid.uuid4`` for the bind window the
-    same way ``Recorder`` does for record — a no-op until ``install`` and always
-    reversible via ``restore``.
-    """
-
-    def __init__(self, nondet: NondetSource) -> None:
-        self._nondet = nondet
-        self._orig: Callable[[], _uuid_module.UUID] | None = None
-        self._active = False
-
-    def install(self) -> None:
-        if self._active:
-            return
-        self._orig = _uuid_module.uuid4
-        nondet = self._nondet
-
-        def _patched_uuid4() -> _uuid_module.UUID:
-            return _uuid_module.UUID(nondet.new_uuid_hex())
-
-        _uuid_module.uuid4 = _patched_uuid4
-        self._active = True
-
-    def restore(self) -> None:
-        if not self._active:
-            return
-        _uuid_module.uuid4 = self._orig  # type: ignore[assignment]
-        self._active = False
-
-
 @runtime_checkable
 class FrameworkAdapter(Protocol):
     """Bind a framework's LLM client to tracefork, and annotate its run.
@@ -383,7 +348,7 @@ class BaseFrameworkAdapter:
         self._uuid_patch: UuidPatch | None = None
 
     def _replay_nondet(self, tape: Tape) -> ReplayNondet:
-        return ReplayNondet(tape.draws)
+        return replay_nondet(tape.draws, tape.provenance)
 
     def _install_uuid_patch(self, nondet: NondetSource) -> None:
         self._uuid_patch = UuidPatch(nondet)
