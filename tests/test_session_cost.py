@@ -206,3 +206,26 @@ def test_cli_session_cost_smoke_and_error_exit_codes(tmp_path):
     )
     assert bad_target.exit_code != 0
     assert "Traceback" not in bad_target.output
+
+
+# ── (7) other sessions' spawn edges never widen the recompute set ────────────
+
+
+def test_plan_session_fork_ignores_spawn_edges_from_other_sessions(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        for rid in ("root", "a", "x", "y", "z", "other"):
+            store.save_tape(_tape(rid.encode()), run_id=rid)
+        mine = store.create_session(root_run_id="root")
+        store.add_spawn_edge(session_id=mine, parent_run_id="root", child_run_id="a")
+        theirs = store.create_session(root_run_id="other")
+        for parent, child in (("other", "root"), ("a", "x"), ("a", "y"), ("a", "z")):
+            store.add_spawn_edge(session_id=theirs, parent_run_id=parent, child_run_id=child)
+
+        plan = plan_session_fork(store, mine, "a", cost_per_fork_usd=1.0)
+
+        assert plan.recompute_run_ids == ["a"]
+        assert plan.skip_run_ids == ["root"]
+        assert (plan.est_usd, plan.est_usd_naive, plan.savings_pct) == (1.0, 2.0, 50.0)
+    finally:
+        store.close()

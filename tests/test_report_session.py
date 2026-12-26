@@ -178,3 +178,26 @@ def test_generate_session_report_escapes_script_breakout(tmp_path):
         assert preview == "</script><img src=x onerror=alert(1)>"
     finally:
         store.close()
+
+
+def test_lane_lineage_stays_inside_the_session(tmp_path):
+    store = TapeStore(str(tmp_path / "store.db"))
+    try:
+        for rid in ("root", "a", "x", "other"):
+            store.save_tape(Tape(), run_id=rid)
+        mine = store.create_session(root_run_id="root")
+        # `x` is unreachable from the root, so its edge to `a` is not on the board.
+        store.add_spawn_edge(session_id=mine, parent_run_id="x", child_run_id="a")
+        store.add_spawn_edge(session_id=mine, parent_run_id="root", child_run_id="a")
+        theirs = store.create_session(root_run_id="other")
+        store.add_spawn_edge(session_id=theirs, parent_run_id="other", child_run_id="root")
+        store.add_spawn_edge(session_id=theirs, parent_run_id="a", child_run_id="x")
+
+        lanes = {lane["run_id"]: lane for lane in _session_to_data(store, mine)["lanes"]}
+
+        assert list(lanes) == ["root", "a"]
+        assert lanes["root"]["spawn_parent"] is None
+        assert lanes["a"]["spawn_parent"] == "root"
+        assert lanes["a"]["spawn_children"] == []
+    finally:
+        store.close()
