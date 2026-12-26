@@ -56,7 +56,7 @@ import httpx2
 
 from .matcher import IDENTITY_MATCHER, RequestMatcher
 from .nondet import DivergenceError
-from .redact import Redactor, stored_url
+from .redact import Redactor, stored_response, stored_url
 from .tape import Tape
 
 __all__ = [
@@ -130,7 +130,7 @@ class TraceforkTransport(httpx2.BaseTransport):
         if self.mode == "record":
             inner_resp = self.inner.handle_request(request)  # type: ignore[union-attr]
             resp_body = inner_resp.read()
-            stored_resp = self.redactor.apply_response(resp_body) if self.redactor else resp_body
+            stored_resp = stored_response(self.tape, resp_body, self.matcher, self.redactor)
             stored_req = self.matcher.stored_request(request)
             resp_content_type = inner_resp.headers.get("content-type", "application/json")
             self.tape.append_exchange(
@@ -173,7 +173,7 @@ class TraceforkTransport(httpx2.BaseTransport):
             # mirroring "record" mode's own logic exactly.
             inner_resp = self.inner.handle_request(request)  # type: ignore[union-attr]
             resp_body = inner_resp.read()
-            stored_resp = self.redactor.apply_response(resp_body) if self.redactor else resp_body
+            stored_resp = stored_response(self.tape, resp_body, self.matcher, self.redactor)
             stored_req = self.matcher.stored_request(request)
             resp_content_type = inner_resp.headers.get("content-type", "application/json")
             self.tape.append_exchange(
@@ -331,7 +331,7 @@ class AsyncTraceforkTransport(httpx2.AsyncBaseTransport):
         inner_resp = await self.inner.handle_async_request(request)  # type: ignore[union-attr]
         resp_body = await inner_resp.aread()
 
-        stored_resp = self.redactor.apply_response(resp_body) if self.redactor else resp_body
+        stored_resp = stored_response(self.tape, resp_body, self.matcher, self.redactor)
         stored_req = self.matcher.stored_request(request)
         resp_content_type = inner_resp.headers.get("content-type", "application/json")
         self.tape.append_exchange(

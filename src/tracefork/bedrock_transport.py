@@ -85,7 +85,7 @@ import httpx2
 
 from .matcher import RequestMatcher, bedrock_matcher
 from .nondet import DivergenceError
-from .redact import stored_url
+from .redact import stored_response, stored_url
 from .tape import Tape
 
 __all__ = [
@@ -282,7 +282,7 @@ class BedrockTransport:
         url = str(httpx_req.url)
         self.tape.append_exchange(
             self.matcher.stored_request(httpx_req),
-            body,
+            stored_response(self.tape, body, self.matcher),
             request_url=stored_url(url, self.matcher),
         )
         return _make_response(

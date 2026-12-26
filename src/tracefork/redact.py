@@ -45,18 +45,21 @@ every later index and break index-addressed replay/fork/blame.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import struct
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx2
 
+from .eventstream import EventStreamError, decode_messages, encode_message
 from .matcher import IDENTITY_MATCHER, RequestMatcher
-from .tape import bare_url, sha256_hex
+from .tape import Tape, bare_url, sha256_hex
 
 __all__ = [
     "RedactorFn",
@@ -72,6 +75,7 @@ __all__ = [
     "safe_defaults",
     "with_content_redaction",
     "stored_url",
+    "stored_response",
 ]
 
 
@@ -90,6 +94,10 @@ DEFAULT_SECRET_ENV_VARS: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "ANTHR
 # headers (e.g. a `CanonicalizingMatcher` configured with `match_headers=`) —
 # the identity matcher never stores headers at all, so this is a no-op there.
 DEFAULT_REDACTED_HEADERS: frozenset[str] = frozenset({"authorization", "x-api-key"})
+
+#: Percent-decoding rounds `Redactor.apply_url` tries before it gives up on a
+#: URL part and replaces it.
+_MAX_URL_DECODES = 5
 
 # Known-safe informational anthropic-* headers (not secrets) exempted from the
 # blanket "anthropic-*" auth-header rule below.
@@ -121,13 +129,24 @@ def secret_value_redactor(env_var_names: Iterable[str], *, min_length: int = 8) 
     simply no longer match, which is fine: this redactor's job is hiding a
     known secret, not detecting drift). Values shorter than `min_length` are
     skipped — short strings are too likely to false-positive against ordinary
-    content. Longest-first so overlapping secrets scrub cleanly.
+    content. Longest-first so overlapping secrets scrub cleanly. The JSON-escaped
+    spellings are scrubbed too: in a JSON body a quote or backslash in a secret
+    does not appear literally.
     """
+    values = [
+        value
+        for name in env_var_names
+        if (value := os.environ.get(name)) and len(value) >= min_length
+    ]
     secrets = sorted(
         {
-            value.encode()
-            for name in env_var_names
-            if (value := os.environ.get(name)) and len(value) >= min_length
+            form.encode()
+            for value in values
+            for form in (
+                value,
+                json.dumps(value)[1:-1],
+                json.dumps(value, ensure_ascii=False)[1:-1],
+            )
         },
         key=len,
         reverse=True,
@@ -319,12 +338,54 @@ class Redactor:
         return RedactingMatcher(inner or IDENTITY_MATCHER, self)
 
     def apply_response(self, resp_body: bytes) -> bytes:
-        """Run `response_filters` over a response body about to be stored."""
-        data = resp_body
+        """Run `response_filters` over a response body about to be stored.
+
+        A binary AWS event stream (Bedrock streaming) is filtered frame by frame,
+        including the base64 `bytes` field that carries the model's JSON, and
+        re-framed so it still decodes. A content-redacting filter replaces the
+        whole stream, as it does SSE."""
+        if not self.content_redacted:
+            try:
+                messages = decode_messages(resp_body)
+            except (EventStreamError, struct.error, UnicodeDecodeError):
+                messages = []
+            if messages:
+                frames = [
+                    encode_message(
+                        {k: self._filter_text(v) for k, v in m.headers.items()},
+                        self._filter_event(m.payload),
+                    )
+                    for m in messages
+                ]
+                clean = all(
+                    (m.headers, m.payload) == (n.headers, n.payload)
+                    for m, n in zip(messages, decode_messages(b"".join(frames)), strict=True)
+                )
+                return resp_body if clean else b"".join(frames)
+        return self._filter_response(resp_body)
+
+    def _filter_response(self, data: bytes) -> bytes:
         for fn in self.response_filters:
             result = fn(data)
             data = REDACTED if result is None else result
         return data
+
+    def _filter_text(self, text: str) -> str:
+        return self._filter_response(text.encode()).decode("utf-8", "replace")
+
+    def _filter_event(self, payload: bytes) -> bytes:
+        """One event-stream payload: the model's base64 JSON first, then the
+        payload itself."""
+        try:
+            obj = json.loads(payload)
+            inner = base64.b64decode(obj["bytes"], validate=True)
+        except (ValueError, KeyError, TypeError):
+            return self._filter_response(payload)
+        scrubbed = self._filter_response(inner)
+        if scrubbed != inner:
+            obj["bytes"] = base64.b64encode(scrubbed).decode()
+            payload = json.dumps(obj, separators=(",", ":")).encode()
+        return self._filter_response(payload)
 
     def apply_url(self, url: str) -> str:
         """The form of a request URL that may be stored: `request_filters` run
@@ -333,12 +394,32 @@ class Redactor:
         The URL goes through the filters wrapped in a JSON object because
         `content_redactor` replaces any other input outright, which would lose
         the model id that Gemini/Bedrock carry in the path. A filter that leaves
-        no readable `url` behind yields `REDACTED`."""
-        out = bare_url(self._filter_url(url))
-        # A percent-encoded secret does not match its literal value.
-        decoded = unquote(out)
-        filtered = self._filter_url(decoded)
-        return out if filtered == decoded else bare_url(quote(filtered, safe="/:"))
+        no readable `url` behind yields `REDACTED`.
+
+        A percent-encoded secret does not match its literal value, so each path
+        segment (and the host) is also checked decoded, and only the part that
+        holds a secret is rewritten: model detection reads the other segments.
+        The whole URL is then checked for a secret that spans segments."""
+        parts = urlsplit(bare_url(self._filter_url(url)))
+        netloc = self._scrub_encoded(parts.netloc, safe=":[]")
+        path = "/".join(self._scrub_encoded(seg, safe=":") for seg in parts.path.split("/"))
+        out = urlunsplit((parts.scheme, netloc, path, "", ""))
+        return bare_url(self._scrub_encoded(out, safe="/:[]"))
+
+    def _scrub_encoded(self, text: str, *, safe: str) -> str:
+        """`text` unchanged if no round of percent-decoding shows the filters
+        anything to remove, else the filtered round re-quoted. `REDACTED` if it
+        is still encoded after `_MAX_URL_DECODES` rounds."""
+        current = text
+        for _ in range(_MAX_URL_DECODES):
+            decoded = unquote(current)
+            if decoded == current:
+                return text
+            current = decoded
+            filtered = self._filter_url(current)
+            if filtered != current:
+                return quote(filtered, safe=safe)
+        return text if unquote(current) == current else REDACTED_STR
 
     def _filter_url(self, url: str) -> str:
         data = self.apply_request(json.dumps({"url": url}, ensure_ascii=False).encode())
@@ -370,12 +451,31 @@ class Redactor:
         return data
 
 
-def stored_url(url: str, matcher: RequestMatcher, redactor: Redactor | None = None) -> str:
-    """The URL a capture seam may put on a tape: scrubbed by `redactor`, else by
-    the redactor inside `matcher` (`BedrockTransport` takes no `redactor`), and
-    always without userinfo, query or fragment."""
+def _capture_redactor(matcher: RequestMatcher, redactor: Redactor | None) -> Redactor | None:
+    """The redactor a capture seam applies: `redactor`, else the one inside
+    `matcher` (`BedrockTransport` and the record proxy take no `redactor`)."""
     if redactor is None and isinstance(matcher, RedactingMatcher):
-        redactor = matcher.redactor
+        return matcher.redactor
+    return redactor
+
+
+def stored_response(
+    tape: Tape, body: bytes, matcher: RequestMatcher, redactor: Redactor | None = None
+) -> bytes:
+    """The response body a capture seam may put on `tape`. Marks the tape
+    content-redacted when the redactor is."""
+    redactor = _capture_redactor(matcher, redactor)
+    if redactor is None:
+        return body
+    if redactor.content_redacted:
+        tape.content_redacted = True
+    return redactor.apply_response(body)
+
+
+def stored_url(url: str, matcher: RequestMatcher, redactor: Redactor | None = None) -> str:
+    """The URL a capture seam may put on a tape: scrubbed by the capture
+    redactor, and always without userinfo, query or fragment."""
+    redactor = _capture_redactor(matcher, redactor)
     return redactor.apply_url(url) if redactor else bare_url(url)
 
 
