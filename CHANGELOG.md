@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /api/run/{id}` and `tracefork report <run_id>` gain an additive
   `nested_branches` key (`TapeStore.nested_branches`). (#54)
 
+### Changed
+
+- `anthropic` 2.x is now supported (`>=1.0,<3`), and the lockfile tests against 2.25.0. SDK 2.x
+  sends API version `2026-10-21`, which rejects `temperature`/`top_p`/`top_k` with a 400, so an
+  agent that sets them needs updating (or `anthropic<2`) before a live `fork` or `blame`.
+  Existing tapes replay unchanged, except that a tape recorded on 1.x with the opt-in
+  `anthropic-headers` matcher diverges on 2.x because the version header differs. (#48)
+
 ### Fixed
 
 - The packaging tests now skip with a clear reason, instead of failing, when uv is missing
