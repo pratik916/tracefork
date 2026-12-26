@@ -190,6 +190,12 @@ uuids too), and bind a tape once per replay. With the OpenAI Agents SDK's
 `bind_default_client`, pass `adapter=OpenAIAgentsAdapter()` so its random `prompt_cache_key`
 replays. Agents SDK tapes recorded before this do not hold that key and must be re-recorded.
 
+In replay mode the LangChain, Agents SDK, AutoGen, Shepherd and Pydantic AI adapters raise
+`BindError` when they cannot replace the target's client, for example on a wrapper such as
+`model.bind_tools(...)`: bind the model first, then wrap it. A bare `object()` target is
+accepted, and you wire the returned clients yourself. `teardown()` does not put the original
+client back. The Agents SDK websocket transport does not use httpx and is refused.
+
 > Single-quote bracketed installs — unquoted `[...]` is glob-expanded by zsh into `no matches found`.
 
 ## Record your own agent
