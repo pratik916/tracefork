@@ -118,3 +118,8 @@ tests.test_checkpoint::test_reusing_an_unrecovered_checkpoint_path_is_refused
 # and concurrent forks in worker threads never take each other's uuids.
 tests.test_fork_draws::test_redacting_matcher_keeps_a_tail_env_secret_off_the_delta
 tests.test_fork_draws::test_concurrent_forks_each_get_their_own_draws
+
+# Joint two-tape blame: planted causes are credited exactly, and the validation
+# fails when the engine is broken.
+tests.test_joint_blame::test_every_planted_cause_is_credited_and_nothing_else
+tests.test_joint_blame::test_validation_fails_when_the_engine_is_broken

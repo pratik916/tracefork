@@ -470,6 +470,7 @@ src/tracefork/        transport, tape, nondet, recorder, replay, matcher, redact
                       release_receipt, ci_calibration, tournament, interop, observability,
                       proxy, bedrock_transport, eventstream, boundary_guard, plugins,
                       session_* (ops, replay, cost, chaos), cross_tape_blame, locate, query,
+                      joint_blame (two-tape prototype), joint_validate,
                       cli, adapters/, providers/ (and more -- see the directory)
 src/tracefork_spike/  the original bit-exact record/replay spike
 web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, and a
@@ -477,7 +478,8 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
                       web/runs.html and web/session_report.html are the runs index / session report
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
-docs/                 stability, plugin API, packaging decisions, session design spike, release receipts
+docs/                 stability, plugin API, packaging decisions, session design spike and
+                      cross-tape blame spec, release receipts
 tests/                3050 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```

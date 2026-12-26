@@ -181,6 +181,7 @@ def test_stored_branch_round_trips_its_draws(tmp_path, agent):
 
     assert loaded.draws == branch.delta_tape.draws
     assert compute_branch_digest(tape, loaded, (1,)) == branch.branch_digest
+    store.close()
 
 
 def _clock_agent(draws_per_turn, kind="now_iso"):

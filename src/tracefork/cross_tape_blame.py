@@ -45,6 +45,9 @@ single-tape `v(S)` primitive to a joint coalition spanning several tapes, and
 tapes, not just one tape's own final response. Neither exists here — this
 module's job is the honest, currently-buildable slice: a view over data the
 system already has.
+
+`joint_blame.py` is a prototype of (1) for exactly two tapes and one spawn,
+graded on the parent's final response; see `docs/cross-tape-blame-spec.md`.
 """
 
 from __future__ import annotations

@@ -605,6 +605,18 @@ The product lives in `src/tracefork/`:
   tape's already-persisted `causal_edges` rows in that cross-tape order — zero new execution,
   a read-only view over data the graph store already has. `tracefork session cross-blame
   <session_id>` is the CLI surface.
+- `joint_blame.py` — a two-tape PROTOTYPE of joint cross-tape coalition blame (one parent,
+  one child, one spawn edge; `docs/cross-tape-blame-spec.md`). `load_joint_session` refuses
+  any other shape; agents are `parent(client, spawn)`/`spawn(task)->str`/`child(client,
+  task)->str`. A step is a `RunRef`; each run stays request-checked and replayed for $0 until
+  its own forced response differs or the value crossing the spawn edge changed, and only then
+  calls the tail. `joint_shapley_rank` requires a bit-exact no-intervention joint replay,
+  then runs the unchanged `BlameEngine.shapley_rank` (walk, but-for check, budget) over the
+  flattened steps through its `coalition_fork` hook (`rank`/`shapley_rank`, `None` = the
+  `ForkEngine` path). Offline only; `CoalitionForkTransport` is untouched.
+  `joint_validate.py` is its planted-cause fixture (conjunctions spanning both tapes,
+  single-tape causes, true negatives); `tests/test_joint_blame.py` also proves it fails when
+  the engine is broken.
 - `session_ops.py` — small, directly-testable helpers backing `cli.py`'s `session` sub-app,
   zero engine-module changes: `parse_spawn_spec`/`record_session` batch-parse `--spawn
   PARENT:CHILD[:REASON]` specs and register a session + all its spawn edges in one

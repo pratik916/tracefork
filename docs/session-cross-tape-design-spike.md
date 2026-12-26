@@ -21,6 +21,10 @@ instead.
 > (`session_cost.py`) is a conservative recompute-set cost estimate. The text below is otherwise
 > left as written.
 
+> **Later note.** [`cross-tape-blame-spec.md`](cross-tape-blame-spec.md) specifies a two-tape
+> prototype (`joint_blame.py`) with one spawn edge. It leaves `CoalitionForkTransport` as it is,
+> and it is not a general joint engine.
+
 ## What "cross-tape" would have to mean
 
 A session is a spawn-lineage graph over independent tapes: a root tape plus
