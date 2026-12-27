@@ -460,6 +460,18 @@ For interop rather than comparison: tracefork's OTel export (`interop.py`, `trac
 other observability tooling — not a research citation, but the interop target these `gen_ai.*`
 span names are chosen to match.
 
+### Compared with other replay tools
+
+One three-call offline scenario was run on 2026-12-27 through tracefork,
+[AgentReplay](https://github.com/gadda00/agentreplay) 0.1.0 and
+[agent-replay](https://github.com/clay-good/agent-replay) 0.2.0. All three record the run and
+show where a changed prompt departs from it. tracefork also rejected an edited stored response
+on load and ranked steps by flip rate with intervals; it cannot detect an edit to the final
+response once the hashes are recomputed, unless you kept the digest. AgentReplay ignores fresh
+timestamps by default, and agent-replay never has to re-execute the agent. Versions, outputs
+and limits are in the
+[full comparison](https://github.com/pratik916/tracefork/blob/main/docs/comparison.md).
+
 ## Integrations & advanced features
 
 Each is opt-in and documented in its module docstring (and, where noted, a dedicated doc):
