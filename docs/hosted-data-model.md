@@ -9,8 +9,8 @@ The hosted service stores **the whole tape envelope** (`Tape.to_bytes()`, `tape.
 immutable object, addressed by the sha256 of its bytes, and never rewrites it. Postgres holds
 identity, versions and retention state; a columnar store holds one derived row per exchange; OTLP
 `gen_ai.*` spans feed analytics only and can never be replayed. Deduplication stops at the project
-boundary. Before any of this accepts customer uploads, tape decoding needs size limits, which it
-does not have today.
+boundary. Tape decoding caps what one tape may decompress to; a service accepting customer uploads
+needs a much lower cap than the default, and the other limits in section 11.
 
 | Question | Decision |
 |---|---|
@@ -68,8 +68,9 @@ does not cover status, content type, response headers, request URL or method, ar
 
 The consequence today: two tapes that differ only in status (200 or 429) and URL have equal
 digests and different envelopes. `TapeStore.save_tape` (`store.py`) compares digests, so saving
-the second under the same `run_id` is a no-op and the difference is silently dropped;
-`save_branch` applies the same rule. **Hosted must not copy this.**
+the second under the same `run_id` keeps the first and only warns (`TapeMetadataWarning`, naming
+the fields that were not written); `save_branch` applies the same rule. **Hosted answers 409
+instead** (section 10).
 
 The per-blob sha256 check (`_checked_blob`, `tape.py`) catches damage, not an author who
 recomputes the hashes, as the `CorruptTapeError` docstring says.
@@ -145,13 +146,15 @@ CREATE TABLE runs (
     FOREIGN KEY (tenant_id, project_id) REFERENCES projects
 );
 
--- Content. envelope_sha256 is NULL once the tape itself has expired.
+-- Content. envelope_sha256 is what was uploaded and is kept. stored_sha256 refers to the
+-- object, and is NULL once the tape itself has expired.
 CREATE TABLE tape_versions (
     tenant_id       uuid NOT NULL,
     project_id      uuid NOT NULL,
     run_id          text NOT NULL,
     version         int  NOT NULL CHECK (version > 0),
-    envelope_sha256 bytea,
+    envelope_sha256 bytea NOT NULL CHECK (octet_length(envelope_sha256) = 32),
+    stored_sha256   bytea CHECK (stored_sha256 = envelope_sha256),
     tape_digest     bytea NOT NULL CHECK (octet_length(tape_digest) = 32),
     digest_chain_version smallint NOT NULL,
     received_at     timestamptz NOT NULL DEFAULT now(),
@@ -162,12 +165,12 @@ CREATE TABLE tape_versions (
     archived_at     timestamptz,
     PRIMARY KEY (tenant_id, project_id, run_id, version),
     FOREIGN KEY (tenant_id, project_id, run_id) REFERENCES runs,
-    FOREIGN KEY (tenant_id, project_id, envelope_sha256) REFERENCES tape_objects
+    FOREIGN KEY (tenant_id, project_id, stored_sha256) REFERENCES tape_objects
 );
 CREATE UNIQUE INDEX tape_versions_live
     ON tape_versions (tenant_id, project_id, run_id) WHERE archived_at IS NULL;
 CREATE INDEX tape_versions_digest ON tape_versions (tenant_id, project_id, tape_digest);
-CREATE INDEX tape_versions_object ON tape_versions (tenant_id, project_id, envelope_sha256);
+CREATE INDEX tape_versions_object ON tape_versions (tenant_id, project_id, stored_sha256);
 
 CREATE TABLE branches (
     tenant_id       uuid NOT NULL,
@@ -177,7 +180,8 @@ CREATE TABLE branches (
     parent_run_id   text NOT NULL,
     parent_version  int  NOT NULL,
     divergence_step int  NOT NULL CHECK (divergence_step >= 0),
-    envelope_sha256 bytea,
+    envelope_sha256 bytea NOT NULL CHECK (octet_length(envelope_sha256) = 32),
+    stored_sha256   bytea CHECK (stored_sha256 = envelope_sha256),
     delta_digest    bytea NOT NULL CHECK (octet_length(delta_digest) = 32),
     digest_chain_version smallint NOT NULL,
     mutation_desc   text NOT NULL DEFAULT '',
@@ -191,13 +195,13 @@ CREATE TABLE branches (
     PRIMARY KEY (tenant_id, project_id, branch_id, version),
     FOREIGN KEY (tenant_id, project_id, parent_run_id, parent_version)
         REFERENCES tape_versions,
-    FOREIGN KEY (tenant_id, project_id, envelope_sha256) REFERENCES tape_objects
+    FOREIGN KEY (tenant_id, project_id, stored_sha256) REFERENCES tape_objects
 );
 CREATE UNIQUE INDEX branches_live
     ON branches (tenant_id, project_id, branch_id) WHERE archived_at IS NULL;
 CREATE INDEX branches_parent
     ON branches (tenant_id, project_id, parent_run_id, parent_version);
-CREATE INDEX branches_object ON branches (tenant_id, project_id, envelope_sha256);
+CREATE INDEX branches_object ON branches (tenant_id, project_id, stored_sha256);
 
 CREATE TABLE causal_edges (
     tenant_id   uuid NOT NULL,
@@ -391,19 +395,27 @@ write-only ingest key becomes an existence oracle.
   before it is placed. A hold does not restore what had already expired. (This lock was not
   tested.)
 - **Erasure** removes the versions, branches, causal edges, upload manifests, analytics rows and
-  hashes of a run, and any run promoted from one of its branches (`branch_id` used as `run_id`,
-  `store.py`). The `runs` row stays as a tombstone, and a later upload to that id returns 410. The
-  sweep then deletes the objects, unless another run in the project references the same bytes.
+  hashes of a run. A run promoted from a branch (`branch_id` used as `run_id`, `store.py`) holds
+  the same content, so erasure follows it both ways: it erases every run promoted from the erased
+  run's branches (the service collects those ids before the branch rows go), and when the erased
+  run is itself a promotion it deletes the original `branches` row under its parent. A hold on
+  that parent holds the request. The `runs` row stays as a tombstone, and a later upload of that
+  id, as a run or a branch, returns 410. The sweep then deletes the objects, unless something else
+  in the project references the same bytes.
 - Erased data leaves database backups within a stated window (proposed: 35 days).
 
 <!-- sql:erase -->
 ```sql
 -- One transaction: lock the project row, check no active hold covers the run, then:
 DELETE FROM causal_edges WHERE run_id = :'run' AND project_id = :'project';
-DELETE FROM branches WHERE parent_run_id = :'run' AND project_id = :'project';
+DELETE FROM branches
+    WHERE (parent_run_id = :'run' OR branch_id = :'run') AND project_id = :'project';
 DELETE FROM tape_versions WHERE run_id = :'run' AND project_id = :'project';
-DELETE FROM uploads WHERE project_id = :'project' AND manifest
-    @> jsonb_build_object('runs', jsonb_build_array(jsonb_build_object('run_id', :'run')));
+DELETE FROM uploads WHERE project_id = :'project' AND (
+    manifest @> jsonb_build_object('runs',
+        jsonb_build_array(jsonb_build_object('run_id', :'run')))
+    OR manifest @> jsonb_build_object('branches',
+        jsonb_build_array(jsonb_build_object('branch_id', :'run'))));
 UPDATE spawn_edges SET spawn_reason = ''
     WHERE project_id = :'project' AND :'run' IN (parent_run_id, child_run_id);
 UPDATE runs SET erased_at = now(), agent_name = '', outcome_source = ''
@@ -417,14 +429,24 @@ UPDATE erasure_requests SET completed_at = now()
 | Data | Default | Kept longer when |
 |---|---|---|
 | Tape objects | 30 days | failing, pinned, held, or in a session with such a run |
-| Metadata and analytics | 395 days | held |
+| Postgres metadata | 395 days | the run, or a run in its session group, still has a stored tape, or is held |
+| ClickHouse rows | 395 days | never (see below) |
 
 - Failing and pinned tapes stay until the customer deletes them, and count against quota.
+- **Metadata never expires under a stored tape.** A tape object is kept alive only by its
+  `tape_versions` or `branches` row, so removing that row would let the sweep delete the tape. The
+  `runs`, `tape_versions`, `branches`, `causal_edges`, `sessions` and `spawn_edges` rows of a run
+  therefore stay while any run in its session group has a stored tape or a hold: failing, pinned
+  and held runs, and every session containing one.
+- The ClickHouse TTL ignores outcomes, pins and holds. Rows of a stored tape can be rebuilt from
+  it (with a new `received_at`). OTLP rows cannot, so placing a hold on an OTLP run has to copy
+  its rows somewhere without a TTL.
 - A run's window starts at its newest version. Archived versions expire with the run (locally they
   are kept forever). Branches expire with their parent version.
 - Sessions expire together: nothing in a group expires while any member is inside its window,
   failing, pinned or held. Groups chain through runs shared between sessions.
-- After expiry `envelope_sha256` is NULL and the digest stays, so the UI can say "tape expired".
+- After expiry `stored_sha256` is NULL, and `envelope_sha256` and the digest stay: the UI can say
+  "tape expired", and a customer's copy can still be checked against what was uploaded.
   Objects of failing tapes move to colder storage after 30 days (by object tag).
 - This differs from `TapeStore.prune()`, which only archives, never hard-deletes and skips every
   session member.
@@ -462,49 +484,77 @@ WITH RECURSIVE member AS (
 ), due AS (
     SELECT v.tenant_id, v.project_id, v.run_id, v.version
     FROM tape_versions v JOIN run_ok o USING (tenant_id, project_id, run_id)
-    WHERE v.envelope_sha256 IS NOT NULL AND o.ok
+    WHERE v.stored_sha256 IS NOT NULL AND o.ok
       AND NOT EXISTS (
           SELECT 1 FROM reach x JOIN run_ok m
             ON (m.tenant_id, m.project_id, m.run_id) = (x.tenant_id, x.project_id, x.b)
           WHERE (x.tenant_id, x.project_id, x.a) = (v.tenant_id, v.project_id, v.run_id)
             AND NOT m.ok)
 ), expired_branches AS (
-    UPDATE branches b SET envelope_sha256 = NULL FROM due d
+    UPDATE branches b SET stored_sha256 = NULL FROM due d
     WHERE (b.tenant_id, b.project_id, b.parent_run_id, b.parent_version)
           = (d.tenant_id, d.project_id, d.run_id, d.version)
 )
-UPDATE tape_versions v SET envelope_sha256 = NULL FROM due d
+UPDATE tape_versions v SET stored_sha256 = NULL FROM due d
 WHERE (v.tenant_id, v.project_id, v.run_id, v.version)
       = (d.tenant_id, d.project_id, d.run_id, d.version)
 RETURNING v.run_id, v.version;
 ```
 
 The group walk is quadratic in group size; measure it before allowing very large sessions.
-Expiring metadata rows after `metadata_days` is not written yet.
+Expiring metadata rows after `metadata_days` is not written yet. When it is, it must skip every
+run in a session group where any version or branch still has a `stored_sha256`, or any run is held.
 
 ## 9. Garbage collection: mark and sweep
 
 References are already rows (`tape_versions`, `branches`), so there are no reference counters to
-drift. Unreferenced objects untouched for 24 hours are marked `deleting`, the S3 object is
-deleted, then the row.
+drift. Unreferenced objects untouched for 24 hours are marked `deleting`. Then, one object per
+transaction, a worker locks the row, deletes the S3 object and deletes the row.
 
 <!-- sql:sweep -->
 ```sql
--- Mark. Then delete each returned object from S3, then its row. A crash between
--- the two is retried from the rows still in 'deleting'.
+-- Mark. A worker then claims and removes each returned object. A crash in between
+-- is retried from the rows still in 'deleting'.
 UPDATE tape_objects o SET state = 'deleting'
 WHERE o.state = 'live'
   AND o.touched_at < now() - interval '24 hours'
   AND NOT EXISTS (
       SELECT 1 FROM tape_versions v
-      WHERE (v.tenant_id, v.project_id, v.envelope_sha256)
+      WHERE (v.tenant_id, v.project_id, v.stored_sha256)
             = (o.tenant_id, o.project_id, o.envelope_sha256))
   AND NOT EXISTS (
       SELECT 1 FROM branches b
-      WHERE (b.tenant_id, b.project_id, b.envelope_sha256)
+      WHERE (b.tenant_id, b.project_id, b.stored_sha256)
             = (o.tenant_id, o.project_id, o.envelope_sha256))
-RETURNING encode(o.envelope_sha256, 'hex');
+RETURNING o.tenant_id, o.project_id, encode(o.envelope_sha256, 'hex');
 ```
+
+Only one worker may act on a `deleting` row. Otherwise worker A can stall, worker B remove the
+object and row, a new upload recreate both, and A's late S3 delete then remove the bytes behind a
+live row. So the row lock is held across the S3 call:
+
+<!-- sql:claim -->
+```sql
+-- In one transaction. No row back: another worker has it, or it is gone. Stop.
+SELECT 1 FROM tape_objects
+WHERE tenant_id = :'tenant' AND project_id = :'project'
+  AND envelope_sha256 = decode(:'sha', 'hex') AND state = 'deleting'
+FOR UPDATE SKIP LOCKED;
+```
+
+Delete the S3 object, then, in the same transaction:
+
+<!-- sql:remove -->
+```sql
+DELETE FROM tape_objects
+WHERE tenant_id = :'tenant' AND project_id = :'project'
+  AND envelope_sha256 = decode(:'sha', 'hex') AND state = 'deleting';
+```
+
+An upload of the same bytes waits on that lock and then inserts a fresh row. The lock is only as
+good as the database session: keep `idle_in_transaction_session_timeout` above the S3 client's
+total timeout. A session lost while the S3 delete is in flight still releases the lock early; that
+window is not closed.
 
 The grace period alone does not make this safe. A foreign-key check locks the referenced row in a
 way that does not block an update of `state`, so a commit that only inserts a reference to an old
@@ -524,7 +574,9 @@ RETURNING state;
 
 Run it in its own transaction before copying the object (so every copied object has a row), then
 again in the transaction that inserts the references. Tested with two concurrent sessions: with the
-touch the object stays `live`; without it the sweep marked a referenced object `deleting`.
+touch the object stays `live`; without it the sweep marked a referenced object `deleting`. Also
+tested: while one session holds the claim a second gets no row, and a touch waits and then returns
+`live` for a new row. No S3 was involved.
 
 ## 10. Upload protocol
 
@@ -532,6 +584,7 @@ touch the object stays `live`; without it the sweep marked a referenced object `
 *direct* branches, with no sessions, spawn edges or causal edges (`bundle.py`). The **client**
 opens it and sends a JSON manifest plus the raw envelopes, which `TapeStore.raw_tape_row` and
 `raw_branch_rows` already return byte for byte. The server never opens a customer's SQLite file.
+The manifest has top-level `runs` and `branches` arrays.
 
 | Manifest entry | Source | Becomes |
 |---|---|---|
@@ -540,8 +593,11 @@ opens it and sends a JSON manifest plus the raw envelopes, which `TapeStore.raw_
 | sessions, spawn edges, causal edges (optional) | not in a bundle today; needs new export code | same-named tables |
 | outcome, outcome source (optional) | the SDK | `runs.outcome` |
 
-1. `POST /uploads` with an idempotency key and the manifest. Returns presigned staging PUTs for
-   every listed envelope. The same key with a different manifest returns 422.
+1. `POST /uploads` with an idempotency key and the manifest. A declared size over the envelope cap
+   (section 11) rejects the manifest with 413. Returns presigned staging PUTs for every listed
+   envelope, each signing `Content-Length` and the sha256 checksum header from the manifest: a
+   plain presigned PUT does not limit size, and would let an ingest key fill staging. (Not tested
+   against S3.) The same key with a different manifest returns 422.
 2. `PUT` each envelope. Resume granularity is one envelope; no multipart at a 64 MiB cap.
 3. `GET /uploads/{id}` lists what is still missing, to resume.
 4. `POST /uploads/{id}/commit` validates everything, then commits all rows in **one** Postgres
@@ -550,8 +606,9 @@ opens it and sends a JSON manifest plus the raw envelopes, which `TapeStore.raw_
 
 An upload to an existing `run_id`:
 
-| Case | Result |
+| Case (first match wins) | Result |
 |---|---|
+| run exists and its live tape has expired (`stored_sha256` is NULL), replace not asked | 410 `tape_expired`, saying whether the `envelope_sha256` matches |
 | same `envelope_sha256` | 200, no-op |
 | decoded `Tape` equal (`==`), for example an older format version | 200, keep the first |
 | same digest, different metadata | 409 `metadata_conflict` |
@@ -565,9 +622,12 @@ and must match.
 
 ## 11. Untrusted input
 
-Decoding has **no size limit** today (`tape.py`). A 7,086-byte envelope decodes to 200 MiB, about
-29,600:1. Passing `max_output_size` to `ZstdDecompressor.decompress` does not help: it is ignored
-when the frame declares its size. A bounded decoder is a prerequisite and does not exist.
+`Tape.from_bytes` and `Tape.load` refuse a tape whose frames declare more than 2 GiB in total
+(`MAX_DECODED_TAPE_BYTES`, `constants.py`) before decompressing any, and a frame that declares no
+size. That default stops unbounded expansion but is generous: a 7,086-byte envelope still decodes
+to 200 MiB, about 29,600:1. The service passes `max_decoded_bytes=` with the cap below, which wins
+over the `TRACEFORK_MAX_DECODED_TAPE_BYTES` environment variable. (Passing `max_output_size` to
+`ZstdDecompressor.decompress` would not help: it is ignored when the frame declares its size.)
 
 Proposed caps (not measured against real traffic):
 
@@ -579,9 +639,8 @@ Proposed caps (not measured against real traffic):
 | Exchanges per tape | 10,000 |
 | Branches per upload | 1,000 |
 
-- Require the magic (no legacy header-less JSON), check the version and header length first, then
-  reject any frame whose declared size is missing or exceeds the remaining budget.
-- Stream-decompress with a running counter and a capped window size.
+- Require the magic (no legacy header-less JSON), and check the version and header length before
+  calling the decoder.
 - Decode in a memory-limited worker with no network.
 - Reject request URLs carrying userinfo or a query: `bare_url` strips them when a tape is
   recorded, but a hand-built envelope need not.
@@ -665,7 +724,8 @@ published 2026-12-14 (`AmazonS3`), 2026-12-16 (`AWSDataTransfer`), 2026-12-18 (`
 
 **Prerequisites**
 
-- A bounded tape decoder (section 11).
+- The limits of section 11 that the decoder does not enforce (envelope, header, exchange and branch
+  counts).
 - An outcome, and per-exchange timestamps, in the manifest or a later tape version.
 - Export of sessions, spawn edges and causal edges.
 
