@@ -330,6 +330,14 @@ The product lives in `src/tracefork/`:
   into `transport.py`'s record branch via a keyword-only `on_exchange` hook (never
   fired on replay or the async ordered-release/chaos path) and into
   `Recorder`/`AsyncRecorder` via `checkpoint_path=`.
+- `production.py` — EXPERIMENTAL (not in `__all__`) opt-in, fail-open production recorder;
+  `docs/production-sdk-contract.md` is its contract. `ProductionSDK.run(client)` copies the
+  client and tees the host's OWN transports (keeping retries, headers, streaming); a spool
+  thread redacts, then writes via `CheckpointWriter` and one `<run_id>.run` file; an export
+  thread calls an `Exporter` (`DirectoryExporter`). Built from `Recorder`'s parts, not on
+  `Recorder`, which is unchanged; never patches `uuid.uuid4`. `replay_capability()` reads the
+  `replay_loss` provenance key (never in `digest()`). Its threads must never use
+  `time.monotonic`/`time.sleep`. `scripts/bench_production_overhead.py` measures overhead.
 - `live.py` — `tail_checkpoint(path, since_seq=, poll_interval=, max_polls=)` is the async
   generator `server.py`'s `GET /api/checkpoint/tail` actually streams (the endpoint 403s any
   `path` outside an operator-allowlisted directory — `checkpoint.py`'s

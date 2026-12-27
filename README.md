@@ -514,6 +514,11 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   in `TRACEFORK_ALLOW_PLUGINS`). See
   [`docs/plugin-api.md`](https://github.com/pratik916/tracefork/blob/main/docs/plugin-api.md).
 
+- **Production recording (experimental)** — `tracefork.production` is an opt-in wrapper that
+  fails open: sampled, redacted before disk, spooled locally and exported in the background.
+  There is no hosted backend. See
+  [`docs/production-sdk-contract.md`](https://github.com/pratik916/tracefork/blob/main/docs/production-sdk-contract.md).
+
 ## Layout
 
 ```
@@ -524,6 +529,7 @@ src/tracefork/        transport, tape, nondet, recorder, replay, matcher, redact
                       proxy, bedrock_transport, eventstream, boundary_guard, plugins,
                       session_* (ops, replay, cost, chaos), cross_tape_blame, locate, query,
                       joint_blame (two-tape prototype), joint_validate,
+                      production (experimental fail-open recorder),
                       cli, adapters/, providers/ (and more -- see the directory)
 src/tracefork_spike/  the original bit-exact record/replay spike
 web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, and a
@@ -532,7 +538,7 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike and
-                      cross-tape blame spec, release receipts
+                      cross-tape blame spec, production SDK contract, release receipts
 tests/                3313 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```

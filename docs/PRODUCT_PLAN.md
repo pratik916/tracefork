@@ -172,6 +172,7 @@ Ship one complete turn of the loop, then widen it.
    `gen_ai.*` ingest as the wire format.
 3. Specify the production SDK contract (fail-open, async batched export, edge sampling,
    pre-send redaction), reusing `Recorder` and the transport seam.
+   A contract and an experimental prototype: [`production-sdk-contract.md`](production-sdk-contract.md).
 
 ---
 
