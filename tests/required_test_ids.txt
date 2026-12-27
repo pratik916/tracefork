@@ -135,3 +135,16 @@ tests.test_fork_draws::test_concurrent_forks_each_get_their_own_draws
 # fails when the engine is broken.
 tests.test_joint_blame::test_every_planted_cause_is_credited_and_nothing_else
 tests.test_joint_blame::test_validation_fails_when_the_engine_is_broken
+
+# Production SDK contract (#58): host parity, fail-open, redaction before disk,
+# honest replay capability, crash and fork safety.
+tests.test_production::test_host_parity_sync
+tests.test_production::test_host_parity_async
+tests.test_production::test_fail_open
+tests.test_production::test_a_hung_exporter_never_blocks_the_host
+tests.test_production::test_redelivery_is_idempotent
+tests.test_production::test_a_secret_never_reaches_disk
+tests.test_production::test_an_unredacted_run_is_unverified_and_replays
+tests.test_production::test_lost_reasons
+tests.test_production::test_a_killed_process_is_recovered_and_a_live_one_is_left_alone
+tests.test_production::test_fork_safety
