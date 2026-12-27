@@ -89,7 +89,10 @@ SANCTIONED_CALL_SITES: dict[str, tuple[str, ...]] = {
     "time.monotonic": ("sandbox.py",),
     # The confined child starts one watcher for its parent's death, before the
     # agent (and any tape-relevant draw) exists.
-    "threading.Thread.start": ("_sandbox_child.py",),
+    # production.py starts its spool and export threads, which never run agent
+    # code. (The scan matches the `Thread.start` spelling only, so this entry
+    # declares the site more than it silences it.)
+    "threading.Thread.start": ("_sandbox_child.py", "production.py"),
 }
 
 

@@ -105,6 +105,7 @@ import contextvars
 import datetime
 import hashlib
 import inspect
+import itertools
 import json
 import os
 import random
@@ -294,7 +295,7 @@ class RecordingNondet:
         # time, before Recorder.__enter__ patches uuid.uuid4 (datetime and
         # random are not patched by Recorder; capturing them is harmless).
         self._real_now = datetime.datetime.now
-        self._real_uuid4 = uuid.uuid4
+        self._real_uuid4 = _current_uuid4()
         self._real_random = random.random
         self._max_read_file_bytes = max_read_file_bytes
         # Applied only to the bytes about to be STORED (get_env's value half,
@@ -454,8 +455,67 @@ def replay_nondet(draws: list[tuple[str, str]], provenance: Mapping[str, str]) -
     )
 
 
+#: The installed patches, oldest first. `uuid.uuid4` is one dispatcher over this
+#: list, not a chain of wrappers, so a restored patch leaves nothing behind.
+_ACTIVE: tuple[UuidPatch, ...] = ()
+_INSTALLS = itertools.count()
+#: A draw made on behalf of the patch numbered n may only reach patches below n.
+_BELOW: contextvars.ContextVar[int] = contextvars.ContextVar("uuid_below", default=sys.maxsize)
+#: module -> the `uuid4` it held before the first patch rebound it
+_REBOUND: dict[ModuleType, Callable[[], uuid.UUID]] = {}
+
+
+def _dispatcher(base: Callable[[], uuid.UUID]) -> Callable[[], uuid.UUID]:
+    """The newest patch that applies handles the draw, else `base` does."""
+
+    def _patched_uuid4() -> uuid.UUID:
+        below = _BELOW.get()
+        for patch in reversed(_ACTIVE):
+            nondet = patch._nondet
+            if nondet is None or patch._number >= below:
+                continue
+            if patch._scoped and patch not in _SCOPE.get():
+                continue
+            if getattr(nondet, "sdk_ids_excluded", False) and _is_sdk_idempotency_key(
+                _caller_frame()
+            ):
+                continue
+            return uuid.UUID(nondet.new_uuid_hex())
+        return base()
+
+    _patched_uuid4._tracefork = (_patched_uuid4, base)  # type: ignore[attr-defined]
+    return _patched_uuid4
+
+
+def _dispatcher_base(fn: Any) -> Callable[[], uuid.UUID] | None:
+    """What our dispatcher `fn` stands in for, or `None` if `fn` is not ours. The
+    mark names its owner: a mock has every attribute, and `functools.wraps`
+    copies ours onto the host's own wrapper."""
+    mark = getattr(fn, "_tracefork", None)
+    return mark[1] if type(mark) is tuple and mark[0] is fn else None
+
+
+def _current_uuid4() -> Callable[[], uuid.UUID]:
+    """`uuid.uuid4` as a source captures it: whatever it draws through this stops
+    at the patches installed by now, so a nested recorder also logs to the outer
+    one and never to itself."""
+    fn = uuid.uuid4
+    if fn is _REAL_UUID4:
+        return fn
+    number = next(_INSTALLS)
+
+    def _captured_uuid4() -> uuid.UUID:
+        token = _BELOW.set(min(_BELOW.get(), number))
+        try:
+            return fn()
+        finally:
+            _BELOW.reset(token)
+
+    return _captured_uuid4
+
+
 def _caller_frame() -> FrameType:
-    """The nearest frame outside this module, past any nested `UuidPatch`."""
+    """The nearest frame outside this module, past any nested draw."""
     frame = sys._getframe(1)
     while frame.f_globals is globals() and frame.f_back is not None:
         frame = frame.f_back
@@ -470,23 +530,14 @@ def _is_sdk_idempotency_key(frame: FrameType) -> bool:
     ).endswith("._base_client")
 
 
-def _unpatched(fn: Callable[[], uuid.UUID]) -> Callable[[], uuid.UUID]:
-    """Skip patches that were already restored, so out-of-order restores still
-    end at a live function."""
-    patch: UuidPatch | None = getattr(fn, "tracefork_patch", None)
-    while patch is not None and not patch._active:
-        fn = patch._orig
-        patch = getattr(fn, "tracefork_patch", None)
-    return fn
-
-
 class UuidPatch:
     """Route ``uuid.uuid4`` through a ``NondetSource`` until ``restore``.
 
     Agents and frameworks call ``uuid.uuid4()`` directly (run ids, message ids)
     and never read a ``NondetSource``; record and replay both need those draws
     on the tape or request bytes diverge. A no-op until ``install``, and always
-    reversible; a restored patch passes through to the function it replaced.
+    reversible, in any order: the newest installed patch handles a draw, and
+    restoring the last one puts back the function the first one replaced.
 
     ``packages`` names packages whose loaded modules did ``from uuid import
     uuid4``; their reference is rebound too. ``nondet=None`` only rebinds them,
@@ -502,80 +553,66 @@ class UuidPatch:
     ) -> None:
         self._nondet = nondet
         self._scoped = scoped
-        self._token: contextvars.Token[tuple[Any, ...]] | None = None
         self._packages = packages
-        self._active = False
-        self._orig: Callable[[], uuid.UUID] = _REAL_UUID4
-        self._patched: Callable[[], uuid.UUID] = _REAL_UUID4
-        self._rebound: list[tuple[ModuleType, Callable[[], uuid.UUID]]] = []
+        self._number = -1
+        self._rebound: list[ModuleType] = []
 
     @staticmethod
     def logging_to(draws: list[tuple[str, str]]) -> bool:
         """Whether an installed patch already logs ``uuid4`` calls to ``draws``."""
-        patch: UuidPatch | None = getattr(uuid.uuid4, "tracefork_patch", None)
-        while patch is not None:
-            if patch._active and getattr(patch._nondet, "draws", None) is draws:
-                return True
-            patch = getattr(patch._orig, "tracefork_patch", None)
-        return False
+        return any(getattr(patch._nondet, "draws", None) is draws for patch in _ACTIVE)
 
     def install(self) -> None:
         with _PATCH_LOCK:
             self._install()
 
     def _install(self) -> None:
-        if self._active:
+        global _ACTIVE
+        if self in _ACTIVE:
             return
         if self._scoped:
-            self._token = _SCOPE.set((*_SCOPE.get(), self))
-        orig = self._orig = uuid.uuid4
-        self._active = True
-        nondet = self._nondet
-        if nondet is None:
-            self._patched = orig
-        else:
-            excluded = getattr(nondet, "sdk_ids_excluded", False)
-
-            def _patched_uuid4() -> uuid.UUID:
-                if not self._active or (self._scoped and self not in _SCOPE.get()):
-                    return orig()
-                if excluded and _is_sdk_idempotency_key(_caller_frame()):
-                    return orig()
-                return uuid.UUID(nondet.new_uuid_hex())
-
-            _patched_uuid4.tracefork_patch = self  # type: ignore[attr-defined]
-            self._patched = uuid.uuid4 = _patched_uuid4
+            _SCOPE.set((*_SCOPE.get(), self))
+        self._number = next(_INSTALLS)
+        _ACTIVE = (*_ACTIVE, self)
+        if self._nondet is not None and _dispatcher_base(uuid.uuid4) is None:
+            uuid.uuid4 = _dispatcher(uuid.uuid4)
 
         if not self._packages:
             return
+        target = uuid.uuid4
         prefixes = tuple(f"{name}." for name in self._packages)
         for name, module in list(sys.modules.items()):
             if not f"{name}.".startswith(prefixes):
                 continue
             current = getattr(module, "__dict__", {}).get("uuid4")
             if current is not None and (
-                current is orig or current is _REAL_UUID4 or hasattr(current, "tracefork_patch")
+                current is target or current is _REAL_UUID4 or _dispatcher_base(current)
             ):
-                self._rebound.append((module, current))
-                module.__dict__["uuid4"] = self._patched
+                _REBOUND.setdefault(module, current)
+                self._rebound.append(module)
+                module.__dict__["uuid4"] = target
 
     def restore(self) -> None:
         with _PATCH_LOCK:
             self._restore()
 
     def _restore(self) -> None:
-        if not self._active:
+        global _ACTIVE
+        if self not in _ACTIVE:
             return
-        self._active = False
-        if self._token is not None:
-            _SCOPE.reset(self._token)
-            self._token = None
-        for module, previous in self._rebound:
-            if module.__dict__.get("uuid4") is self._patched:
-                module.__dict__["uuid4"] = _unpatched(previous)
+        _ACTIVE = tuple(patch for patch in _ACTIVE if patch is not self)
+        if self._scoped:
+            _SCOPE.set(tuple(patch for patch in _SCOPE.get() if patch is not self))
+        for module in self._rebound:
+            if any(module in patch._rebound for patch in _ACTIVE):
+                continue
+            original = _REBOUND.pop(module, None)
+            current = module.__dict__.get("uuid4")
+            if original is not None and _dispatcher_base(current):
+                module.__dict__["uuid4"] = original
         self._rebound = []
-        if self._nondet is not None and uuid.uuid4 is self._patched:
-            uuid.uuid4 = _unpatched(self._orig)
+        if all(patch._nondet is None for patch in _ACTIVE):
+            uuid.uuid4 = _dispatcher_base(uuid.uuid4) or uuid.uuid4
 
 
 class DriftingNondet(RecordingNondet):

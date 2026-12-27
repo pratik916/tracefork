@@ -29,6 +29,13 @@ today (Python doesn't enforce `__all__`) but is not covered:
   minor release carrying a `DeprecationWarning` (see §5) and a `CHANGELOG.md` note under a
   `Deprecated` heading.
 
+### Experimental: the production SDK
+
+`tracefork.production` (`ProductionSDK`, `DirectoryExporter`, the `Exporter` protocol) is
+importable but not in `tracefork.__all__`, and carries no stability promise: any release may
+change it, its spool layout included. See
+[`production-sdk-contract.md`](production-sdk-contract.md).
+
 ### Explicitly internal: the test-scaffolding modules
 
 These modules exist to build offline, deterministic test fixtures and self-validation runs.

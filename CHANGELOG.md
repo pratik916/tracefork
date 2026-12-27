@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An experimental, opt-in production recorder (`tracefork.production`) with a written contract
+  (`docs/production-sdk-contract.md`): fail-open, sampled, redacted before disk, spooled locally
+  and exported in the background. No hosted backend. (#58)
+- A design for the hosted data model (`docs/hosted-data-model.md`); no hosted code. (#59)
+- An offline comparison with AgentReplay and agent-replay (`docs/comparison.md`,
+  `examples/comparison/`), and re-verified competitor claims in the product plan. (#61)
 - An opt-in OS sandbox for forks (`--sandbox` on `fork`, `coalition-fork` and `session fork`, or
   `ForkEngine.fork(sandbox=)`): the agent runs in a child process under macOS Seatbelt or Linux
   Landlock plus seccomp, with no network and no credentials. The parent makes the model calls and
@@ -52,6 +58,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Sandboxed forks on macOS can no longer replace their writable directory with a link, which could
+  have misdirected a later cleanup. The command also warns about anything it could not list.
+- Loading a tape is capped at 2 GiB decompressed (`TapeTooLargeError`; raise it with
+  `max_decoded_bytes=` or `TRACEFORK_MAX_DECODED_TAPE_BYTES`).
+- `save_tape` and `save_branch` warn (`TapeMetadataWarning`) when a save with the same digest
+  differs in metadata that is not written.
+- Content redaction honours `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`; if the older variable is
+  also set, both must ask for capture.
+- Many overlapping recorders no longer make the host's `uuid.uuid4()` raise `RecursionError`.
 - `replay` and `verify` report a refused extra request as a divergence even when the agent hides
   the error. `fingerprints_match` is now computed from the requests made and responses served, so
   it can differ from `bit_exact`; a mismatch never badges green. (#70)

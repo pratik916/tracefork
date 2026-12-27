@@ -1,0 +1,235 @@
+version: 0.2.0
+## record
+$ python3 emit_events.py | agent-replay record
+model calls 3
+│   Events applied:  5         │
+│   Total steps:  3            │
+│   Warnings:  0               │
+rc=0
+$ python3 emit_events.py --drift | agent-replay record
+model calls 3
+│   Events applied:  5         │
+│   Total steps:  3            │
+│   Warnings:  0               │
+rc=0
+$ agent-replay list
+
+  2 trace(s) found
+
+┌───────┬────────┬─────────────┬───────┬──────────┬────────┬──────────┐
+│ ID    │ Agent  │ Status      │ Steps │ Duration │ Tokens │ Started  │
+├───────┼────────┼─────────────┼───────┼──────────┼────────┼──────────┤
+│ drift │ refund │ ✔ COMPLETED │ 3     │ 1ms      │ -      │ just now │
+├───────┼────────┼─────────────┼───────┼──────────┼────────┼──────────┤
+│ base  │ refund │ ✔ COMPLETED │ 3     │ 2ms      │ -      │ just now │
+└───────┴────────┴─────────────┴───────┴──────────┴────────┴──────────┘
+
+rc=0
+## replay
+$ agent-replay replay base --speed 0
+
+╭─────────────────────────────────────────╮
+│                                         │
+│   Agent:     refund                     │
+│   Trace ID:  base                       │
+│   Status:    ✔ COMPLETED               │
+│   Trigger:   manual                     │
+│   Duration:  2ms                        │
+│   Started:   2026-12-27T00:05:11.532Z   │
+│   Ended:     2026-12-27T00:05:11.534Z   │
+│   Source:    record:native              │
+│                                         │
+╰─────────────────────────────────────────╯
+
+  Replaying steps 1-3 (instant)
+
+- Waiting for LLM...
+✔  1  🤖 LLM Call  "ask-1"
+       Output: {"text":"Order 1042 was delivered 45 days ago."}
+- Waiting for LLM...
+✔  2  🤖 LLM Call  "ask-2"
+       Output: {"text":"The refund window is 30 days."}
+- Waiting for LLM...
+✔  3  🤖 LLM Call  "ask-3"
+       Output: {"text":"REFUND DENIED"}
+
+────────────────────────────────────────────────────────────────────────────────
+
+  Replay complete: 3 steps
+
+rc=0
+## drifted prompt, step 2 reported as llm_call
+$ agent-replay diff base drift --compact
+
+╭─────── Trace Diff Summary ───────╮
+│                                  │
+│   Left trace:  refund (base)     │
+│   Right trace:  refund (drift)   │
+│   Left steps:  3                 │
+│   Right steps:  3                │
+│   Differences:  2                │
+│   Divergence at:  Step 2         │
+│                                  │
+╰──────────────────────────────────╯
+
+rc=0
+$ agent-replay export base --format golden --output /tmp/golden.json
+- Exporting as GOLDEN...
+✔ Exported 1 trace(s) to /tmp/golden.json
+rc=0
+$ agent-replay check --golden /tmp/golden.json --trace drift
+
+  Golden regression check
+
+  ✔ drift refund — pass
+
+  1 passed, 0 regressed, 0 unmatched
+
+rc=0
+## drifted prompt, step 2 reported as tool_call
+$ python3 emit_events.py --tool-call | agent-replay record
+model calls 3
+│   Events applied:  5         │
+│   Total steps:  3            │
+│   Warnings:  0               │
+rc=0
+$ python3 emit_events.py --tool-call --drift | agent-replay record
+model calls 3
+│   Events applied:  5         │
+│   Total steps:  3            │
+│   Warnings:  0               │
+rc=0
+$ agent-replay export base-tool --format golden --output /tmp/golden-tool.json
+- Exporting as GOLDEN...
+✔ Exported 1 trace(s) to /tmp/golden-tool.json
+rc=0
+$ agent-replay check --golden /tmp/golden-tool.json --trace drift-tool
+
+  Golden regression check
+
+  ✘ drift-tool refund-tool — REGRESSED
+      tool_inputs @step 2: golden ...e":"user","content":"Step 2: quote the refund policy."}]} → got ...","content":"Step 2: quote the refund policy briefly."}]}
+
+  0 passed, 1 regressed, 0 unmatched
+
+rc=1
+## fork
+$ agent-replay fork base --from-step 1 --tag what-if
+- Forking trace base at step 1...
+✔ Forked trace successfully.
+
+╭──────────── Fork Result ────────────╮
+│                                     │
+│   Original trace:  base             │
+│   Forked trace:  trc_vBJ5QWeXsN5r   │
+│   Forked from step:  1              │
+│   Steps copied:  1                  │
+│   Tag:  what-if                     │
+│                                     │
+╰─────────────────────────────────────╯
+
+  View the fork: agent-replay show trc_vBJ5
+  Compare:       agent-replay diff base trc_vBJ5
+
+rc=0
+$ agent-replay show trc_vBJ5QWeXsN5r --steps-only
+
+  Steps
+
+  ┌─  1  🤖 LLM Call  "ask-1"
+         Model: claude-sonnet-4-6
+         Input: {"messages":[{"role":"user","content":"Step 1: look up the order."}]}
+         Output: {"text":"Order 1042 was delivered 45 days ago."}
+
+rc=0
+## the documented manual workflow: re-run the agent and record onto the fork
+$ python3 emit_events.py --resume trc_vBJ5QWeXsN5r | agent-replay record
+model calls 1
+│   Events applied:  3         │
+│   Total steps:  2            │
+│   Warnings:  0               │
+rc=0
+$ agent-replay diff base trc_vBJ5QWeXsN5r --compact
+
+╭────────── Trace Diff Summary ───────────╮
+│                                         │
+│   Left trace:  refund (base)            │
+│   Right trace:  refund (trc_vBJ5QWeX)   │
+│   Left steps:  3                        │
+│   Right steps:  3                       │
+│   Differences:  4                       │
+│   Divergence at:  Step 2                │
+│                                         │
+╰─────────────────────────────────────────╯
+
+rc=0
+$ agent-replay show trc_vBJ5QWeXsN5r --steps-only
+
+  Steps
+
+  ┌─  1  🤖 LLM Call  "ask-1"
+  │      Model: claude-sonnet-4-6
+  │      Input: {"messages":[{"role":"user","content":"Step 1: look up the order."}]}
+  │      Output: {"text":"Order 1042 was delivered 45 days ago."}
+  │
+  ├─  2  🤖 LLM Call  "ask-2"
+  │      Model: claude-sonnet-4-6
+  │      Input: {"messages":[{"role":"user","content":"Step 1: look up the order."},{"role":"assistant"...
+  │      Output: {"text":"The refund window is 90 days."}
+  │
+  └─  3  🤖 LLM Call  "ask-3"
+         Model: claude-sonnet-4-6
+         Input: {"messages":[{"role":"user","content":"Step 1: look up the order."},{"role":"assistant"...
+         Output: {"text":"REFUND APPROVED"}
+
+rc=0
+## cause attribution
+$ agent-replay why base --step 3
+
+  Why step 3? — causal chain (3 steps)
+
+    #3 🤖 LLM Call "ask-3"
+    │
+  ← #2 🤖 LLM Call "ask-2" (caused by)
+    │
+  ← #1 🤖 LLM Call "ask-1" (caused by)
+
+  Chain terminates at step 1 ("ask-1").
+
+rc=0
+$ agent-replay eval base --preset ai-root-cause
+  No AI provider configured.
+  Set an API key: agent-replay config set ai.api_keys.anthropic <key>
+  Or set env var: ANTHROPIC_API_KEY, GOOGLE_API_KEY, or OPENAI_API_KEY
+rc=1
+## edit a stored response
+rows matched: 1
+$ agent-replay show base --steps-only
+
+  Steps
+
+  ┌─  1  🤖 LLM Call  "ask-1"
+  │      Model: claude-sonnet-4-6
+  │      Input: {"messages":[{"role":"user","content":"Step 1: look up the order."}]}
+  │      Output: {"text":"Order 1042 was delivered 45 days ago."}
+  │
+  ├─  2  🤖 LLM Call  "ask-2"
+  │      Model: claude-sonnet-4-6
+  │      Input: {"messages":[{"role":"user","content":"Step 1: look up the order."},{"role":"assistant"...
+  │      Output: {"text":"The refund window is 30 days."}
+  │
+  └─  3  🤖 LLM Call  "ask-3"
+         Model: claude-sonnet-4-6
+         Input: {"messages":[{"role":"user","content":"Step 1: look up the order."},{"role":"assistant"...
+         Output: {"text":"REFUND APPROVED"}
+
+rc=0
+$ agent-replay check --golden /tmp/golden.json --trace base
+
+  Golden regression check
+
+  ✔ base refund — pass
+
+  1 passed, 0 regressed, 0 unmatched
+
+rc=0

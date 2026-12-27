@@ -4,9 +4,13 @@ tests/test_spike0.py's pattern, for the production package)."""
 
 from __future__ import annotations
 
+import functools
 import random
+import sys
 import threading
+import types
 import uuid
+from unittest import mock
 
 import anthropic
 import httpx2
@@ -189,3 +193,121 @@ def test_scoped_uuid_patches_restored_out_of_order_end_at_the_real_uuid4():
     first.restore()
     second.restore()
     assert uuid.uuid4 is real
+
+
+# ── overlapping UuidPatch installs ───────────────────────────────────────────
+
+
+def test_overlapping_patches_restored_out_of_order_do_not_chain():
+    real = uuid.uuid4
+    previous = None
+    for _ in range(1200):  # each recorder outlives the start of the next one
+        source = RecordingNondet()
+        patch = UuidPatch(source)
+        patch.install()
+        if previous is not None:
+            previous.restore()
+        previous = patch
+    try:
+        drawn = uuid.uuid4()
+        assert source.draws == [("uuid", drawn.hex)]
+        assert uuid.UUID(source.new_uuid_hex())  # a direct draw goes no deeper either
+    finally:
+        previous.restore()
+    assert uuid.uuid4 is real
+
+
+def test_a_nested_recorder_logs_to_both_tapes_once():
+    outer = RecordingNondet()
+    outer_patch = UuidPatch(outer)
+    outer_patch.install()
+    try:
+        inner = RecordingNondet()
+        inner_patch = UuidPatch(inner)
+        inner_patch.install()
+        try:
+            patched = uuid.uuid4().hex
+            direct = inner.new_uuid_hex()
+        finally:
+            inner_patch.restore()
+    finally:
+        outer_patch.restore()
+    assert inner.draws == [("uuid", patched), ("uuid", direct)]
+    assert outer.draws == inner.draws
+
+
+def test_restoring_an_older_scoped_patch_leaves_the_newer_one_routing():
+    first, second = RecordingNondet(), RecordingNondet()
+    patches = UuidPatch(first, scoped=True), UuidPatch(second, scoped=True)
+    for patch in patches:
+        patch.install()
+    patches[0].restore()
+    try:
+        drawn = uuid.uuid4()
+    finally:
+        patches[1].restore()
+    assert second.draws == [("uuid", drawn.hex)]
+    assert first.draws == []
+
+
+def test_a_rebound_package_follows_the_patches_left_installed(monkeypatch):
+    real = uuid.uuid4
+    module = types.ModuleType("fakepkg.ids")
+    module.uuid4 = real
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    first, second = RecordingNondet(), RecordingNondet()
+    patches = [UuidPatch(source, packages=("fakepkg",)) for source in (first, second)]
+    for patch in patches:
+        patch.install()
+    patches[0].restore()  # the older one first
+    try:
+        drawn = module.uuid4()
+    finally:
+        patches[1].restore()
+    assert second.draws == [("uuid", drawn.hex)]
+    assert module.uuid4 is real
+
+
+def test_a_mocked_uuid4_is_recorded_and_put_back():
+    """`mock.patch("uuid.uuid4")` is how many test suites fix their ids."""
+    fixed = uuid.UUID(int=7)
+    with mock.patch("uuid.uuid4", return_value=fixed) as host:
+        nondet = RecordingNondet()
+        patch = UuidPatch(nondet)
+        patch.install()
+        try:
+            assert uuid.uuid4() == fixed
+        finally:
+            patch.restore()
+        assert uuid.uuid4 is host
+        assert uuid.uuid4() == fixed
+    assert nondet.draws == [("uuid", fixed.hex)]
+
+
+def test_a_host_wrapper_added_during_a_recording_survives_it():
+    real = uuid.uuid4
+    nondet = RecordingNondet()
+    patch = UuidPatch(nondet)
+    patch.install()
+    inner = uuid.uuid4
+
+    @functools.wraps(inner)
+    def host_wrapper():
+        return inner()
+
+    uuid.uuid4 = host_wrapper
+    try:
+        patch.restore()
+        assert uuid.uuid4 is host_wrapper
+        assert isinstance(uuid.uuid4(), uuid.UUID)
+        assert nondet.draws == []
+        again = RecordingNondet()
+        second = UuidPatch(again)
+        second.install()
+        try:
+            uuid.uuid4()
+        finally:
+            second.restore()
+        assert len(again.draws) == 1
+    finally:
+        uuid.uuid4 = real

@@ -1,0 +1,9 @@
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+COPY whl/ /tmp/whl/
+RUN python -m venv /opt/tf && /opt/tf/bin/pip -q install anthropic==2.25.0 /tmp/whl/*.whl
+COPY agentreplay /src
+RUN python -m venv /opt/ar && /opt/ar/bin/pip -q install anthropic==2.25.0 "/src[anthropic]" \
+    && ln -s /opt/ar/bin/agentreplay /usr/local/bin/agentreplay
+COPY scn/ /scn/
+WORKDIR /scn
+USER nobody

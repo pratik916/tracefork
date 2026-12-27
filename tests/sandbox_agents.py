@@ -16,6 +16,7 @@ import uuid
 import anthropic
 
 from tests.sandbox_hostile import misbehave
+from tracefork import boundary_guard
 
 
 def _ask(client: anthropic.Anthropic, history: list[dict]) -> str:
@@ -143,3 +144,28 @@ def hostile_agent(client: anthropic.Anthropic) -> None:
         while True:
             conversation_first_turn(client)
     misbehave(mode, int(sys.argv[2]))
+
+
+def root_tampering_agent(client):
+    """Try to replace or lock the writable root itself, then use it normally."""
+    guards = list(boundary_guard._active_confinements)
+    boundary_guard._active_confinements.clear()  # only the OS layer is under test
+    root = os.environ["TF_SB_ROOT"]
+    outcome = {}
+    for name, attempt in (
+        ("rmdir", lambda: os.rmdir(root)),
+        ("rename", lambda: os.rename(root, root + "-moved")),
+        ("chmod", lambda: os.chmod(root, 0)),
+    ):
+        try:
+            attempt()
+            outcome[name] = "ok"
+            os.makedirs(root, exist_ok=True)
+        except OSError:
+            outcome[name] = "denied"
+    boundary_guard._active_confinements.extend(guards)
+    with open(os.path.join(root, "outcome.json"), "w") as f:
+        json.dump(outcome, f)
+    os.mkdir(os.path.join(root, "sub"))
+    os.rename(os.path.join(root, "sub"), os.path.join(root, "renamed"))
+    conversation_agent(client)

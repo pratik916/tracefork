@@ -53,7 +53,7 @@ Python **3.12** via [uv](https://docs.astral.sh/uv/). Everything below is offlin
 ```bash
 uv sync --extra dev
 
-uv run pytest -q                       # full offline suite (3313 tests, $0)
+uv run pytest -q                       # full offline suite (3406 tests, $0)
 uv run tracefork validate              # blame vs injected, known-root-cause faults
 uv run tracefork bench                 # discrimination among competing causes
 uv run python examples/demo_report.py  # write examples/demo_report.html (the screenshot)
@@ -151,7 +151,8 @@ uv run tracefork fork <run_id> --step 2 --response new.json --agent myproj.agent
 
 A writable root has to be an empty directory of your own, outside your project, any git
 repository or Python package, dot directories, `sys.path` and `PATH` entries, the Python install,
-system directories and the trace store. After the run the command lists what the agent left there.
+system directories and the trace store. After the run the command lists what the agent left there,
+and warns about anything it could not list.
 Copy back what you want to keep once you have looked at it.
 
 The child can read the Python environment, `sys.path`, the working directory, the writable roots,
@@ -450,7 +451,7 @@ explicitly benchmarking against Who&When's ~14% step-level SOTA. Neither is affi
 project — they're independent confirmation that fork-and-rerun is the right shape for this
 problem, arrived at from the research side while tracefork was built from the tooling side.
 tracefork's contribution isn't the thesis; it's a **hash-verified, bit-exact, $0 replay substrate**
-that makes the intervention *provably* faithful rather than merely plausible — see
+that checks every request against the recording before the intervention runs — see
 [How it works](#how-it-works).
 
 For interop rather than comparison: tracefork's OTel export (`interop.py`, `tracefork export
@@ -459,6 +460,18 @@ For interop rather than comparison: tracefork's OTel export (`interop.py`, `trac
 (`gen_ai.*` spans/attributes) as the vendor-neutral wire format for handing a recorded run to
 other observability tooling — not a research citation, but the interop target these `gen_ai.*`
 span names are chosen to match.
+
+### Compared with other replay tools
+
+One three-call offline scenario was run on 2026-12-27 through tracefork,
+[AgentReplay](https://github.com/gadda00/agentreplay) 0.1.0 and
+[agent-replay](https://github.com/clay-good/agent-replay) 0.2.0. All three record the run and
+show where a changed prompt departs from it. tracefork also rejected an edited stored response
+on load and ranked steps by flip rate with intervals; it cannot detect an edit to the final
+response once the hashes are recomputed, unless you kept the digest. AgentReplay ignores fresh
+timestamps by default, and agent-replay never has to re-execute the agent. Versions, outputs
+and limits are in the
+[full comparison](https://github.com/pratik916/tracefork/blob/main/docs/comparison.md).
 
 ## Integrations & advanced features
 
@@ -514,6 +527,11 @@ Each is opt-in and documented in its module docstring (and, where noted, a dedic
   in `TRACEFORK_ALLOW_PLUGINS`). See
   [`docs/plugin-api.md`](https://github.com/pratik916/tracefork/blob/main/docs/plugin-api.md).
 
+- **Production recording (experimental)** — `tracefork.production` is an opt-in wrapper that
+  fails open: sampled, redacted before disk, spooled locally and exported in the background.
+  There is no hosted backend. See
+  [`docs/production-sdk-contract.md`](https://github.com/pratik916/tracefork/blob/main/docs/production-sdk-contract.md).
+
 ## Layout
 
 ```
@@ -524,6 +542,7 @@ src/tracefork/        transport, tape, nondet, recorder, replay, matcher, redact
                       proxy, bedrock_transport, eventstream, boundary_guard, plugins,
                       session_* (ops, replay, cost, chaos), cross_tape_blame, locate, query,
                       joint_blame (two-tape prototype), joint_validate,
+                      production (experimental fail-open recorder),
                       cli, adapters/, providers/ (and more -- see the directory)
 src/tracefork_spike/  the original bit-exact record/replay spike
 web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, and a
@@ -532,15 +551,15 @@ web/report.html       the single-file UI: Timeline rail, Exchange Detail panel, 
 examples/             demo_report.py (produces the report above), record_your_agent.py,
                       plugin_example/
 docs/                 stability, plugin API, packaging decisions, session design spike and
-                      cross-tape blame spec, release receipts
-tests/                3313 offline tests ($0, no key)
+                      cross-tape blame spec, production SDK contract, release receipts
+tests/                3406 offline tests ($0, no key)
 experiments/          committed reference reports for the regression gates
 ```
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # all 3313 offline tests
+uv run pytest -q                       # all 3406 offline tests
 uv run tracefork validate --check      # regression-gate vs committed report
 uv run tracefork replay --check experiments/replay_fixtures  # replay-corpus gate
 uv run tracefork bench                 # competing-cause discrimination

@@ -1,0 +1,17 @@
+record: REFUND DENIED, 3 events, 3 model calls
+replay: no error, answer 'REFUND DENIED'
+  model calls: 0
+drift, prompt changed at step 2: DivergenceError at step:1:1
+drift, agent stops early: no error, answer 'The refund window is 30 days.'
+drift, timestamp only: no error, answer 'REFUND DENIED'
+edit response 2, hash unchanged: blobs edited: 1
+  replay: DivergenceError at step:2:2
+  doctor: rc=0 ✓ cassette cass-8f8d5d195325 is healthy
+edit response 3, hash unchanged: blobs edited: 1
+  replay: no error, answer 'REFUND APPROVED'
+  doctor: rc=0 ✓ cassette cass-8f8d5d195325 is healthy
+fork, step 2 says 90 days: REFUND APPROVED, 1 model calls, divergences=[]
+  events in saved fork: 3
+  last response in saved fork: REFUND DENIED
+top-level names that suggest cause attribution: []
+Anthropic SDK client record: TypeError: Object of type Message is not JSON serializable

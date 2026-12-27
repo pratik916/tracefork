@@ -317,22 +317,21 @@ def _require_step_in_range(tape: Tape, step: int, option: str) -> None:
         raise typer.BadParameter(f"{option} step {step} out of range [0, {n})")
 
 
-def _empty_dirs(paths: list[str]) -> list[str]:
-    """The ones a sandboxed fork accepts; what is in them later, the agent wrote."""
-    return [p for p in paths if os.path.isdir(p) and not any(os.scandir(p))]
-
-
-def _list_written_files(roots: list[str]) -> None:
+def _list_written_files(roots: dict[str, tuple[int, int]]) -> None:
     """Name what a sandboxed agent left behind, even when its fork failed."""
     from tracefork.sandbox_policy import written_files
 
-    files = written_files(roots)
+    files, problems = written_files(roots)
     if files:
         _err(f"  The agent left {len(files)} file(s). They are untrusted: check them before use.")
         for path in files[:20]:
             _err(f"    {path!r}")
         if len(files) > 20:
             _err(f"    ... and {len(files) - 20} more")
+    for problem in problems[:20]:
+        _err(f"  Warning: {problem}")
+    if len(problems) > 20:
+        _err(f"  Warning: {len(problems) - 20} more places could not be listed")
 
 
 def _exit_on_live_tail_error(exc: BaseException) -> None:
@@ -881,6 +880,7 @@ def fork(
     from tracefork.boundary_guard import ConfinementSpec
     from tracefork.confinement_diagnostics import diagnose_confinement
     from tracefork.fork import BranchSpec, ForkEngine
+    from tracefork.sandbox_policy import root_identities
 
     db = _open_store_or_exit(store)
     try:
@@ -923,7 +923,7 @@ def fork(
             else None
         )
 
-        fresh_roots = _empty_dirs(writable_root) if box else []
+        fresh_roots = root_identities(writable_root) if box else {}
         try:
             branch = ForkEngine.fork(
                 parent_tape,
@@ -1037,6 +1037,7 @@ def coalition_fork(
     from tracefork.boundary_guard import ConfinementSpec
     from tracefork.confinement_diagnostics import diagnose_confinement
     from tracefork.fork import CoalitionSpec, ForkEngine, StepIntervention
+    from tracefork.sandbox_policy import root_identities
 
     interventions = []
     for spec in intervene:
@@ -1098,7 +1099,7 @@ def coalition_fork(
             else None
         )
 
-        fresh_roots = _empty_dirs(writable_root) if box else []
+        fresh_roots = root_identities(writable_root) if box else {}
         try:
             branch = ForkEngine.fork_coalition(
                 parent_tape,
