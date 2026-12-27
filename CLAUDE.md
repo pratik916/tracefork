@@ -10,7 +10,7 @@ step, and measure causal blame with confidence intervals — the instrument itse
 validated against runs with injected, known root-cause faults.
 
 **Current state: v1 built.** All five product pillars work offline and are tested
-(3313 tests, $0): streaming-capable record/replay with drift detection, the three-phase
+(3398 tests, $0): streaming-capable record/replay with drift detection, the three-phase
 fork engine, the causal blame engine with Wilson CIs and a budget governor, the
 single-file web report/UI, and the fault-injection self-validation suite (5 fault
 classes at 1.00 top-1 precision, plus a longer competing-fault fixture that measures
@@ -30,7 +30,7 @@ live API with the user's credentials (budget-checked). Always prefix `uv run`.
 
 ```bash
 uv sync --extra dev                  # install (anthropic, zstandard, typer, fastapi, uvicorn + pytest)
-uv run pytest -q                     # full offline suite (3313 tests)
+uv run pytest -q                     # full offline suite (3398 tests)
 uv run pytest tests/test_faults.py::test_validation_runner_fingers_fault_step -q   # one test
 uv run tracefork validate            # self-validation: blame vs injected, known faults
 uv run tracefork validate --check    # regression-gate vs experiments/validation_report_committed.json
@@ -591,9 +591,8 @@ The product lives in `src/tracefork/`:
   plain reachability walk. `branches` also carries `fork.py`'s
   `parent_tape_digest`/`divergence_exchange_digest`, migrated in the SAME
   guarded `ALTER TABLE` pass as `branch_digest` (one migration, not two);
-  `save_branch` gains matching optional parameters (default `''`, every
-  existing caller — including `cli.py`'s fork command, which does not pass
-  them — unaffected). `load_branch` is the re-verification point: when a
+  `save_branch` gains matching optional parameters (default `''`; `cli.py`'s fork
+  commands and click-to-fork pass them). `load_branch` is the re-verification point: when a
   branch recorded a non-empty `parent_tape_digest`, it recomputes the parent
   tape's CURRENT digest and compares it against the stored value, raising
   `ForkPointDriftError` (hard error, never silently logged and continued) on

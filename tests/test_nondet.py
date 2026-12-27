@@ -4,11 +4,13 @@ tests/test_spike0.py's pattern, for the production package)."""
 
 from __future__ import annotations
 
+import functools
 import random
 import sys
 import threading
 import types
 import uuid
+from unittest import mock
 
 import anthropic
 import httpx2
@@ -264,3 +266,48 @@ def test_a_rebound_package_follows_the_patches_left_installed(monkeypatch):
         patches[1].restore()
     assert second.draws == [("uuid", drawn.hex)]
     assert module.uuid4 is real
+
+
+def test_a_mocked_uuid4_is_recorded_and_put_back():
+    """`mock.patch("uuid.uuid4")` is how many test suites fix their ids."""
+    fixed = uuid.UUID(int=7)
+    with mock.patch("uuid.uuid4", return_value=fixed) as host:
+        nondet = RecordingNondet()
+        patch = UuidPatch(nondet)
+        patch.install()
+        try:
+            assert uuid.uuid4() == fixed
+        finally:
+            patch.restore()
+        assert uuid.uuid4 is host
+        assert uuid.uuid4() == fixed
+    assert nondet.draws == [("uuid", fixed.hex)]
+
+
+def test_a_host_wrapper_added_during_a_recording_survives_it():
+    real = uuid.uuid4
+    nondet = RecordingNondet()
+    patch = UuidPatch(nondet)
+    patch.install()
+    inner = uuid.uuid4
+
+    @functools.wraps(inner)
+    def host_wrapper():
+        return inner()
+
+    uuid.uuid4 = host_wrapper
+    try:
+        patch.restore()
+        assert uuid.uuid4 is host_wrapper
+        assert isinstance(uuid.uuid4(), uuid.UUID)
+        assert nondet.draws == []
+        again = RecordingNondet()
+        second = UuidPatch(again)
+        second.install()
+        try:
+            uuid.uuid4()
+        finally:
+            second.restore()
+        assert len(again.draws) == 1
+    finally:
+        uuid.uuid4 = real

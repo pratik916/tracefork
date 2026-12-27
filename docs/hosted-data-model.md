@@ -392,8 +392,11 @@ write-only ingest key becomes an existence oracle.
   erasure. A held erasure request stays in `erasure_requests` and is reported to the requester,
   not dropped. Hold placement, expiry and erasure each start by locking the project row
   (`SELECT 1 FROM projects WHERE ... FOR NO KEY UPDATE`), so a pass either sees a hold or finishes
-  before it is placed. A hold does not restore what had already expired. (This lock was not
-  tested.)
+  before it is placed. An upload commit takes the same row lock in `FOR SHARE` mode before it reads
+  the tombstone, the parent version and the conflict table: commits still run in parallel, but
+  none can land inside an expiry or erasure pass and leave a branch under an expired parent, or a
+  tape under an erased run. A hold does not restore what had already expired. (These locks were
+  not tested.)
 - **Erasure** removes the versions, branches, causal edges, upload manifests, analytics rows and
   hashes of a run. A run promoted from a branch (`branch_id` used as `run_id`, `store.py`) holds
   the same content, so erasure follows it both ways: it erases every run promoted from the erased

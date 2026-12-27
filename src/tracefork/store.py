@@ -684,7 +684,8 @@ class TapeStore:
                 )
                 self._con.execute("COMMIT")
             except BaseException:
-                self._con.execute("ROLLBACK")
+                if self._con.in_transaction:  # not after a warning raised as an error
+                    self._con.execute("ROLLBACK")
                 raise
         return rid
 
@@ -838,7 +839,8 @@ class TapeStore:
                 )
                 self._con.execute("COMMIT")
             except BaseException:
-                self._con.execute("ROLLBACK")
+                if self._con.in_transaction:  # not after a warning raised as an error
+                    self._con.execute("ROLLBACK")
                 raise
         return bid
 

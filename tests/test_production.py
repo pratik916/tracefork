@@ -205,7 +205,8 @@ class Gate(Memory):
 
 
 @contextmanager
-def sdk_for(tmp_path: Path, exporter, **kwargs: object):
+def sdk_for(tmp_path: Path, exporter, *, close_s: float = 5, **kwargs: object):
+    """`close_s` is short where the exporter can never drain."""
     kwargs.setdefault("retry_base_s", 0.01)
     kwargs.setdefault("retry_max_s", 0.05)
     sdk = ProductionSDK(tmp_path / "spool", exporter, **kwargs)
@@ -214,7 +215,7 @@ def sdk_for(tmp_path: Path, exporter, **kwargs: object):
     finally:
         if isinstance(exporter, Gate):
             exporter.open.set()
-        sdk.shutdown(timeout=5)
+        sdk.shutdown(timeout=close_s)
 
 
 def ask(client, text: str = "q"):
@@ -336,7 +337,7 @@ def test_fail_open(tmp_path, monkeypatch, fault, counter):
     if fault == "setup":
         monkeypatch.setattr(production, "_wrap_client", _enospc)
     expected = ask(fake_client()).model_dump()
-    with sdk_for(tmp_path, exporter, **options) as sdk:
+    with sdk_for(tmp_path, exporter, close_s=0.5, **options) as sdk:
         with sdk.run(fake_client()) as run:
             assert ask(run.client).model_dump() == expected
             assert ask(run.client).model_dump() == expected
@@ -346,7 +347,7 @@ def test_fail_open(tmp_path, monkeypatch, fault, counter):
 
 def test_a_hung_exporter_never_blocks_the_host(tmp_path):
     gate = Gate()
-    with sdk_for(tmp_path, gate) as sdk:
+    with sdk_for(tmp_path, gate, close_s=0.1) as sdk:
         one_run(sdk)
         assert gate.entered.wait(5)
         one_run(sdk)
@@ -460,7 +461,7 @@ def test_batches_retry_and_a_poison_item_does_not_block(tmp_path):
             super().export(batch)
 
     poison = Poison()
-    with sdk_for(tmp_path, poison, batch_size=2) as sdk:
+    with sdk_for(tmp_path, poison, batch_size=2, close_s=0.1) as sdk:
         with sdk.run(fake_client(), agent_name="poison") as run:
             ask(run.client)
         for _ in range(5):
@@ -904,7 +905,7 @@ def test_an_outage_is_not_hammered(tmp_path):
             raise ConnectionError("down")
 
     down = Down()
-    with sdk_for(tmp_path, down, retry_base_s=0.5, retry_max_s=5) as sdk:
+    with sdk_for(tmp_path, down, retry_base_s=0.5, retry_max_s=5, close_s=0.1) as sdk:
         for _ in range(20):
             one_run(sdk)
             time.sleep(0.02)
@@ -925,7 +926,7 @@ def test_shutdown_keeps_its_deadline_when_the_spool_disk_hangs(tmp_path, monkeyp
 
     monkeypatch.setattr(Path, hung, stuck)
     try:
-        with sdk_for(tmp_path, Memory()) as sdk:
+        with sdk_for(tmp_path, Memory(), close_s=0.1) as sdk:
             one_run(sdk)
             if hung == "mkdir":
                 assert entered.wait(5)
@@ -1014,7 +1015,6 @@ def _zstd(data: bytes) -> bytes:
     [
         ("gzip", _gzip),
         ("deflate", zlib.compress),
-        ("gzip, gzip", lambda d: _gzip(_gzip(d))),
         ("zstd", _zstd),
     ],
 )
@@ -1099,3 +1099,35 @@ def test_export_keeps_working_while_the_host_guards_time_monotonic(tmp_path, mon
         one_run(sdk)
         assert until(lambda: exporter.items)
         monkeypatch.undo()
+
+
+@pytest.mark.parametrize("encoding", ["gzip, gzip", "gzip,deflate", "GZIP , identity, gzip"])
+def test_stacked_encodings_are_dropped_before_any_decoding(encoding, monkeypatch):
+    """An inner layer that ends early makes zlib keep all later input, which no
+    output cap can see."""
+    body = _gzip(_gzip(b"hi") + bytes(50 * 1024 * 1024))
+    monkeypatch.setattr(production.httpx2, "Response", None)  # decoding would fail loudly
+    with pytest.raises(production._TooBig):
+        production._decoded(200, httpx2.Headers({"content-encoding": encoding}), [body], 1 << 20)
+
+
+def test_a_flush_during_a_failing_export_retries_at_once(tmp_path):
+    started, fail = threading.Event(), threading.Event()
+
+    class Recovering(Memory):
+        failed = False
+
+        def export(self, batch) -> None:
+            if not self.failed:
+                started.set()
+                assert fail.wait(5)
+                self.failed = True
+                raise ConnectionError("down")
+            super().export(batch)
+
+    exporter = Recovering()
+    with sdk_for(tmp_path, exporter, retry_base_s=30, retry_max_s=30) as sdk:
+        one_run(sdk)
+        assert started.wait(5)
+        threading.Timer(0.2, fail.set).start()
+        assert sdk.flush(5)

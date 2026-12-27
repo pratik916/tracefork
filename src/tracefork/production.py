@@ -111,8 +111,12 @@ class _TooBig(ValueError):
 
 
 def _decoded(status: int, headers: httpx2.Headers, chunks: list[bytes], cap: int) -> bytes:
-    """What the host's client would read, decoded a bounded step at a time."""
-    if headers.get("content-encoding", "identity") != "identity" and not _BOUNDED_DECODERS:
+    """What the host's client would read, decoded a bounded step at a time.
+    Stacked codings are refused: an inner layer that ends early keeps all later
+    input in memory without any output to count."""
+    codings = [c.strip().lower() for c in headers.get("content-encoding", "").split(",")]
+    codings = [c for c in codings if c not in ("", "identity")]
+    if len(codings) > 1 or (codings and not _BOUNDED_DECODERS):
         raise _TooBig
     parts: list[bytes] = []
     size = 0
@@ -882,7 +886,9 @@ class ProductionSDK:
                 if not ok:
                     for path in paths:
                         if item := self._pending.get(path):
-                            delay = self._backoff(item.failed)
+                            # A flush that arrived during the attempt retries now.
+                            woken = self._kick != kick
+                            delay = 0.0 if woken else self._backoff(item.failed)
                             self._pending[path] = replace(
                                 item, failed=item.failed + 1, due=time.perf_counter() + delay
                             )

@@ -483,8 +483,16 @@ def _dispatcher(base: Callable[[], uuid.UUID]) -> Callable[[], uuid.UUID]:
             return uuid.UUID(nondet.new_uuid_hex())
         return base()
 
-    _patched_uuid4.tracefork_base = base  # type: ignore[attr-defined]
+    _patched_uuid4._tracefork = (_patched_uuid4, base)  # type: ignore[attr-defined]
     return _patched_uuid4
+
+
+def _dispatcher_base(fn: Any) -> Callable[[], uuid.UUID] | None:
+    """What our dispatcher `fn` stands in for, or `None` if `fn` is not ours. The
+    mark names its owner: a mock has every attribute, and `functools.wraps`
+    copies ours onto the host's own wrapper."""
+    mark = getattr(fn, "_tracefork", None)
+    return mark[1] if type(mark) is tuple and mark[0] is fn else None
 
 
 def _current_uuid4() -> Callable[[], uuid.UUID]:
@@ -566,7 +574,7 @@ class UuidPatch:
             _SCOPE.set((*_SCOPE.get(), self))
         self._number = next(_INSTALLS)
         _ACTIVE = (*_ACTIVE, self)
-        if self._nondet is not None and not hasattr(uuid.uuid4, "tracefork_base"):
+        if self._nondet is not None and _dispatcher_base(uuid.uuid4) is None:
             uuid.uuid4 = _dispatcher(uuid.uuid4)
 
         if not self._packages:
@@ -578,7 +586,7 @@ class UuidPatch:
                 continue
             current = getattr(module, "__dict__", {}).get("uuid4")
             if current is not None and (
-                current is target or current is _REAL_UUID4 or hasattr(current, "tracefork_base")
+                current is target or current is _REAL_UUID4 or _dispatcher_base(current)
             ):
                 _REBOUND.setdefault(module, current)
                 self._rebound.append(module)
@@ -600,11 +608,11 @@ class UuidPatch:
                 continue
             original = _REBOUND.pop(module, None)
             current = module.__dict__.get("uuid4")
-            if original is not None and hasattr(current, "tracefork_base"):
+            if original is not None and _dispatcher_base(current):
                 module.__dict__["uuid4"] = original
         self._rebound = []
         if all(patch._nondet is None for patch in _ACTIVE):
-            uuid.uuid4 = getattr(uuid.uuid4, "tracefork_base", uuid.uuid4)
+            uuid.uuid4 = _dispatcher_base(uuid.uuid4) or uuid.uuid4
 
 
 class DriftingNondet(RecordingNondet):

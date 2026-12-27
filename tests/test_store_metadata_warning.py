@@ -64,3 +64,19 @@ def test_reimporting_a_bundle_is_silent(store, tmp_path):
         warnings.simplefilter("error")
         import_bundle(target, bundle)
         import_bundle(target, bundle)
+
+
+def test_a_warning_turned_into_an_error_stays_that_error(tmp_path):
+    store = TapeStore(str(tmp_path / "s.db"))
+    tape = Tape(exchanges=[(b"q", b"r")])
+    other = Tape(exchanges=[(b"q", b"r")], response_status=[429])
+    store.save_tape(tape, run_id="r")
+    store.save_branch(parent_run_id="r", divergence_step=0, delta_tape=tape, branch_id="b")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TapeMetadataWarning):
+            store.save_tape(other, run_id="r")
+        with pytest.raises(TapeMetadataWarning):
+            store.save_branch(parent_run_id="r", divergence_step=0, delta_tape=other, branch_id="b")
+    store.save_tape(tape, run_id="r2")  # still usable
+    store.close()
