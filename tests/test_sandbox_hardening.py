@@ -36,7 +36,7 @@ from tracefork.sandbox import (
     SandboxOptions,
     SandboxProtocolError,
 )
-from tracefork.sandbox_policy import BETA_EXTENSION, RequestPolicy, written_files
+from tracefork.sandbox_policy import BETA_EXTENSION, RequestPolicy, root_identities, written_files
 from tracefork.tape import Tape
 
 LOOPBACK = ConfinementSpec(allowed_hosts=("127.0.0.1",))
@@ -496,10 +496,11 @@ def test_a_store_not_created_yet_is_protected(tmp_path, monkeypatch):
 
 
 def test_written_files_lists_links_and_nested_files(tmp_path):
+    before = root_identities([str(tmp_path)])
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "f").write_text("")
     (tmp_path / "link").symlink_to("/etc")
-    assert written_files([str(tmp_path)]) == [str(tmp_path / "a" / "f"), str(tmp_path / "link")]
+    assert written_files(before) == ([str(tmp_path / "a" / "f"), str(tmp_path / "link")], [])
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs a case-insensitive filesystem")
@@ -508,3 +509,75 @@ def test_another_spelling_of_a_protected_path_is_refused(tmp_path, monkeypatch):
     for root in (str(project / "LIB"), str(tmp_path / "HOME"), str(project / ".GIT" / "hooks")):
         with pytest.raises(SandboxError, match="writable root"):
             sandbox._write_roots(ConfinementSpec(writable_roots=(root,)), SandboxOptions())
+
+
+def test_the_agent_cannot_replace_the_writable_root_itself(tmp_path, monkeypatch):
+    """A link left in its place would send a later `rm -rf "$out"/*` elsewhere."""
+    require_backend()
+    root = tmp_path.resolve() / "out"
+    root.mkdir()
+    monkeypatch.setenv("TF_SB_ROOT", str(root))
+    ForkEngine.fork(
+        build_tape(),
+        BranchSpec(2, MUTATED),
+        "tests.sandbox_agents:root_tampering_agent",
+        confinement=ConfinementSpec(writable_roots=(str(root),)),
+        sandbox=SandboxOptions(pass_env=("TF_SB_ROOT",)),
+    )
+    outcome = json.loads((root / "outcome.json").read_text())
+    assert outcome == {"rmdir": "denied", "rename": "denied", "chmod": "denied"}
+    assert (root / "renamed").is_dir()  # inside it, everything still works
+
+
+def test_what_cannot_be_listed_is_reported(tmp_path):
+    root = tmp_path / "out"
+    root.mkdir()
+    before = root_identities([str(root), str(root)])
+    (root / "seen").write_text("")
+    (root / "locked").mkdir(mode=0o000)
+    try:
+        files, problems = written_files(before)
+    finally:
+        (root / "locked").chmod(0o700)
+    assert files == [str(root / "seen")]
+    if os.geteuid() != 0:
+        assert len(problems) == 1 and "locked" in problems[0]
+
+
+@pytest.mark.parametrize("left", ["link", "file", "nothing", "other-directory"])
+def test_a_replaced_root_is_never_followed(tmp_path, left):
+    root, elsewhere = tmp_path / "out", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    (elsewhere / "mine.txt").write_text("")
+    before = root_identities([str(root)])
+    root.rename(tmp_path / "moved")
+    if left == "link":
+        root.symlink_to(elsewhere)
+    elif left == "file":
+        root.write_text("")
+    elif left == "other-directory":
+        root.mkdir()
+    files, problems = written_files(before)
+    assert files == []
+    assert len(problems) == 1 and "replaced" in problems[0]
+
+
+def test_listing_stops_at_a_limit(tmp_path):
+    before = root_identities([str(tmp_path)])
+    for i in range(30):
+        (tmp_path / str(i)).write_text("")
+    files, problems = written_files(before, limit=10)
+    assert len(files) == 10
+    assert "more than 10" in problems[0]
+
+
+def test_only_usable_roots_are_listed_later(tmp_path):
+    (tmp_path / "full").mkdir()
+    (tmp_path / "full" / "f").write_text("")
+    (tmp_path / "locked").mkdir(mode=0o000)
+    try:
+        paths = [str(tmp_path / n) for n in ("full", "missing", "locked")]
+        assert root_identities(paths) == {}
+    finally:
+        (tmp_path / "locked").chmod(0o700)

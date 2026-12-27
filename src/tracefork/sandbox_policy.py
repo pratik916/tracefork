@@ -17,7 +17,7 @@ import json
 import os
 import site
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -25,7 +25,14 @@ import httpx2
 
 from .boundary_guard import ConfinementViolationError
 
-__all__ = ["BETA_EXTENSION", "RequestPolicy", "within", "check_writable_root", "written_files"]
+__all__ = [
+    "BETA_EXTENSION",
+    "RequestPolicy",
+    "within",
+    "check_writable_root",
+    "root_identities",
+    "written_files",
+]
 
 #: `request.extensions` key holding the `anthropic-beta` header the child sent.
 BETA_EXTENSION = "tracefork_child_beta"
@@ -271,11 +278,46 @@ def check_writable_root(path: str, protected: Iterable[str]) -> str | None:
     return None
 
 
-def written_files(roots: Iterable[str]) -> list[str]:
-    """Everything now under the writable roots, for the user to look at."""
-    return sorted(
-        os.path.join(parent, name)
-        for root in roots
-        for parent, directories, files in os.walk(root)
-        for name in (*(d for d in directories if os.path.islink(os.path.join(parent, d))), *files)
-    )
+def root_identities(paths: Iterable[str]) -> dict[str, tuple[int, int]]:
+    """The usable empty roots among `paths` before a run, by real path, for
+    `written_files`. What is in them afterwards, the agent wrote."""
+    found = {}
+    for path in map(os.path.realpath, paths):
+        try:
+            with os.scandir(path) as entries:
+                empty = next(entries, None) is None
+        except OSError:
+            continue
+        identity = _identity(path)
+        if empty and identity is not None:
+            found[path] = identity
+    return found
+
+
+def written_files(
+    roots: Mapping[str, tuple[int, int]], limit: int = 10_000
+) -> tuple[list[str], list[str]]:
+    """`(files, problems)`: what is now under the roots, and what could not be
+    listed. A root the agent swapped for something else is never followed."""
+    files: list[str] = []
+    problems: list[str] = []
+
+    def unreadable(error: OSError) -> None:
+        problems.append(f"{error.filename!r} could not be read ({type(error).__name__})")
+
+    for root, identity in roots.items():
+        try:
+            info = os.lstat(root)
+            same = (info.st_dev, info.st_ino) == identity
+        except OSError:
+            same = False
+        if not same:
+            problems.append(f"{root!r} was replaced: do not open, clean or copy from it")
+            continue
+        for parent, directories, names in os.walk(root, onerror=unreadable):
+            links = [d for d in directories if os.path.islink(os.path.join(parent, d))]
+            files += [os.path.join(parent, name) for name in (*links, *names)]
+            if len(files) > limit:
+                problems.append(f"there are more than {limit} files; the rest are not listed")
+                return sorted(files[:limit]), problems
+    return sorted(files), problems

@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Sandboxed forks on macOS can no longer replace their writable directory with a link, which could
+  have misdirected a later cleanup. The command also warns about anything it could not list.
 - Loading a tape is capped at 2 GiB decompressed (`TapeTooLargeError`; raise it with
   `max_decoded_bytes=` or `TRACEFORK_MAX_DECODED_TAPE_BYTES`).
 - `save_tape` and `save_branch` warn (`TapeMetadataWarning`) when a save with the same digest

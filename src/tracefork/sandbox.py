@@ -228,6 +228,10 @@ class SeatbeltBackend:
         ]
         if writes:
             profile.append(f"(allow file-read* file-write* {' '.join(writes)})")
+            # Not the roots themselves: one swapped for a link would misdirect
+            # whatever the user does there next. Linux already refuses this.
+            roots = " ".join(w.replace("(subpath ", "(literal ") for w in writes)
+            profile.append(f"(deny file-write* {roots})")
         defines = [part for key, value in params.items() for part in ("-D", f"{key}={value}")]
         return [_SANDBOX_EXEC, *defines, "-p", "\n".join(profile), *argv]
 
