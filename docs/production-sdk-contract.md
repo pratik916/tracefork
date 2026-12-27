@@ -4,8 +4,7 @@
 prototype: its names, spool layout and behaviour may change in any release (see
 [`stability.md`](stability.md)). There is no hosted backend. It writes to a local spool and
 hands finished runs to an `Exporter` you supply; `DirectoryExporter` is the only one shipped.
-How runs would be uploaded and stored is a separate question, covered by
-[`hosted-data-model.md`](hosted-data-model.md).
+How runs would be uploaded and stored is a separate question that this page does not answer.
 
 ```python
 from tracefork.production import DirectoryExporter, ProductionSDK
@@ -15,8 +14,8 @@ sdk = ProductionSDK(spool_dir, DirectoryExporter(out_dir), sample_rate=0.1)
 with sdk.run(client, agent_name="support", run_key=trace_id) as run:  # sync or async client
     agent(run.client)  # run.nondet is optional
 
-sdk.flush(timeout=5.0)     # -> bool
-sdk.shutdown(timeout=5.0)  # -> bool
+sdk.flush(timeout=5.0)     # -> bool: what had finished at the call is exported
+sdk.shutdown(timeout=5.0)  # -> bool: refuse new runs, export, remove the drained directory
 sdk.stats()
 ```
 
@@ -35,10 +34,12 @@ Tests are in [`tests/test_production.py`](../tests/test_production.py).
 | A tracefork failure does not reach the host | Host-thread work is guarded; spool and export run on their own threads | `test_fail_open`, `test_a_logging_filter_that_raises_does_not_reach_the_host` | A custom redactor also runs inside `run.nondet.get_env`/`read_file` on the host thread: a slow one slows those calls |
 | Failures are counted and visible | `stats()`, and one `tracefork.production` log warning per kind with the exception type only | `test_fail_open` | Counters are per process and in memory |
 | A hung exporter does not block the host | It only blocks the export thread; the spool fills, then drops | `test_a_hung_exporter_never_blocks_the_host` | The exporter must set its own I/O timeouts |
-| `flush` and `shutdown` return by their deadline | They wait on a condition and return `False` | `test_a_hung_exporter_never_blocks_the_host`, `test_shutdown_reports_the_deadline_and_removes_a_drained_directory` | `atexit` calls `shutdown` with 2 s |
-| Memory and disk are bounded | Queue, exchange and spool caps; a full queue refuses new runs | `test_caps_drop_count_and_mark_the_run`, `test_a_full_queue_refuses_new_runs` | Draws are in no cap; the spool cap is per process, and adopted files can exceed it |
-| A dropped exchange is never hidden | The first drop ends that run's capture, so the tape is a prefix marked `exchanges_dropped` | `test_an_exchange_still_in_flight_at_exit_is_dropped_not_invented` | A run larger than the spool cap is dropped whole |
-| Batched export with retry and backoff; a bad item does not block others | Items that already failed are sent one at a time | `test_batches_retry_and_a_poison_item_does_not_block` | A poison item is retried forever and counts against the spool cap |
+| `flush` and `shutdown` return by their deadline | They wait on a condition and return `False`; neither touches the disk on the caller's thread | `test_a_hung_exporter_never_blocks_the_host`, `test_shutdown_keeps_its_deadline_when_the_spool_disk_hangs` | `atexit` calls `shutdown` with 2 s. A drained directory that cannot be removed in time may be left behind |
+| `flush` does not wait for later runs | It waits for what had finished when it was called | `test_flush_waits_only_for_what_had_finished` | It also retries earlier failures at once |
+| A small compressed response cannot expand without bound | The spool thread decodes it step by step and drops the exchange past `max_exchange_bytes`. With an `httpx2` whose decoders are not bounded, compressed responses are dropped | `test_a_high_ratio_body_is_decoded_in_bounded_memory`, `test_an_undecodable_body_stays_capped` | The host's own decoding is the host's |
+| Memory and disk are bounded | Queue, exchange and spool caps; a full queue refuses new runs | `test_caps_drop_count_and_mark_the_run`, `test_a_full_queue_refuses_new_runs`, `test_a_run_file_that_cannot_be_written_keeps_its_checkpoint_counted` | Draws are in no cap; the spool cap is per process, and adopted files can exceed it |
+| A dropped exchange is never hidden | The first drop ends that run's capture, so the tape is a prefix marked `exchanges_dropped` | `test_the_first_drop_ends_capture_even_when_the_next_call_fits`, `test_an_exchange_still_in_flight_at_exit_is_dropped_not_invented` | A run larger than the spool cap is dropped whole |
+| Batched export with retry and backoff; a bad item does not block others | Any failure pauses export, longer each time in a row. A failed item gets its own next-attempt time, then goes alone, taking turns with new runs | `test_batches_retry_and_a_poison_item_does_not_block`, `test_a_failed_run_is_retried_while_new_runs_keep_arriving`, `test_an_outage_is_not_hammered` | A poison item is retried forever and counts against the spool cap |
 | Redelivery changes nothing | `ExportItem.sha256` is the hash of the tape envelope | `test_redelivery_is_idempotent` | Your exporter must be idempotent too |
 | Sampling is decided first, and the same key always gets the same answer | SHA-256 of `run_key`; an unsampled run gets the host's own client, no thread, file or redaction | `test_sampling_is_first_stable_and_free_when_off` | Without `run_key` the key is a random run id |
 | Redaction happens before the first disk write | The spool thread applies the redactor to request, response and URL; draws are redacted as they are taken | `test_a_secret_never_reaches_disk` | Only what the redactor finds (see the README's Redaction section). `agent_name` is stored as given |

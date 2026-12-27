@@ -13,8 +13,11 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+import tracemalloc
 import uuid
 import warnings
+import zlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +25,8 @@ from pathlib import Path
 import anthropic
 import httpx2
 import pytest
+import zstandard
+from httpx2._decoders import SUPPORTED_DECODERS
 
 from tracefork import production
 from tracefork.checkpoint import CheckpointWriter
@@ -723,6 +728,7 @@ def test_fork_safety(tmp_path):
                 finally:
                     os._exit(code)
             assert os.waitpid(pid, 0)[1] == 0
+            assert not (out / "runs" / f"{run.run_id}.json").exists()
             ask(run.client, "after")
         assert sdk.flush(5)
     records = [json.loads(p.read_text()) for p in (out / "runs").iterdir()]
@@ -822,3 +828,274 @@ def test_concurrent_runs_do_not_mix(tmp_path, server):
         name = item.manifest["agent_name"]
         assert len(tape.exchanges) == 3
         assert all(f'"{name}{i}"'.encode() in tape.exchanges[i][0] for i in range(3))
+
+
+# ── retries, deadlines and accounting ───────────────────────────────────────
+
+
+@contextmanager
+def load(sdk, interval: float = 0.01):
+    """Keep finishing runs until the block ends."""
+    stop = threading.Event()
+
+    def produce() -> None:
+        client = fake_client()
+        while not stop.wait(interval):
+            one_run(sdk, client)
+
+    thread = threading.Thread(target=produce)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(10)
+
+
+def until(condition, timeout: float = 5.0) -> bool:
+    deadline = time.perf_counter() + timeout
+    while not condition():
+        if time.perf_counter() > deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+class Slow(Memory):
+    """Slower than the load, and fails once."""
+
+    def __init__(self, failures: int = 1) -> None:
+        super().__init__()
+        self.failures = failures
+        self.failed: set[str] = set()
+
+    def export(self, batch) -> None:
+        time.sleep(0.05)
+        if self.failures:
+            self.failures -= 1
+            self.failed = {i.run_id for i in batch}
+            raise ConnectionError("down")
+        super().export(batch)
+
+
+def test_a_failed_run_is_retried_while_new_runs_keep_arriving(tmp_path):
+    exporter = Slow()
+    with sdk_for(tmp_path, exporter, batch_size=2) as sdk, load(sdk):
+        assert until(lambda: exporter.failed)
+        assert until(lambda: exporter.failed <= {i.run_id for i in list(exporter.items)})
+
+
+def test_flush_waits_only_for_what_had_finished(tmp_path):
+    exporter = Slow(failures=0)
+    with sdk_for(tmp_path, exporter, batch_size=2) as sdk, load(sdk):
+        time.sleep(0.2)  # a backlog that never empties
+        with sdk.run(fake_client()) as run:
+            ask(run.client)
+        assert sdk.flush(5)
+        assert run.run_id in {i.run_id for i in list(exporter.items)}
+
+
+def test_an_outage_is_not_hammered(tmp_path):
+    class Down(Memory):
+        attempts = 0
+
+        def export(self, batch) -> None:
+            self.attempts += 1
+            raise ConnectionError("down")
+
+    down = Down()
+    with sdk_for(tmp_path, down, retry_base_s=0.5, retry_max_s=5) as sdk:
+        for _ in range(20):
+            one_run(sdk)
+            time.sleep(0.02)
+        assert 1 <= down.attempts <= 3
+        sdk.shutdown(0.1)
+
+
+@pytest.mark.parametrize("hung", ["mkdir", "rmdir"])
+def test_shutdown_keeps_its_deadline_when_the_spool_disk_hangs(tmp_path, monkeypatch, hung):
+    release, entered = threading.Event(), threading.Event()
+    real = getattr(Path, hung)
+
+    def stuck(self, *args, **kwargs):
+        if tmp_path in (self, *self.parents):
+            entered.set()
+            release.wait(20)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, hung, stuck)
+    try:
+        with sdk_for(tmp_path, Memory()) as sdk:
+            one_run(sdk)
+            if hung == "mkdir":
+                assert entered.wait(5)
+            done = threading.Event()
+            threading.Thread(target=lambda: (sdk.shutdown(1), done.set()), daemon=True).start()
+            assert done.wait(3)
+            assert entered.is_set()
+            release.set()
+    finally:
+        release.set()
+
+
+def test_a_thread_that_failed_to_start_is_the_only_one_started_again(tmp_path, monkeypatch):
+    started: list[str] = []
+    real = threading.Thread.start
+    failures = [True]
+
+    def start(self) -> None:
+        if self.name.startswith("tracefork-production"):
+            if started and failures:
+                failures.pop()
+                raise RuntimeError("can't start new thread")
+            started.append(self.name)
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    memory = Memory()
+    with sdk_for(tmp_path, memory) as sdk:
+        one_run(sdk)
+        one_run(sdk)
+        assert sdk.flush(5)
+        assert sdk.stats()["setup_errors"] == 1
+    assert len(started) == len(set(started)) == 2
+    assert len(memory.items) == 1
+
+
+def test_a_run_file_that_cannot_be_written_keeps_its_checkpoint_counted(tmp_path, monkeypatch):
+    monkeypatch.setattr(production, "_write_atomic", _enospc)
+    with sdk_for(tmp_path, Memory(), max_spool_bytes=5000) as sdk:
+        for _ in range(40):
+            one_run(sdk)
+        sdk.flush(5)
+        stats = sdk.stats()
+        sdk.shutdown(0.1)
+    kept = len(list((tmp_path / "spool").rglob("*.ckpt")))
+    assert 0 < kept < 40  # the cap stops further checkpoints
+    assert 0 < stats["spool_bytes"] <= 5000
+    assert stats["runs_dropped"] == 40
+
+
+def test_a_run_that_cannot_be_serialized_is_counted_as_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(production, "_run_file", _enospc)
+    with sdk_for(tmp_path, Memory()) as sdk:
+        one_run(sdk)
+        assert sdk.flush(5)
+        stats = sdk.stats()
+    assert stats["runs_dropped"] == 1
+    assert stats["spool_bytes"] > 0  # its checkpoint is still on disk
+
+
+def test_the_first_drop_ends_capture_even_when_the_next_call_fits(tmp_path):
+    memory = Memory()
+    with sdk_for(tmp_path, memory, max_exchange_bytes=2000) as sdk:
+        with sdk.run(fake_client()) as run:
+            ask(run.client, "x" * 4000)
+            ask(run.client, "fits")
+        assert sdk.flush(5)
+        assert sdk.stats()["exchanges_dropped"] == 2
+    [tape] = memory.tapes()
+    assert tape.exchanges == []
+
+
+# ── compressed responses ────────────────────────────────────────────────────
+
+
+def _gzip(data: bytes) -> bytes:
+    return gzip.compress(data, 9)
+
+
+def _zstd(data: bytes) -> bytes:
+    return zstandard.ZstdCompressor().compress(data)
+
+
+@pytest.mark.parametrize(
+    ("encoding", "compress"),
+    [
+        ("gzip", _gzip),
+        ("deflate", zlib.compress),
+        ("gzip, gzip", lambda d: _gzip(_gzip(d))),
+        ("zstd", _zstd),
+    ],
+)
+def test_a_high_ratio_body_is_decoded_in_bounded_memory(tmp_path, encoding, compress):
+    if "zstd" in encoding and "zstd" not in SUPPORTED_DECODERS:
+        pytest.skip("httpx2 passes zstd through here")
+    size = 100 * 1024 * 1024
+    body = compress(bytes(size))
+    assert len(body) < 1024 * 1024
+
+    class Bomb(httpx2.BaseTransport):
+        def handle_request(self, request):
+            headers = {"content-encoding": encoding}
+            return httpx2.Response(200, headers=headers, stream=Raw(body))
+
+    class Raw(httpx2.SyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+
+        def __iter__(self):
+            yield self.data
+
+    client = anthropic.Anthropic(api_key="sk-ant-fake", http_client=httpx2.Client(transport=Bomb()))
+    memory = Memory()
+    with sdk_for(tmp_path, memory, max_exchange_bytes=1024 * 1024) as sdk:
+        tracemalloc.start()
+        try:
+            # `iter_raw`, so that only the SDK decodes anything.
+            with (
+                sdk.run(client) as run,
+                run.client._client.stream("POST", "http://host/v1", content=b"{}") as reply,
+            ):
+                assert b"".join(reply.iter_raw()) == body
+            assert sdk.flush(20)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        stats = sdk.stats()
+    assert peak < 20 * 1024 * 1024
+    assert stats["exchanges_dropped"] == 1
+    assert stats["exchanges_spooled"] == 0
+    [tape] = memory.tapes()
+    assert tape.exchanges == []
+    assert replay_capability(tape)["reasons"] == ["exchanges_dropped"]
+
+
+@pytest.mark.parametrize(
+    ("encoding", "bounded"), [("x-unknown", True), ("gzip", False)], ids=["unknown", "old_httpx2"]
+)
+def test_an_undecodable_body_stays_capped(tmp_path, monkeypatch, encoding, bounded):
+    monkeypatch.setattr(production, "_BOUNDED_DECODERS", bounded)
+    body = gzip.compress(random.Random(0).randbytes(4000))
+
+    class Raw(httpx2.SyncByteStream):
+        def __iter__(self):
+            yield body
+
+    class Encoded(httpx2.BaseTransport):
+        def handle_request(self, request):
+            return httpx2.Response(200, headers={"content-encoding": encoding}, stream=Raw())
+
+    client = anthropic.Anthropic(
+        api_key="sk-ant-fake", http_client=httpx2.Client(transport=Encoded())
+    )
+    with sdk_for(tmp_path, Memory(), max_exchange_bytes=2000) as sdk:
+        with (
+            sdk.run(client) as run,
+            run.client._client.stream("POST", "http://host/v1", content=b"{}") as reply,
+        ):
+            assert b"".join(reply.iter_raw()) == body
+        assert sdk.flush(5)
+        assert sdk.stats()["exchanges_dropped"] == 1
+
+
+def test_export_keeps_working_while_the_host_guards_time_monotonic(tmp_path, monkeypatch):
+    def guarded() -> float:
+        raise RuntimeError("BoundaryGuard: time.monotonic")
+
+    exporter = Flaky(1)
+    with sdk_for(tmp_path, exporter) as sdk:
+        monkeypatch.setattr(time, "monotonic", guarded)
+        one_run(sdk)
+        assert until(lambda: exporter.items)
+        monkeypatch.undo()

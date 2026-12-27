@@ -22,16 +22,18 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx2
+from httpx2 import _decoders
 
 from .boundary_guard import warm_anthropic_async_client_platform
 from .checkpoint import CheckpointWriter, recover_checkpoint
@@ -55,6 +57,8 @@ __all__ = [
 
 _LOG = logging.getLogger("tracefork.production")
 _LOSS_KEY = "replay_loss"
+# Without it, an older httpx2 inflates a whole chunk in one step, however large.
+_BOUNDED_DECODERS = hasattr(_decoders, "MAX_DECODE_CHUNK_SIZE")
 _COUNTERS = (
     "runs_sampled",
     "runs_unsampled",
@@ -65,7 +69,6 @@ _COUNTERS = (
     "runs_recovered",
     "exchanges_spooled",
     "exchanges_dropped",
-    "export_batches",
     "setup_errors",
     "capture_errors",
     "decode_errors",
@@ -101,6 +104,24 @@ def replay_capability(tape: Tape) -> dict[str, Any]:
     if tape.content_redacted:
         reasons.add("content_redacted")
     return {"bit_exact": "lost" if reasons else "unverified", "reasons": sorted(reasons)}
+
+
+class _TooBig(ValueError):
+    pass
+
+
+def _decoded(status: int, headers: httpx2.Headers, chunks: list[bytes], cap: int) -> bytes:
+    """What the host's client would read, decoded a bounded step at a time."""
+    if headers.get("content-encoding", "identity") != "identity" and not _BOUNDED_DECODERS:
+        raise _TooBig
+    parts: list[bytes] = []
+    size = 0
+    for part in httpx2.Response(status, headers=headers, content=iter(chunks)).iter_bytes():
+        size += len(part)
+        if size > cap:
+            raise _TooBig
+        parts.append(part)
+    return b"".join(parts)
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -153,11 +174,19 @@ class DirectoryExporter:
         blobs.mkdir(parents=True, exist_ok=True)
         runs.mkdir(parents=True, exist_ok=True)
         for item in batch:
-            blob = blobs / f"{item.sha256}.tape"
-            if not blob.exists() or sha256_hex(blob.read_bytes()) != item.sha256:
-                _write_atomic(blob, item.blob)
+            _write_atomic(blobs / f"{item.sha256}.tape", item.blob)
             record = json.dumps(item.manifest, indent=1, sort_keys=True).encode()
             _write_atomic(runs / f"{item.run_id}.json", record)
+
+
+@dataclass(frozen=True)
+class _Unexported:
+    """A run file waiting for the exporter; `seq` is its place in the queue."""
+
+    size: int
+    seq: int
+    failed: int = 0
+    due: float = 0.0
 
 
 class _Discard(list[tuple[str, str]]):
@@ -172,7 +201,7 @@ class _Capture:
         self.run, self.request, self.arrival = run, request, next(run._arrivals)
         self.status, self.headers, self.content_type = 0, httpx2.Headers(), ""
         self.chunks: list[bytes] = []
-        self.size, self.decoded, self.done = 0, False, False
+        self.size = 0
 
     def add(self, chunk: bytes) -> None:
         self.size += len(chunk)
@@ -344,13 +373,13 @@ class ProductionSDK:
         self._cond = threading.Condition()
         self._dir_lock = threading.Lock()
         self._queue: deque[tuple[ProductionRun, _Capture | str, int]] = deque()
-        #: path -> (failed attempts, size) of each unexported run file
-        self._pending: dict[Path, tuple[int, int]] = {}
+        self._queued = self._done = 0  # items ever queued, and ever processed
+        self._pending: dict[Path, _Unexported] = {}
         self._stats = dict.fromkeys(_COUNTERS, 0)
         self._logged: set[str] = set()
         self._queue_bytes = self._spool_size = self._kick = 0
-        self._started = self._closed = self._stop = False
-        self._busy = self._exporting = self._recovered = False
+        self._threads: dict[str, threading.Thread] = {}
+        self._closed = self._stop = self._recovered = self._cleanup = False
         self._dir: Path | None = None
         self._lock_fd: int | None = None
 
@@ -384,30 +413,44 @@ class ProductionSDK:
             }
 
     def flush(self, timeout: float = 5.0) -> bool:
-        """Wait until everything finished so far is exported; ``False`` at the deadline."""
+        """Wait until what had finished at this call is exported; ``False`` at the
+        deadline. Later runs are not waited for."""
         with self._cond:
-            self._kick += 1  # skip the current backoff
-            self._cond.notify_all()
-            return self._cond.wait_for(self._idle, max(0.0, timeout))
+            return self._wait(self._queued, timeout)
 
     def shutdown(self, timeout: float = 5.0) -> bool:
+        """Refuse new runs, then export what finishes by the deadline. All disk
+        work stays on the background threads, so a hung disk cannot hold the caller."""
+        # Not `time.monotonic`: a `BoundaryGuard` replaces it process-wide.
+        deadline = time.perf_counter() + max(0.0, timeout)
         with self._cond:
             self._closed = True
-        drained = self.flush(timeout)
-        with self._cond:
-            self._stop = True
+            drained = self._wait(None, timeout)
+            self._stop, self._cleanup = True, drained
             self._cond.notify_all()
-        with self._dir_lock:
-            if drained and self._dir is not None:
-                try:
-                    self._dir.rmdir()  # fails, and keeps the lock, if a run is still open
-                    self._dir.with_suffix(".lock").unlink()
-                    if self._lock_fd is not None:
-                        os.close(self._lock_fd)
-                    self._dir = self._lock_fd = None
-                except OSError as e:
-                    self._fail("spool_errors", e)
+            exporter = self._threads.get("export")
+        if exporter is not None:  # it removes the drained directory
+            exporter.join(max(0.0, deadline - time.perf_counter()))
         return drained
+
+    def _wait(self, upto: int | None, timeout: float) -> bool:
+        """With the condition held: wait for the first `upto` queued items (``None``:
+        all of them) to be exported, retrying failures at once."""
+        self._kick += 1
+        for path, item in self._pending.items():
+            self._pending[path] = replace(item, due=0.0)
+        self._cond.notify_all()
+        return self._cond.wait_for(partial(self._drained, upto), max(0.0, timeout))
+
+    def _drained(self, upto: int | None) -> bool:
+        if "export" not in self._threads:
+            return True
+        upto = self._queued if upto is None else upto
+        return (
+            self._recovered
+            and self._done >= upto
+            and all(item.seq > upto for item in self._pending.values())
+        )
 
     # ── host thread ─────────────────────────────────────────────────────────
 
@@ -449,12 +492,13 @@ class ProductionSDK:
 
     def _start_threads(self) -> None:
         with self._cond:
-            if self._started:
-                return
-            for target in (self._spool_loop, self._export_loop):
-                thread = threading.Thread(target=target, name="tracefork-production", daemon=True)
-                thread.start()
-            self._started = True
+            for name, target in (("spool", self._spool_loop), ("export", self._export_loop)):
+                if name not in self._threads:  # only one that never started
+                    thread = threading.Thread(
+                        target=target, name=f"tracefork-production-{name}", daemon=True
+                    )
+                    thread.start()
+                    self._threads[name] = thread
 
     def _redact_draw(self, run: ProductionRun, data: bytes) -> bytes:
         """Runs inside the host's `get_env`/`read_file`, so it must not raise."""
@@ -486,7 +530,6 @@ class ProductionSDK:
 
     def _transport_failed(self, capture: _Capture | None) -> None:
         if capture is not None:
-            capture.done = True
             capture.run._losses.add("transport_error")
             with self._cond:
                 capture.run._open.discard(capture)
@@ -497,16 +540,23 @@ class ProductionSDK:
             capture.headers = httpx2.Headers(response.headers.raw)
             capture.content_type = response.headers.get("content-type", "application/json")
             try:
-                body = response.content  # already read, so already decoded
+                body = response.content
             except httpx2.ResponseNotRead:
                 response.stream = stream(response.stream, capture)
                 return
-            capture.decoded = True
+            capture.headers = httpx2.Headers()  # already read, so already decoded
             capture.add(body)
             self._submit(capture, True)
         except Exception as e:
             self._fail("capture_errors", e)
             self._drop(capture.run)
+
+    def _append(self, run: ProductionRun, work: _Capture | str, size: int) -> None:
+        with self._cond:
+            self._queue.append((run, work, size))
+            self._queue_bytes += size
+            self._queued += 1
+            self._cond.notify_all()
 
     def _drop(self, run: ProductionRun) -> None:
         """The first drop ends a run's capture, so its tape stays an honest prefix."""
@@ -518,9 +568,10 @@ class ProductionSDK:
         run = capture.run
         try:
             with self._cond:
-                if capture.done or run._closed or run._generation != self._generation:
+                if capture not in run._open:  # already submitted
                     return
-                capture.done = True
+                if run._closed or run._generation != self._generation:
+                    return
                 run._open.discard(capture)
                 if not capture.status:  # the run ended before the response arrived
                     run._losses.add("exchanges_dropped")
@@ -538,9 +589,7 @@ class ProductionSDK:
                 ):
                     if not complete:
                         run._losses.add("partial_response")
-                    self._queue.append((run, capture, size))
-                    self._queue_bytes += size
-                    self._cond.notify_all()
+                    self._append(run, capture, size)
                     return
             self._drop(run)
         except Exception as e:
@@ -558,8 +607,7 @@ class ProductionSDK:
                 if self._stop:
                     self._stats["runs_dropped"] += 1
                     return
-                self._queue.append((run, status, 0))  # exit records bypass the caps
-                self._cond.notify_all()
+                self._append(run, status, 0)  # exit records bypass the caps
         except Exception as e:
             self._fail("capture_errors", e)
 
@@ -572,7 +620,6 @@ class ProductionSDK:
                 if not self._queue:
                     return
                 run, work, size = self._queue.popleft()
-                self._busy = True
             try:
                 if isinstance(work, str):
                     self._spool_exit(run, work)
@@ -582,7 +629,7 @@ class ProductionSDK:
                 self._fail("internal_errors", e)
             with self._cond:
                 self._queue_bytes -= size
-                self._busy = False
+                self._done += 1
                 self._cond.notify_all()
 
     def _mark(self, run: ProductionRun) -> None:
@@ -615,11 +662,16 @@ class ProductionSDK:
             run._writer_failed = True  # a later append would leave a gap in the prefix
             self._fail("spool_errors", e)
 
-    def _stop_spooling(self, run: ProductionRun, counter: str, error: Exception | None) -> None:
+    def _stop_spooling(
+        self, run: ProductionRun, counter: str | None, error: Exception | None = None
+    ) -> None:
         run._spool_stopped = True
         run._losses.add("exchanges_dropped")
-        self._fail(counter, error)
-        self._count("exchanges_dropped")
+        if counter is None:
+            self._fail("exchanges_dropped")
+        else:
+            self._fail(counter, error)
+            self._count("exchanges_dropped")
         self._checkpoint(run, None)
 
     def _spool_exchange(self, run: ProductionRun, capture: _Capture) -> None:
@@ -628,9 +680,11 @@ class ProductionSDK:
             return
         request, tape = capture.request, run._tape
         try:
-            body = b"".join(capture.chunks)
-            if not capture.decoded:
-                body = httpx2.Response(capture.status, headers=capture.headers, content=body).read()
+            cap = self._max_exchange_bytes
+            body = _decoded(capture.status, capture.headers, capture.chunks, cap)
+        except _TooBig:
+            self._stop_spooling(run, None)
+            return
         except Exception as e:
             self._stop_spooling(run, "decode_errors", e)
             return
@@ -649,7 +703,7 @@ class ProductionSDK:
             full = self._spool_size + size > self._max_spool_bytes
             self._spool_size += 0 if full else size
         if full:
-            self._stop_spooling(run, "spool_full", None)
+            self._stop_spooling(run, "spool_full")
             return
         run._spooled += size
         if resp != body:
@@ -669,24 +723,28 @@ class ProductionSDK:
         self._checkpoint(run, (req, resp))
 
     def _spool_exit(self, run: ProductionRun, status: str) -> None:
-        run._tape.draws = list(run.nondet.draws)
-        self._mark(run)
-        data = _run_file(run._tape, run.run_id, status)
-        with self._cond:
-            self._spool_size -= run._spooled
-            full = self._spool_size + len(data) > self._max_spool_bytes
+        written = False
         try:
+            run._tape.draws = list(run.nondet.draws)
+            self._mark(run)
+            data = _run_file(run._tape, run.run_id, status)
+            with self._cond:
+                full = self._spool_size - run._spooled + len(data) > self._max_spool_bytes
             if full:
                 self._fail("spool_full")
                 self._count("runs_dropped")
             else:
-                self._add_run(f"{run.run_id}.run", data)
+                self._add_run(f"{run.run_id}.run", data, self._done + 1)
+            written = True
         except Exception as e:
             self._fail("spool_errors", e)
             self._count("runs_dropped")
-            return  # any checkpoint stays for a later process to recover
         if run._writer is not None:
+            if not written:
+                return  # it stays on disk, and counted, for a later process to recover
             _remove_checkpoint(Path(run._writer.path))
+        with self._cond:
+            self._spool_size -= run._spooled
 
     def _own_dir(self) -> Path:
         """This process's directory. The lock is held before the directory exists,
@@ -715,14 +773,14 @@ class ProductionSDK:
             self._dir, self._lock_fd = directory, fd
             return directory
 
-    def _add_run(self, name: str, data: bytes) -> None:
+    def _add_run(self, name: str, data: bytes, seq: int = 0) -> None:
         path = self._own_dir() / name
         _write_atomic(path, data)
-        self._enqueue_file(path, len(data))
+        self._enqueue_file(path, len(data), seq)
 
-    def _enqueue_file(self, path: Path, size: int) -> None:
+    def _enqueue_file(self, path: Path, size: int, seq: int = 0) -> None:
         with self._cond:
-            self._pending[path] = (0, size)
+            self._pending[path] = _Unexported(size, seq)
             self._spool_size += size
             self._cond.notify_all()
 
@@ -795,16 +853,25 @@ class ProductionSDK:
         with self._cond:
             self._recovered = True
             self._cond.notify_all()
-        streak = 0
+        streak, retried = 0, False
         while True:
             with self._cond:
-                self._cond.wait_for(lambda: self._pending or self._stop)
                 if self._stop:
-                    return
-                # Items that already failed go one at a time, so one cannot block the rest.
-                fresh = [p for p, (failed, _) in self._pending.items() if not failed]
-                paths = fresh[: self._batch_size] or [next(iter(self._pending))]
-                self._exporting, kick = True, self._kick
+                    break
+                fresh = [p for p, item in self._pending.items() if not item.failed]
+                due, retry = min(
+                    ((i.due, p) for p, i in self._pending.items() if i.failed),
+                    default=(float("inf"), None),
+                )
+                wait = due - time.perf_counter()
+                if not fresh and wait > 0:
+                    self._cond.wait(None if retry is None else wait)
+                    continue
+                # A due retry takes turns with fresh runs, and goes alone, so that
+                # neither starves the other.
+                retried = retry is not None and wait <= 0 and not (retried and fresh)
+                paths = [retry] if retried and retry else fresh[: self._batch_size]
+                kick = self._kick
             ok = False
             try:
                 self._export(paths)
@@ -812,27 +879,46 @@ class ProductionSDK:
             except BaseException as e:
                 self._fail("export_errors", e)
             with self._cond:
-                self._exporting = False
                 if not ok:
                     for path in paths:
-                        if path in self._pending:
-                            failed, size = self._pending.pop(path)
-                            self._pending[path] = (failed + 1, size)
+                        if item := self._pending.get(path):
+                            delay = self._backoff(item.failed)
+                            self._pending[path] = replace(
+                                item, failed=item.failed + 1, due=time.perf_counter() + delay
+                            )
                 self._cond.notify_all()
                 if ok:
                     streak = 0
                     continue
-                delay = min(self._retry_max, self._retry_base * 2 ** min(streak, 30))
-                self._cond.wait_for(partial(self._woken, kick), delay)
+                self._cond.wait_for(partial(self._woken, kick), self._backoff(streak))
                 streak += 1
+        if self._cleanup:
+            self._remove_own_dir()
+
+    def _backoff(self, failures: int) -> float:
+        return float(min(self._retry_max, self._retry_base * 2 ** min(failures, 30)))
 
     def _woken(self, kick: int) -> bool:
         """A `flush` or `shutdown` cut the backoff short."""
         return self._stop or self._kick != kick
 
+    def _remove_own_dir(self) -> None:
+        with self._dir_lock:
+            if self._dir is None:
+                return
+            try:
+                self._dir.rmdir()  # fails, and keeps the lock, if a run is still open
+                self._dir.with_suffix(".lock").unlink()
+                if self._lock_fd is not None:
+                    os.close(self._lock_fd)
+                self._dir = self._lock_fd = None
+            except OSError as e:
+                self._fail("spool_errors", e)
+
     def _forget(self, path: Path) -> None:
         with self._cond:
-            self._spool_size -= self._pending.pop(path, (0, 0))[1]
+            if item := self._pending.pop(path, None):
+                self._spool_size -= item.size
 
     def _export(self, paths: list[Path]) -> None:
         batch: dict[Path, ExportItem] = {}
@@ -848,15 +934,10 @@ class ProductionSDK:
             return
         self._exporter.export(list(batch.values()))
         with self._cond:
-            self._stats["export_batches"] += 1
             self._stats["runs_exported"] += len(batch)
         for path in batch:
             path.unlink(missing_ok=True)
             self._forget(path)
-
-    def _idle(self) -> bool:
-        busy = self._queue or self._busy or self._pending or self._exporting
-        return not self._started or (self._recovered and not busy)
 
 
 def _remove_checkpoint(path: Path) -> None:
