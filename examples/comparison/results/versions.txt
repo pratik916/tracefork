@@ -1,0 +1,19 @@
+date (UTC): 2026-12-27
+tracefork wheel built from source at commit 3b4d9588fe915b8a08407fb375fce33130d94b49
+tracefork source files with uncommitted changes: 0
+AgentReplay: https://github.com/gadda00/agentreplay.git ea205434df230a7e0baea824c4546e37d66445a9
+agent-replay: https://github.com/clay-good/agent-replay.git 28cb1c03f1bb1b3da8b2a6b95c5bbeb67447da93
+Python 3.12.16
+node v22.24.0
+agent-replay 0.2.0
+packages in /opt/tf:
+anthropic==2.25.0
+httpx2==2.18.2
+pydantic==2.14.4
+tracefork==1.0.0
+packages in /opt/ar:
+agentreplay==0.1.0
+anthropic==2.25.0
+httpx==0.29.0
+httpx2==2.18.2
+pydantic==2.14.4

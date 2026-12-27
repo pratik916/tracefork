@@ -1,0 +1,3 @@
+python connect ('1.1.1.1', 443): OSError: [Errno 101] Network is unreachable
+python connect ('example.com', 443): gaierror: [Errno -3] Temporary failure in name resolution
+node connect 1.1.1.1:443: ENETUNREACH

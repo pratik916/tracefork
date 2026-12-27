@@ -450,7 +450,7 @@ explicitly benchmarking against Who&When's ~14% step-level SOTA. Neither is affi
 project — they're independent confirmation that fork-and-rerun is the right shape for this
 problem, arrived at from the research side while tracefork was built from the tooling side.
 tracefork's contribution isn't the thesis; it's a **hash-verified, bit-exact, $0 replay substrate**
-that makes the intervention *provably* faithful rather than merely plausible — see
+that checks every request against the recording before the intervention runs — see
 [How it works](#how-it-works).
 
 For interop rather than comparison: tracefork's OTel export (`interop.py`, `tracefork export
@@ -459,6 +459,18 @@ For interop rather than comparison: tracefork's OTel export (`interop.py`, `trac
 (`gen_ai.*` spans/attributes) as the vendor-neutral wire format for handing a recorded run to
 other observability tooling — not a research citation, but the interop target these `gen_ai.*`
 span names are chosen to match.
+
+### Compared with other replay tools
+
+One three-call offline scenario was run on 2026-12-27 through tracefork,
+[AgentReplay](https://github.com/gadda00/agentreplay) 0.1.0 and
+[agent-replay](https://github.com/clay-good/agent-replay) 0.2.0. All three record the run and
+show where a changed prompt departs from it. tracefork also rejected an edited stored response
+on load and ranked steps by flip rate with intervals; it cannot detect an edit to the final
+response once the hashes are recomputed, unless you kept the digest. AgentReplay ignores fresh
+timestamps by default, and agent-replay never has to re-execute the agent. Versions, outputs
+and limits are in the
+[full comparison](https://github.com/pratik916/tracefork/blob/main/docs/comparison.md).
 
 ## Integrations & advanced features
 
