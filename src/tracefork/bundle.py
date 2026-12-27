@@ -11,7 +11,8 @@ closure: see the direct-branches-only note below).
 ``branch_digest``/``parent_tape_digest``/``divergence_exchange_digest``/
 ``intervened_steps_json``/``confinement_tier``. A bundle written before those
 were carried has their defaults, and re-importing over an existing identical
-branch is a no-op that does not backfill them.
+branch is a no-op that does not backfill them, reported with
+:class:`~tracefork.store.TapeMetadataWarning`.
 
 ``export_bundle`` copies a run's ``tapes``/``branches`` BLOB columns
 byte-for-byte (via :meth:`TapeStore.raw_tape_row`/``raw_branch_rows`` /
@@ -26,6 +27,8 @@ collision on import (an existing ``run_id``/``branch_id`` with genuinely
 different content) is caught as a :class:`~tracefork.store.TapeConflictError`
 instead of silently clobbering the prior data; reusing the exact same
 ``run_id``/``branch_id`` with byte-identical content is an idempotent no-op.
+Ids that match by digest but differ in metadata keep the target's row and warn
+(:class:`~tracefork.store.TapeMetadataWarning`); they are not an error.
 ``save_branch``'s ``branch_id=`` parameter lets import preserve a branch's id across
 stores, matching the run_id it diverged from.
 
