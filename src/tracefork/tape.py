@@ -21,10 +21,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 import struct
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -32,7 +33,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import zstandard as zstd
 
-from .constants import BOUNDARY_V1, TAPE_FORMAT_VERSION, TAPE_MAGIC
+from .constants import (
+    BOUNDARY_V1,
+    MAX_DECODED_TAPE_BYTES,
+    MAX_DECODED_TAPE_BYTES_ENV,
+    TAPE_FORMAT_VERSION,
+    TAPE_MAGIC,
+)
 from .errors import TraceforkError
 from .plugins import SERIALIZER_GROUP, Registry
 
@@ -41,6 +48,7 @@ __all__ = [
     "bare_url",
     "open_sqlite",
     "CorruptTapeError",
+    "TapeTooLargeError",
     "TapeChangedError",
     "Tape",
     "TapeSerializer",
@@ -75,6 +83,15 @@ class CorruptTapeError(ValueError, TraceforkError):
     (``replay --check``, a branch's ``parent_tape_digest``) covers those."""
 
 
+class TapeTooLargeError(CorruptTapeError):
+    """A tape whose blobs would decompress past the decode limit.
+
+    The limit is ``constants.MAX_DECODED_TAPE_BYTES`` over all of one tape's
+    blobs. Raise it for a tape you trust with ``max_decoded_bytes=`` on
+    `Tape.from_bytes`/`Tape.load`, or with ``TRACEFORK_MAX_DECODED_TAPE_BYTES``,
+    which also reaches the store, bundle, checkpoint, eval and CLI loaders."""
+
+
 class TapeChangedError(RuntimeError, TraceforkError):
     """A tape file no longer holds what `Tape.append_to_file` last wrote there."""
 
@@ -96,6 +113,36 @@ def _checked_blob(key: str, compressed: bytes) -> bytes:
     if sha256_hex(data) != key:
         raise CorruptTapeError(f"blob {str(key)[:12]} does not match its sha256")
     return data
+
+
+def _decode_limit(explicit: int | None) -> int:
+    """The caller's limit, else the environment's, else the default."""
+    if explicit is not None:
+        limit, source = explicit, "max_decoded_bytes"
+    elif raw := os.environ.get(MAX_DECODED_TAPE_BYTES_ENV):
+        source = MAX_DECODED_TAPE_BYTES_ENV
+        limit = int(raw) if raw.strip().isdigit() else 0
+    else:
+        return MAX_DECODED_TAPE_BYTES
+    if limit <= 0:
+        raise ValueError(f"{source} must be a positive number of bytes")
+    return limit
+
+
+def _check_decoded_size(frames: Iterable[bytes], limit: int) -> None:
+    """Refuse zstd frames that declare more than `limit` bytes in total, before
+    any is decompressed. zstd itself rejects a frame longer than it declares."""
+    total = 0
+    for frame in frames:
+        size = zstd.frame_content_size(frame)
+        if size < 0:
+            raise CorruptTapeError("blob does not declare its decoded size")
+        total += size
+        if total > limit:
+            raise TapeTooLargeError(
+                f"tape decodes to more than {limit} bytes; if you trust it, raise "
+                f"{MAX_DECODED_TAPE_BYTES_ENV} or pass max_decoded_bytes="
+            )
 
 
 def bare_url(url: str) -> str:
@@ -303,6 +350,31 @@ class Tape:
     def tool_exchange(self, i: int) -> tuple[bytes, bytes]:
         return self.tool_exchanges[i]
 
+    def _metadata(self) -> dict[str, object]:
+        """Everything stored that `digest()` does not cover, with unrecorded
+        entries of the per-exchange logs filled in the way readers see them."""
+        steps = range(len(self.exchanges))
+        return {
+            "agent_name": self.agent_name,
+            "boundary": self.boundary,
+            "content_redacted": self.content_redacted,
+            "async_batches": [list(batch) for batch in self.async_batches],
+            "provenance": dict(self.provenance),
+            "request_urls": [
+                self.request_urls[i] if i < len(self.request_urls) else "" for i in steps
+            ],
+            "response_status": [self.exchange_status(i) for i in steps],
+            "response_content_type": [self.exchange_content_type(i) for i in steps],
+            "arrival_order": [self.exchange_arrival(i) for i in steps],
+            "request_methods": [self.exchange_method(i) for i in steps],
+            "response_headers": [self.exchange_headers(i) for i in steps],
+        }
+
+    def metadata_differences(self, other: Tape) -> list[str]:
+        """Names of the metadata fields on which two tapes differ."""
+        theirs = other._metadata()
+        return [name for name, value in self._metadata().items() if value != theirs[name]]
+
     def digest(self) -> str:
         """sha256 hash chain over draws, then LLM exchanges, then tool exchanges
         — the tape fingerprint. An empty tool log contributes nothing, so the
@@ -340,13 +412,15 @@ class Tape:
         return _encode_v9(self)
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> Tape:
+    def from_bytes(cls, data: bytes, *, max_decoded_bytes: int | None = None) -> Tape:
         """Deserialize a tape blob produced by any released `to_bytes`.
 
         Dispatches on the envelope version and runs the read-time upcaster chain
         up to the current schema. Legacy blobs with no magic marker (the original
-        JSON + base64 encoding) are detected and loaded as format version 1."""
-        f = _decode(data)
+        JSON + base64 encoding) are detected and loaded as format version 1.
+
+        Raises `TapeTooLargeError` past the decode limit (see that class)."""
+        f = _decode(data, _decode_limit(max_decoded_bytes))
         tape = cls(
             boundary=f["boundary"],
             agent_name=f["agent_name"],
@@ -485,17 +559,19 @@ class Tape:
         )
 
     @classmethod
-    def load(cls, path: str) -> Tape:
+    def load(cls, path: str, *, max_decoded_bytes: int | None = None) -> Tape:
         # `sqlite3.connect` auto-creates an empty file at connect time for a
         # path whose parent directory exists but whose file doesn't -- check
         # existence FIRST so a typo'd path raises cleanly instead of leaving
         # a junk empty `.sqlite` file behind as a side effect.
         if not Path(path).exists():
             raise FileNotFoundError(f"no tape file at {path!r}")
+        limit = _decode_limit(max_decoded_bytes)
         con = open_sqlite(path)
         try:
             con.execute("BEGIN")  # one snapshot, so a concurrent save is all or nothing
             raw_blobs = dict(con.execute("SELECT hash, data FROM blobs").fetchall())
+            _check_decoded_size((bytes(v) for v in raw_blobs.values()), limit)
             blobs = {k: _checked_blob(k, bytes(v)) for k, v in raw_blobs.items()}
             meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
             tape = cls(
@@ -624,19 +700,24 @@ def _decode_v1_json(body: bytes) -> _Fields:
     }
 
 
-def _read_blob_container(body: bytes) -> tuple[Any, dict[str, bytes]]:
-    """Parse the shared v2-v7 binary container into (header, blobs-by-hash)."""
+def _split_blob_container(body: bytes) -> tuple[Any, list[tuple[str, bytes]]]:
+    """Parse the shared binary container into (header, (hash, frame) pairs)."""
     (header_len,) = struct.unpack_from(">I", body, 0)
     off = 4
     header = json.loads(body[off : off + header_len])
     off += header_len
-    blobs: dict[str, bytes] = {}
+    frames: list[tuple[str, bytes]] = []
     for h in header["blob_hashes"]:
         (blob_len,) = struct.unpack_from(">I", body, off)
         off += 4
-        blobs[h] = _checked_blob(h, body[off : off + blob_len])
+        frames.append((h, body[off : off + blob_len]))
         off += blob_len
-    return header, blobs
+    return header, frames
+
+
+def _read_blob_container(body: bytes) -> tuple[Any, dict[str, bytes]]:
+    header, frames = _split_blob_container(body)
+    return header, {h: _checked_blob(h, frame) for h, frame in frames}
 
 
 def _decode_v2_binary(body: bytes) -> _Fields:
@@ -864,16 +945,16 @@ def _read_envelope(data: bytes) -> tuple[int, bytes]:
     return 1, data
 
 
-def _decode(data: bytes) -> _Fields:
+def _decode(data: bytes, limit: int) -> _Fields:
     try:
-        return _decode_envelope(data)
+        return _decode_envelope(data, limit)
     except CorruptTapeError:
         raise
     except _DECODE_ERRORS as exc:
         raise CorruptTapeError(f"tape does not decode ({type(exc).__name__}: {exc})") from exc
 
 
-def _decode_envelope(data: bytes) -> _Fields:
+def _decode_envelope(data: bytes, limit: int) -> _Fields:
     version, body = _read_envelope(data)
     decoder = _DECODERS.get(version)
     if decoder is None:
@@ -881,6 +962,8 @@ def _decode_envelope(data: bytes) -> _Fields:
             f"unsupported tape format version {version} "
             f"(this build reads up to {TAPE_FORMAT_VERSION})"
         )
+    if version > 1:  # version 1 is uncompressed
+        _check_decoded_size((frame for _, frame in _split_blob_container(body)[1]), limit)
     fields = decoder(body)
     v = version
     while v < TAPE_FORMAT_VERSION:  # read-time upcaster chain
