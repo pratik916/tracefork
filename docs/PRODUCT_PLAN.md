@@ -169,7 +169,7 @@ Ship one complete turn of the loop, then widen it.
 1. Measure the determinism boundary on real agents: instrument 3–5 representative open-source agents
    and report what fraction of runs replay bit-exact, and why the rest don't (directly addresses risk 1).
 2. Define the hosted data model: tape-as-unit-of-storage plus the metadata/analytics split, with OTLP
-   `gen_ai.*` ingest as the wire format.
+   `gen_ai.*` ingest as the wire format. Design: [hosted data model](hosted-data-model.md).
 3. Specify the production SDK contract (fail-open, async batched export, edge sampling,
    pre-send redaction), reusing `Recorder` and the transport seam.
    A contract and an experimental prototype: [`production-sdk-contract.md`](production-sdk-contract.md).

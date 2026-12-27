@@ -57,8 +57,8 @@ as ``branch_digest`` (see ``_migrate_branch_metadata_columns``). ``load_branch``
 the re-verification point: it recomputes the CURRENT digest of the tape
 referenced by ``parent_run_id`` and compares it against the stored
 ``parent_tape_digest`` (skipped when that column is ``''`` — a legacy branch,
-or one created via ``cli.py``'s fork command, which does not pass it, has
-nothing to re-verify against). A mismatch is a hard error
+or one saved by a caller that did not pass it, has nothing to re-verify
+against). A mismatch is a hard error
 (:class:`ForkPointDriftError`), never a silently logged-and-continued
 divergence — the retrospective, read-time complement to ``save_tape``'s
 write-time CAS guard.
@@ -133,6 +133,7 @@ import os
 import sqlite3
 import threading
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -150,6 +151,7 @@ __all__ = [
     "SessionStore",
     "PruneReport",
     "TapeStore",
+    "TapeMetadataWarning",
 ]
 
 
@@ -158,6 +160,22 @@ class TapeConflictError(RuntimeError, TraceforkError):
     ``Tape.digest()`` differs from what's already stored, and ``overwrite`` was
     not set. Pass ``overwrite=True`` to replace the stored tape explicitly.
     """
+
+
+class TapeMetadataWarning(UserWarning):
+    """A save matched the stored row by ``Tape.digest()`` but differed in what
+    the digest does not cover, so the difference was NOT written. ``save_tape``
+    replaces the row with ``overwrite=True``; a branch needs a new id."""
+
+
+def _warn_not_written(what: str, differences: list[str]) -> None:
+    if differences:
+        warnings.warn(
+            f"{what} already stored with the same digest; kept the stored row, "
+            f"which differs in: {', '.join(differences)}",
+            TapeMetadataWarning,
+            stacklevel=3,
+        )
 
 
 def _encode_intervened_steps(steps: tuple[int, ...]) -> str:
@@ -187,8 +205,8 @@ class ForkPointDriftError(RuntimeError, TraceforkError):
     continued: a branch whose cited ancestry no longer matches what's
     actually stored is not safe to trust. Only raised when the branch
     recorded a non-empty ``parent_tape_digest`` — a legacy branch (default
-    ``''``, e.g. one created via ``cli.py``'s fork command, which does not
-    pass this field) has nothing to re-verify against and is never checked.
+    ``''``, e.g. one saved before the fork commands passed this field) has
+    nothing to re-verify against and is never checked.
     """
 
 
@@ -628,9 +646,12 @@ class TapeStore:
         store: reusing a ``run_id`` whose stored content hashes identically
         (via ``Tape.digest()``, never raw bytes — the digest is stable across
         tape format versions, see ``tape.py``) is an idempotent no-op that returns the same
-        ``run_id``. Reusing a ``run_id`` with genuinely different content raises
-        :class:`TapeConflictError` instead of silently clobbering the prior
-        tape, unless ``overwrite=True`` is passed to replace it explicitly.
+        ``run_id``. The digest does not cover metadata (statuses, content types, URLs,
+        provenance and so on), so if that differs the stored tape is still kept and
+        :class:`TapeMetadataWarning` names the fields. Reusing a ``run_id`` with
+        genuinely different content raises :class:`TapeConflictError` instead of
+        silently clobbering the prior tape, unless ``overwrite=True`` is passed to
+        replace it explicitly.
         """
         rid = run_id or uuid.uuid4().hex[:12]
         if not created_at:
@@ -647,13 +668,14 @@ class TapeStore:
                     "SELECT tape_bytes FROM tapes WHERE run_id=?", (rid,)
                 ).fetchone()
                 if row is not None and not overwrite:
-                    existing_digest = Tape.from_bytes(bytes(row[0])).digest()
-                    if existing_digest != tape.digest():
+                    existing = Tape.from_bytes(bytes(row[0]))
+                    if existing.digest() != tape.digest():
                         raise TapeConflictError(
                             f"run_id {rid!r} already stored with different content "
                             "(digest mismatch); pass overwrite=True to replace it"
                         )
                     self._con.execute("COMMIT")
+                    _warn_not_written(f"run_id {rid!r}", existing.metadata_differences(tape))
                     return rid
                 self._con.execute(
                     "INSERT OR REPLACE INTO tapes(run_id, agent_name, tape_bytes, created_at) "
@@ -719,7 +741,9 @@ class TapeStore:
         which must preserve a branch's id across stores. When passed, the same
         install-or-verify-same-content CAS guard as :meth:`save_tape` applies:
         reusing a ``branch_id`` whose stored ``delta_tape`` has an identical
-        ``Tape.digest()`` is an idempotent no-op;
+        ``Tape.digest()`` is an idempotent no-op (with a
+        :class:`TapeMetadataWarning` if its metadata or any other column but
+        ``created_at`` differs);
         genuinely different content raises :class:`TapeConflictError`. Every
         existing caller omits ``branch_id`` and keeps today's behavior exactly
         (a fresh uuid, no collision possible, no SELECT before the INSERT).
@@ -760,16 +784,37 @@ class TapeStore:
             try:
                 if branch_id is not None:
                     row = self._con.execute(
-                        "SELECT delta_tape_bytes FROM branches WHERE branch_id=?", (bid,)
+                        """SELECT delta_tape_bytes, parent_run_id, divergence_step,
+                                  mutation_desc, branch_digest, parent_tape_digest,
+                                  divergence_exchange_digest, intervened_steps_json,
+                                  confinement_tier
+                           FROM branches WHERE branch_id=?""",
+                        (bid,),
                     ).fetchone()
                     if row is not None:
-                        existing_digest = Tape.from_bytes(bytes(row[0])).digest()
-                        if existing_digest != delta_tape.digest():
+                        existing = Tape.from_bytes(bytes(row[0]))
+                        if existing.digest() != delta_tape.digest():
                             raise TapeConflictError(
                                 f"branch_id {bid!r} already stored with different content "
                                 "(digest mismatch)"
                             )
                         self._con.execute("COMMIT")
+                        given = {
+                            "parent_run_id": parent_run_id,
+                            "divergence_step": divergence_step,
+                            "mutation_desc": mutation_desc,
+                            "branch_digest": branch_digest,
+                            "parent_tape_digest": parent_tape_digest,
+                            "divergence_exchange_digest": divergence_exchange_digest,
+                            "intervened_steps": intervened_steps_json,
+                            "confinement_tier": confinement_tier,
+                        }
+                        differences = existing.metadata_differences(delta_tape) + [
+                            name
+                            for (name, value), stored in zip(given.items(), row[1:], strict=True)
+                            if value != stored
+                        ]
+                        _warn_not_written(f"branch_id {bid!r}", differences)
                         return bid
                 self._con.execute(
                     """INSERT INTO branches

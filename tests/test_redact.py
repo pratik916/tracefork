@@ -875,3 +875,32 @@ def test_apply_url_scrubs_an_encoded_secret_spanning_segments(monkeypatch):
     redactor = safe_defaults(secret_env_vars=["TF_URL_SECRET"])
     out = redactor.apply_url("https://h.test/left%20secret/right/x")
     assert out == "https://h.test/REDACTED/x"
+
+
+# ── both spellings of the OTel content-capture variable ─────────────────────
+
+_NEW_CAPTURE = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"
+_OLD_CAPTURE = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+
+
+@pytest.mark.parametrize(
+    ("new", "old", "captured"),
+    [
+        ("SPAN_ONLY", None, True),
+        ("span_and_event", None, True),
+        ("EVENT_ONLY", "true", True),
+        ("NO_CONTENT", None, False),
+        ("NO_CONTENT", "true", False),
+        ("true", None, False),  # not a value of the current variable
+        ("SPAN_ONLY", "false", False),
+        ("", "true", True),  # empty counts as unset
+        (None, "true", True),
+        (None, None, False),
+    ],
+)
+def test_content_capture_env_vars_the_private_one_wins(monkeypatch, new, old, captured):
+    for name, value in ((_NEW_CAPTURE, new), (_OLD_CAPTURE, old)):
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    assert with_content_redaction().content_redacted is (not captured)

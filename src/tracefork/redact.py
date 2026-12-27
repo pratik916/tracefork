@@ -16,9 +16,10 @@ user PII. Redaction here is:
   layer: `safe_defaults()` alone never touches content or sets the forensic
   flag; only reaching for `with_content_redaction()` turns it on. Once opted
   in, its default posture mirrors the OpenTelemetry GenAI semantic-convention
-  env var `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` (default:
-  content is *not* captured, i.e. it is redacted) — set that env var, or pass
-  `capture_message_content=True`, to keep full content instead;
+  env var `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` and its older spelling
+  `..._CAPTURE_MESSAGE_CONTENT` (default: content is *not* captured, i.e. it is
+  redacted) — set one, or pass `capture_message_content=True`, to keep full
+  content instead;
 * **bit-exactness-aware.** Header/secret-env redaction runs *inside* the
   matcher seam (`RedactingMatcher`, wired via `Redactor.matcher()`): the exact
   same deterministic transform is applied to the bytes that get stored *and*
@@ -133,6 +134,11 @@ _ANTHROPIC_SAFE_HEADERS: frozenset[str] = frozenset({"anthropic-version", "anthr
 
 _OTEL_CAPTURE_MESSAGE_CONTENT_ENV = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 _TRUTHY = {"1", "true", "yes", "on"}
+
+#: The GenAI conventions' current name for the variable above, and its values
+#: that opt in to content capture (anything else means no content).
+_OTEL_CAPTURE_CONTENT_ENV = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"
+_CAPTURE_MODES = {"span_only", "event_only", "span_and_event"}
 
 
 # ── generic filter factories (user-supplied regex/callable) ─────────────────
@@ -615,13 +621,20 @@ def safe_defaults(*, secret_env_vars: Iterable[str] = DEFAULT_SECRET_ENV_VARS) -
 def _resolve_capture_message_content(explicit: bool | None) -> bool:
     if explicit is not None:
         return explicit
-    env = os.environ.get(_OTEL_CAPTURE_MESSAGE_CONTENT_ENV)
-    if env is None:
-        # Mirrors OTEL's own default: capture is off, so content gets redacted.
-        # Reaching for `with_content_redaction()` at all is the opt-in step —
-        # `safe_defaults()` alone never redacts content or sets this flag.
-        return False
-    return env.strip().lower() in _TRUTHY
+    # Empty counts as unset. Every variable that is set must ask for capture, so
+    # on a disagreement the content is redacted.
+    votes = [
+        value.strip().lower() in capturing
+        for name, capturing in (
+            (_OTEL_CAPTURE_CONTENT_ENV, _CAPTURE_MODES),
+            (_OTEL_CAPTURE_MESSAGE_CONTENT_ENV, _TRUTHY),
+        )
+        if (value := os.environ.get(name, "")).strip()
+    ]
+    # Mirrors OTEL's own default: capture is off, so content gets redacted.
+    # Reaching for `with_content_redaction()` at all is the opt-in step —
+    # `safe_defaults()` alone never redacts content or sets this flag.
+    return bool(votes) and all(votes)
 
 
 def with_content_redaction(
@@ -632,15 +645,19 @@ def with_content_redaction(
     """Layer opt-in message-CONTENT redaction on top of `base` (default:
     `safe_defaults()`).
 
-    Mirrors the OpenTelemetry GenAI convention
-    `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`: pass
-    `capture_message_content=True` (or set that env var truthy) to keep full
+    Mirrors the OpenTelemetry GenAI convention. Pass
+    `capture_message_content=True`, or set
+    `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` to `SPAN_ONLY`, `EVENT_ONLY`
+    or `SPAN_AND_EVENT` (or the older
+    `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` truthy) to keep full
     content — this call then returns `base` unchanged, and the tape is *not*
-    marked forensic-only. Otherwise (the default), message content is
-    replaced with `REDACTED` placeholders and the returned `Redactor` sets
-    `content_redacted=True`; `Recorder`/`AsyncRecorder` copy that onto
-    `Tape.content_redacted` — forensic-only, not a guaranteed bit-exact
-    replay artifact (see the README's Redaction section).
+    marked forensic-only. If both are set, both must ask for content.
+
+    Otherwise (the default), message content is replaced with `REDACTED`
+    placeholders and the returned `Redactor` sets `content_redacted=True`;
+    `Recorder`/`AsyncRecorder` copy that onto `Tape.content_redacted` —
+    forensic-only, not a guaranteed bit-exact replay artifact (see the README's
+    Redaction section).
     """
     base = base if base is not None else safe_defaults()
     if _resolve_capture_message_content(capture_message_content):

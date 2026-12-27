@@ -5,6 +5,8 @@ __all__ = [
     "TAPE_MAGIC",
     "TAPE_FORMAT_VERSION",
     "DIGEST_CHAIN_VERSION",
+    "MAX_DECODED_TAPE_BYTES",
+    "MAX_DECODED_TAPE_BYTES_ENV",
     "SONNET",
     "HAIKU",
     "OPUS",
@@ -28,6 +30,14 @@ __all__ = [
 ]
 
 BOUNDARY_V1 = "single-process-asyncio-v1"
+
+# ── Tape decode limit ───────────────────────────────────────────────────────
+# A tape is zstd-compressed, so a few kilobytes can declare gigabytes. This caps
+# what one tape's blobs may decompress to (see `tape.TapeTooLargeError`). It is
+# deliberately far above real tapes; a service decoding untrusted uploads should
+# pass a much smaller `max_decoded_bytes=`.
+MAX_DECODED_TAPE_BYTES = 2 * 1024**3
+MAX_DECODED_TAPE_BYTES_ENV = "TRACEFORK_MAX_DECODED_TAPE_BYTES"
 
 # ── Tape on-the-wire (to_bytes/from_bytes) format ───────────────────────────
 # Magic marker + uint16 version prefix the serialized-tape envelope. The magic
@@ -125,17 +135,15 @@ OPUS_OUTPUT_PER_TOKEN = 25.00 / 1_000_000
 
 # ── OTel GenAI / OpenInference interop (see interop.py) ─────────────────────
 #
-# Pinned OpenTelemetry semantic-conventions release the `gen_ai.*` attribute
-# names in `interop.py` target — the GenAI conventions now live in their own
-# repo (https://github.com/open-telemetry/semantic-conventions-genai) but
-# still track the main spec's release numbering
-# (https://github.com/open-telemetry/semantic-conventions/releases). v1.44.0
-# is the release that stabilized `gen_ai.provider.name` (replacing the
-# deprecated `gen_ai.system`) and `gen_ai.execute_tool.internal` tool-call
-# spans — see `interop.py`'s `ATTR_PROVIDER_NAME`/tool-span builder. Bump
-# deliberately (it is not auto-detected) if a future attribute rename lands
-# upstream; nothing here is byte-hashed, so bumping never touches
-# `Tape.digest()`.
+# Release number exported as `gen_ai.semconv.version` with the `gen_ai.*`
+# attributes `interop.py` writes. It is a main-repo release
+# (https://github.com/open-telemetry/semantic-conventions/releases), not a GenAI
+# one: after v1.41.0 the GenAI conventions moved to
+# https://github.com/open-telemetry/semantic-conventions-genai, which numbers its
+# releases independently (v0.1.0, depending on main v1.45.0). The `gen_ai.*`
+# attributes, `gen_ai.provider.name` (successor of `gen_ai.system`) included, are
+# Development, not stable. Bump deliberately (it is not auto-detected);
+# nothing here is byte-hashed, so bumping never touches `Tape.digest()`.
 GENAI_SEMCONV_VERSION = "1.44.0"
 
 # Boundary marker for a `Tape` whose step structure was reconstructed from an
