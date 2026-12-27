@@ -450,7 +450,7 @@ explicitly benchmarking against Who&When's ~14% step-level SOTA. Neither is affi
 project — they're independent confirmation that fork-and-rerun is the right shape for this
 problem, arrived at from the research side while tracefork was built from the tooling side.
 tracefork's contribution isn't the thesis; it's a **hash-verified, bit-exact, $0 replay substrate**
-that makes the intervention *provably* faithful rather than merely plausible — see
+that checks every request against the recording before the intervention runs — see
 [How it works](#how-it-works).
 
 For interop rather than comparison: tracefork's OTel export (`interop.py`, `tracefork export

@@ -74,7 +74,7 @@ The three tools capture a run in different ways, so the scenario adapts to each:
 |---|---|---|---|
 | Record | run: 3 exchanges | run: 3 events | run: 3 steps, from our events |
 | Replay | run: bit-exact 3/3, 0 model calls | run: same answer, 0 model calls | run: prints the stored steps; does not run the agent |
-| Step 2 prompt changed | run: diverges at step 2, names the changed field | run: `DivergenceError` at step 2 | run: `diff` names step 2. `check --golden` **passes** when the step is an `llm_call` and **exits 1** when it is a `tool_call` |
+| Step 2 prompt changed | run: diverges at step 2, names the changed field | run: `DivergenceError` at step 2. docs: it also has a `diff` command, not run | run: `diff` names step 2. `check --golden` **passes** when the step is an `llm_call` and **exits 1** when it is a `tool_call` |
 | Only a timestamp in the prompt changed | run: diverges | run: passes. source: it normalises ISO times, UUIDs, `id` and `seed` before hashing | not run |
 | Agent stops one call early | run: not bit-exact, 2/3 | run: replay reports no error; the returned answer is step 2's | not run |
 | Stored response edited, hash left alone | run: load fails with `CorruptTapeError` | run: step 2 edit is not caught on load, the next request diverges; final step edit replays as `REFUND APPROVED`. `doctor` reports healthy both times | run: `show` displays the edit and `check` passes |
@@ -123,7 +123,8 @@ The three tools capture a run in different ways, so the scenario adapts to each:
 - We wrote the scenario around tracefork's strengths as we understand them, and we know
   tracefork far better than the other two. A scenario written by their authors could look
   different.
-- Only the features named above were tried. Not tried: AgentReplay's CI and regression
-  commands, framework integrations and export; agent-replay's guardrails, hooks, live capture,
+- Only the features named above were tried. Not tried: AgentReplay's `diff` command
+  (its README documents a structural diff of two cassettes, which may name the changed field) and
+  `mutate` command, its CI and regression commands, framework integrations and export; agent-replay's guardrails, hooks, live capture,
   OpenTelemetry ingest and AI evaluators; tracefork's matchers, Shapley ranking and reports.
 - No performance measurement. The other projects were not contacted.
