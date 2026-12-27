@@ -1,0 +1,17 @@
+record: REFUND DENIED, 3 exchanges, 3 model calls
+replay: bit_exact=True 3/3, 0 model calls
+drift, prompt changed at step 2: bit_exact=False, diverged at step 2
+  field diff: $.messages[2].content: recorded 'Step 2: quote the refund policy.', live 'Step 2: quote the refund policy briefly.'
+drift, timestamp only: bit_exact=False 0/3
+drift, agent stops early: bit_exact=False 2/3
+edit response 2, hash unchanged: blobs edited: 1
+  load: CorruptTapeError: blob cf8f663a090c does not match its sha256
+edit response 2, hashes recomputed: loads, bit_exact=False 2/3, digest unchanged=False
+edit response 3, hash unchanged: blobs edited: 1
+  load: CorruptTapeError: blob 20cff3abd43b does not match its sha256
+edit response 3, hashes recomputed: loads, bit_exact=True 3/3, digest unchanged=False
+fork, step 2 says 90 days: REFUND APPROVED, 1 replayed, 1 new, 1 model calls
+blame, k=10: 30 model calls
+  step 1: flip_rate=0.0 ci95=[0.000, 0.278] valid_trials=10 responsible=False
+  step 2: flip_rate=1.0 ci95=[0.722, 1.000] valid_trials=10 responsible=True
+  step 3: flip_rate=1.0 ci95=[0.722, 1.000] valid_trials=10 responsible=True
