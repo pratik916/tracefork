@@ -1,6 +1,6 @@
 # tracefork — product plan: built, to build, problems, competitors
 
-*Status as of 2026-11-12. A working document for anyone deciding what to build next. Claims about
+*Status as of 2026-12-27. A working document for anyone deciding what to build next. Claims about
 tracefork are checked against this repo; claims about other products are sourced and dated, and
 the market moves fast, so re-verify them before relying on them externally.*
 
@@ -55,8 +55,8 @@ Everything below works offline, with no API key, and is covered by the test suit
 
 **Self-validation**
 - `tracefork validate`: five injected fault classes, 1.00 top-1, enforced negative control.
-- `tracefork bench`: competing causes on one longer tape, 10/11 resolved, with the one miss reported
-  as a `[LIMITATION]`, not hidden.
+- `tracefork bench`: competing causes on one longer tape, 11/11 resolved, one case only through the
+  opt-in but-for check (the default temporal walk misses it).
 - A Monte Carlo CI-calibration harness and an LLM-judge calibration (Cohen's kappa, Rogan–Gladen
   debiasing).
 
@@ -64,10 +64,15 @@ Everything below works offline, with no API key, and is covered by the test suit
 - A Typer CLI with about 30 commands (`replay`, `verify`, `fork`, `blame`, `tournament`, `diff`,
   `receipt`, `export`/`ingest`, `proxy`, `bundle-*`, the `session` sub-app, and more).
 - A single-file HTML report and a local FastAPI server (`serve`, bound to 127.0.0.1) with a
-  timeline, exchange detail, blame/forks/cost rail, and allowlisted click-to-fork.
+  timeline, exchange detail, blame/forks/cost rail, allowlisted click-to-fork, a live tail of a
+  recording in progress, and a multi-run page with a corpus-blame panel.
 - Interop and integrations: OTel / OpenInference export and ingest; OpenAI, Gemini and Bedrock
   provider seams; a localhost record/replay proxy for non-Python clients; adapters for LangChain,
-  LangGraph, OpenAI Agents, CrewAI, AutoGen and Google ADK; redaction; trust and release receipts.
+  LangGraph, OpenAI Agents, CrewAI, AutoGen, Google ADK and Pydantic AI; redaction; trust and
+  release receipts.
+- Eval cases from recorded runs: versioned datasets, `eval propose` (drafts from stored blame) and
+  `eval run`, a local gate with CIs and multiple-comparison correction.
+- An opt-in OS sandbox for forks on the CLI and `ForkEngine` (Seatbelt, Landlock plus seccomp).
 
 ---
 
@@ -102,12 +107,13 @@ Ordered by the build sequence in §5. Each item names what exists and what's mis
   kernel. A hosted tier still needs that wired in, or gVisor/Firecracker, before untrusted code runs.
 
 ### Evaluate
-- **Datasets:** versioned eval cases, with a one-click "turn this failing run into a case" (input +
-  expected behavior + scorer). This one hop is what connects Observe to Evaluate.
+- **Datasets:** versioned eval cases exist locally, and `eval propose` drafts one from a run's
+  stored blame. Missing: the one-click "turn this failing run into a case" hop in the UI. That hop
+  is what connects Observe to Evaluate.
 - **Scorers:** heuristic, schema, tool-call assertions, LLM judge (exists as `judge.py`), human review.
-- **CI gate:** run datasets on every prompt or model change; report results with CIs and multiple-
-  comparison correction so noise on small sets isn't flagged as regression. The stats exist
-  (`proportion_ci`, `benjamini_hochberg`); the gate product doesn't.
+- **CI gate:** `eval run` compares against a baseline with CIs and multiple-comparison correction,
+  and its exit code can gate a local CI job. Missing: a hosted gate that runs on every prompt or
+  model change.
 - **Online evals:** score a sample of live traffic continuously (cheap heuristics on all traffic, a
   judge on a sample, user feedback).
 
@@ -132,7 +138,7 @@ Ordered by the build sequence in §5. Each item names what exists and what's mis
 3. **Blame on real runs costs money.** Free replay covers the prefix; every perturbed tail is a live
    model call. Blame at k=20 across every step of a long run multiplies quickly. The budget governor
    caps it, but product pricing has to absorb it.
-4. **Validation uses synthetic fixtures only.** 1.00 top-1 and 10/11 are on planted faults, not real
+4. **Validation uses synthetic fixtures only.** 1.00 top-1 and 11/11 are on planted faults, not real
    traces. Nothing has been run against a public benchmark such as Who&When. That's the right
    honest framing, but customers will ask.
 5. **The capture seam is centred on Anthropic.** OpenAI, Gemini and Bedrock seams exist, but
@@ -143,9 +149,10 @@ Ordered by the build sequence in §5. Each item names what exists and what's mis
    versions skip them with a reason, and CI fails if they are skipped.
 
 **Market**
-- **Replay and fork are no longer unique** (see §6). Several open-source projects shipped
-  record-and-fork debuggers in 2026. The defensible part is the combination: *hash-verified*
-  faithfulness, *statistical* blame (CIs, Shapley, self-validation), and the closed loop into evals.
+- **Replay and fork are not unique** (see §6), and neither are confidence intervals on causal
+  attribution: a 2026 research project reports them too. What tracefork has to defend is the
+  combination: replay that checks every request's hash, forks that re-run the agent to estimate
+  which step changed the outcome, and the path from a recorded run into evals.
 - **Incumbents are moving into the same space.** Sentry ships Agent Tracing; LangSmith clusters
   production failures into issues and proposes fixes. "Grouped issues for agents" on its own is not
   a moat.
@@ -161,7 +168,7 @@ Ship one complete turn of the loop, then widen it.
 | **0 · Foundation** | The offline engine: record, replay, fork, blame, validation, local UI. **Done.** | The hard part. |
 | **1 · Observe** | Python SDK + hosted ingest/storage + trace viewer, cost dashboards, grouped issues | The familiar install that gets tracefork adopted |
 | **2 · Causal debugging** | Replay, blame and fork from any issue, in a sandboxed compute tier | The part log-collection tools can't add without changing what they store |
-| **3 · Evaluate** | Datasets, judges, CI gates; failing run → eval case in one click | Becomes part of the development workflow, not just incident response |
+| **3 · Evaluate** | Datasets, judges, CI gates; failing run → eval case in one click. The local datasets and gate exist | Becomes part of the development workflow, not just incident response |
 | **4 · Close the loop** | Online evals, drift alerts, prompt/version A/B, fork-verified fixes | The dataset grows with every pass |
 | **5 · Enterprise** | Self-host/VPC, hardened sandbox, SSO/RBAC, provenance receipts | Moving up-market |
 
@@ -175,24 +182,25 @@ Ship one complete turn of the loop, then widen it.
 
 ---
 
-## 6. Competitors (as of 2026-11)
+## 6. Competitors (as of 2026-12)
 
 | Product | What it is | Relevance to tracefork |
 |---|---|---|
-| **LangSmith** (LangChain) | Tracing, evals, prompt tooling; default backend for LangChain/LangGraph 1.0. "LangSmith Engine" clusters production failures into prioritized issues and proposes fixes. Self-hosting is Enterprise-only. | Closest to the "issues + improve" vision; no hash-verified replay. |
-| **Langfuse** (acquired by ClickHouse, Jan 2026) | MIT-licensed, self-hostable tracing, evals and prompt management; often described as the lowest-regret default. | Strong open-source incumbent for Observe; trace logging, not replay. |
-| **Braintrust** | Eval-first: datasets, scorers, experiments, an AI assistant; OTel and gateway support. | Main competitor for the Evaluate pillar. |
-| **Arize Phoenix / AX** | Phoenix is source-available (ELv2) with many built-in eval metrics; online scoring and alerting are in paid AX. | Evals and observability; no fork or blame. |
-| **Sentry Agent Tracing** | `gen_ai.*` spans inside existing app traces; conversation replay *view*, dashboards, cost, MCP monitoring; content capture opt-in. | The literal "Sentry for agents" incumbent. Its replay is a view of a recorded conversation, not a re-execution. |
-| **Datadog LLM Observability, Opik, Laminar, Galileo, Latitude, MLflow** | Observability and eval platforms with varying focus. | The wider field. |
-| **Helicone, AgentOps** | Gateway / agent monitoring; reported to be in maintenance mode or slowed in 2026. | Leaves room for newcomers. |
-| **Open-source replay/fork debuggers** — agent-replay, Retrace, Rewind (on Burr), AgentReplay, react-agent-debugger | Record agent runs, replay them, and fork steps to test fixes, mostly local and SQLite-backed. | **Direct overlap with the core engine.** tracefork's edge is hash-verified fidelity with an enforced negative control, plus causal blame with calibrated CIs and self-validation. |
-| **Durable execution** (Temporal; LangGraph "time travel") | Temporal replays event history at zero cost; LangGraph re-executes from checkpoints (resumable, not deterministic). | Adjacent. A possible integration target, not just a competitor. |
-| **Research:** CausalFlow, Causal Agent Replay (2026) | Interventional, counterfactual blame on agent traces. | Same thesis as tracefork's blame engine; confirms the approach, raises the bar for rigor. |
+| **LangSmith** (LangChain) | Tracing, evals, prompt tooling. LangSmith Engine works from production traces and recommends fixes, each with a diagnosis. Self-hosting is an add-on to the Enterprise plan. | Closest to the "issues + improve" vision. |
+| **Langfuse** (acquired by ClickHouse, announced 2026-01-16) | Self-hostable tracing, evals and prompt management; MIT-licensed except its `ee/` directories. | Strong open-source incumbent for Observe. |
+| **Braintrust** | Datasets, scorers, experiments, online scoring and the Loop assistant; OpenTelemetry ingest and a gateway. | Main competitor for the Evaluate pillar. |
+| **Arize Phoenix / AX** | Phoenix is source-available (ELv2), self-hosted, with evaluators that can score new traces as they arrive. Arize lists production monitoring and alerting under its commercial AX. | Evals and observability. |
+| **Sentry Agents** | Agent tracing inside existing app traces; conversation replay *view*, dashboards, model costs, MCP monitoring. JavaScript 11.x, Python 3.x and .NET SDKs collect prompt and response content by default. | The literal "Sentry for agents" incumbent. Its replay shows a recorded conversation; it is not a re-execution. |
+| **Datadog Agent Observability, Opik, Laminar, Splunk Agent Observability (formerly Galileo, acquired by Cisco), Latitude, MLflow** | Observability and eval products with varying focus. | The wider field. |
+| **Helicone** | Gateway and observability; acquired by Mintlify on 2026-03-03 and in maintenance mode. | |
+| **AgentOps** | Agent monitoring SDK. Last GitHub release 2025-08-29, last push 2026-06-25. | |
+| **Open-source replay/fork debuggers**: [AgentReplay](https://github.com/gadda00/agentreplay), [agent-replay](https://github.com/clay-good/agent-replay), [react-agent-debugger](https://github.com/cookiespiggy/react-agent-debugger); [Burr](https://github.com/apache/burr), a framework that can fork from persisted state | Record agent runs and replay or fork them, mostly locally. [Rewind](https://github.com/harishkotra/rewind) is described in an article as built on Burr; its repository is empty. | **Direct overlap with the core engine.** The first two were run against tracefork on one small scenario: see [`comparison.md`](comparison.md) for what each showed, including where they are simpler. |
+| **Durable execution** (Temporal; LangGraph time travel) | Temporal re-runs workflow code against recorded events instead of redoing completed work. LangGraph re-executes the nodes after a checkpoint, including model calls. | Adjacent. A possible integration target, not just a competitor. |
+| **Research:** CausalFlow, Causal Agent Replay (2026) | Interventional, counterfactual blame on agent traces. Causal Agent Replay also reports confidence intervals, validates on planted ground truth and publishes code. | Same thesis as tracefork's blame engine; confirms the approach and raises the bar for rigor. |
 
-**Positioning in one sentence:** tracing tools show you what happened; replay debuggers let you
-re-run it; tracefork *proves* the replay is faithful, *measures* which step caused the failure with
-calibrated uncertainty, and turns that failure into a regression test.
+**Positioning in one sentence:** tracefork checks each request's hash and the stored blobs on
+replay, and re-runs forks to estimate which step changed the outcome, with confidence intervals,
+so that a recorded failure can become an eval case.
 
 ---
 
@@ -201,7 +209,8 @@ calibrated uncertainty, and turns that failure into a regression test.
 - **Fork-verified fixes in PRs:** a CI check that re-runs the exact production failures a PR claims
   to fix, by forking their tapes, and reports before/after eval results.
 - **Blame-guided dataset curation:** automatically propose eval cases from the top-blamed step of
-  each high-impact issue.
+  each high-impact issue. `eval propose` does this for one run at a time; grouping by issue is
+  missing.
 - **Model-upgrade simulator:** replay a corpus of production tapes, forking every LLM step onto a
   candidate model, and diff the outcomes before switching providers.
 - **Chaos mode for agents:** reorder concurrent tool completions (`chaos_release_order` already
@@ -215,20 +224,17 @@ calibrated uncertainty, and turns that failure into a regression test.
 
 ---
 
-## Sources (competitor and market claims, retrieved 2026-11-12)
+## Sources (competitor and market claims, retrieved 2026-12-27)
 
-- [Top LLM Observability and Evaluation Platforms in 2026 — MarkTechPost](https://www.marktechpost.com/2026/08/09/top-llm-observability-and-evaluation-platforms-in-2026-langfuse-langsmith-braintrust-arize-and-more-compared/)
-- [Best LLM Observability Tools 2026 — AgentsCamp](https://agentscamp.com/guides/comparisons/best-llm-observability-tools-2026)
-- [Best AI agent observability tools in 2026 — Latitude](https://latitude.so/blog/best-ai-agent-observability-tools-2026-comparison)
-- [Top 5 LLM and Agent Observability Tools in 2026 — MLflow](https://mlflow.org/top-5-agent-observability-tools/)
-- [Best AI Observability Tools for Agents (2026) — Arize](https://arize.com/blog/best-ai-observability-tools-for-autonomous-agents-in-2026/)
-- [ClickHouse welcomes Langfuse — ClickHouse](https://clickhouse.com/blog/clickhouse-acquires-langfuse-open-source-llm-observability)
-- [Langfuse joins ClickHouse — Langfuse](https://langfuse.com/blog/joining-clickhouse)
-- [Agents — Sentry Docs](https://docs.sentry.io/ai/monitoring/)
-- [Introducing Sentry's Updated Agent Tracing — Sentry Blog](https://blog.sentry.io/sentrys-updated-agent-monitoring/)
-- [Agentic Workflow Replay and Time-Travel Debugging — Zylos Research](https://zylos.ai/research/2026-06-20-agentic-workflow-replay-time-travel-debugging/)
-- [agent-replay — GitHub](https://github.com/clay-good/agent-replay)
-- [agent-time-travel-debugger (Retrace) — GitHub](https://github.com/Amritha902/agent-time-travel-debugger)
-- [react-agent-debugger — GitHub](https://github.com/cookiespiggy/react-agent-debugger)
-- [Time-Travel Debugging for LLM Agents: Burr's Counterfactual Replay — DEV](https://dev.to/mech_app_ai/time-travel-debugging-for-llm-agents-burrs-counterfactual-replay-architecture-fno)
-- [AgentReplay: Deterministic Replay and Counterfactual Debugging — Victor Ndunda](https://victorndunda.com/blog/articles/agentreplay-deterministic-replay.html)
+- [LangSmith Engine](https://docs.langchain.com/langsmith/engine) and [self-hosted LangSmith](https://docs.langchain.com/langsmith/self-hosted)
+- [ClickHouse acquires Langfuse](https://clickhouse.com/blog/clickhouse-acquires-langfuse-open-source-llm-observability) and [Langfuse's licence](https://github.com/langfuse/langfuse/blob/main/LICENSE)
+- [Braintrust docs](https://docs.braintrust.dev/) and [its OpenTelemetry page](https://docs.braintrust.dev/integrations/sdk-integrations/opentelemetry/send-traces-and-logs)
+- [Phoenix licence](https://github.com/Arize-ai/phoenix/blob/main/LICENSE), [project evaluators](https://arize.com/docs/phoenix/evaluation/project-evaluators/overview) and [Phoenix or AX](https://arize.com/docs/phoenix/resources/frequently-asked-questions/what-is-the-difference-between-phoenix-and-arize)
+- [Sentry agents](https://docs.sentry.io/product/agents/) and [their data privacy page](https://docs.sentry.io/product/agents/privacy/)
+- Wider field: [Datadog](https://docs.datadoghq.com/llm_observability/), [Opik](https://github.com/comet-ml/opik), [Laminar](https://github.com/lmnr-ai/lmnr), [Splunk Agent Observability](https://www.splunk.com/en_us/products/agent-observability.html), [Latitude](https://latitude.so/), [MLflow](https://mlflow.org/docs/latest/genai/)
+- [Mintlify acquires Helicone](https://www.mintlify.com/blog/mintlify-acquires-helicone)
+- [AgentOps releases](https://github.com/AgentOps-AI/agentops/releases)
+- Replay tools: [AgentReplay](https://github.com/gadda00/agentreplay), [agent-replay](https://github.com/clay-good/agent-replay), [react-agent-debugger](https://github.com/cookiespiggy/react-agent-debugger), [Burr state persistence](https://burr.apache.org/docs/concepts/state-persistence/), [Rewind](https://github.com/harishkotra/rewind)
+- [Burr's counterfactual replay (the article describing Rewind)](https://dev.to/mech_app_ai/time-travel-debugging-for-llm-agents-burrs-counterfactual-replay-architecture-fno)
+- [LangGraph time travel](https://docs.langchain.com/oss/python/langgraph/use-time-travel) and [Temporal workflows](https://docs.temporal.io/workflows)
+- [CausalFlow](https://arxiv.org/abs/2605.25338), [Causal Agent Replay](https://arxiv.org/abs/2606.08275) and [its code](https://github.com/jaineet17/causal-agent-replay)
