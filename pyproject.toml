@@ -188,7 +188,7 @@ observability = [
 # `uv sync --extra dev` contributor path and CI stay unaffected; only the
 # nightly-only mutation.yml workflow (never push/pull_request) installs it.
 mutation = [
-    "mutmut==3.6.0",
+    "mutmut==3.10.0",
 ]
 # Curated convenience extra: the stable-wire / self-instrumentation family in one
 # shot. DELIBERATELY excludes the fast-moving framework stacks (frameworks,
